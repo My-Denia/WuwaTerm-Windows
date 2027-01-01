@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from PySide6.QtCore import QLockFile
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QFileDialog, QMessageBox
+from PySide6.QtWidgets import QFileDialog, QMessageBox, QPushButton
 
 from wuwaterm_client import gc_pause, manuscript, recovery, strings
 from wuwaterm_client.api import ApiClient
@@ -247,9 +247,7 @@ def _left_behind(path: Path, source: str, written: int) -> None:
 
 
 def _press(view: ManuscriptView, label: str) -> None:
-    layout = view.recovery_banner._actions_layout
-    buttons = [layout.itemAt(index).widget() for index in range(layout.count())]
-    next(button for button in buttons if button.text() == label).click()
+    next(button for button in view.recovery_banner.findChildren(QPushButton) if button.text() == label).click()
 
 
 def test_every_draft_left_behind_can_be_had_back(tmp_path, monkeypatch, qapp) -> None:
@@ -272,20 +270,21 @@ def test_every_draft_left_behind_can_be_had_back(tmp_path, monkeypatch, qapp) ->
 
     # A window opened meanwhile is offered the one this window is not showing.
     second = _view(folder / "draft-second.json")
-    assert second._offer.path == folder / "draft-gone.json" and second._offer.others == 0
+    assert second.recovery_banner.is_showing() and recovery.claim_draft(folder / "draft-gone.json") is None
+    assert "另有" not in second.recovery_banner.message_text
     second.cancel_background_work(clear_recovery_draft=True)
 
     # Restoring copies the old single draft to this window's and removes it, then the other is offered.
     _press(view, strings.RECOVERY_RESTORE_BUTTON)
     view._drafts.wait()
-    assert view._payload["source"] == old and not (folder / "draft.json").exists()
-    assert _on_disk(folder) == sorted([old, gone]) and gone not in view._payload["source"]
+    assert view.source_edit.raw_text() == old and not (folder / "draft.json").exists()
+    assert _on_disk(folder) == sorted([old, gone]) and gone not in view.source_edit.raw_text()
     assert "这是另一份" in view.recovery_banner.message_text and gone in view.recovery_banner.message_text
 
     # Replacing what was just restored asks first.
     monkeypatch.setattr(view, "confirm_discard", lambda: False)
     _press(view, strings.RECOVERY_RESTORE_BUTTON)
-    assert view._payload["source"] == old and _on_disk(folder) == sorted([old, gone])
+    assert view.source_edit.raw_text() == old and _on_disk(folder) == sorted([old, gone])
 
     _press(view, strings.RECOVERY_DISCARD_BUTTON)
     assert not view.recovery_banner.is_showing() and _on_disk(folder) == [old]
@@ -306,7 +305,7 @@ def test_restoring_over_an_open_file_leaves_that_file_alone(tmp_path, monkeypatc
 
     _press(view, strings.RECOVERY_RESTORE_BUTTON)
 
-    assert asked and view._payload["source"] == "草稿。" and view._path is None
+    assert asked and view.source_edit.raw_text() == "草稿。" and view.document_path is None
     assert opened.read_bytes() == before
     view.cancel_background_work(clear_recovery_draft=True)
 
@@ -447,7 +446,7 @@ def test_the_old_single_draft_goes_only_once_its_copy_is_on_disk(tmp_path, monke
     _press(view, strings.RECOVERY_RESTORE_BUTTON)
     view._drafts.wait()
 
-    assert view._payload["source"] == "旧版本留下的。" and legacy.exists()
+    assert view.source_edit.raw_text() == "旧版本留下的。" and legacy.exists()
     assert own.exists() == (fails == "removing the old file")
     assert not view.recovery_banner.is_showing()  # not offered to the window that has it
     second = _view(folder / "draft-second.json")
@@ -629,7 +628,7 @@ def test_a_refused_draft_write_is_told_at_once_and_written_once_allowed(tmp_path
         assert not view._recovery_timer.isActive() and not path.exists()
         assert view.draft_warning.is_showing()
         refused[0] = False
-        view.draft_warning._actions_layout.itemAt(0).widget().click()
+        view.draft_warning.findChildren(QPushButton)[0].click()
         assert view._drafts.wait()
         _drain_result(view)
         assert view.status_label.text() != strings.RECOVERY_SAVE_FAILED
@@ -639,8 +638,9 @@ def test_a_refused_draft_write_is_told_at_once_and_written_once_allowed(tmp_path
         refused[0] = True
         view.source_edit.textCursor().insertText("的新内容")
         assert view._save_recovery_snapshot()
-        view._path = tmp_path / "saved.wuwaterm"
-        assert view.save_document() and view._path.exists() and not path.exists()
+        saved_out = tmp_path / "saved.wuwaterm"
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (str(saved_out), ""))
+        assert view.save_document(save_as=True) and saved_out.exists() and not path.exists()
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
 
@@ -685,8 +685,8 @@ def test_a_draft_a_save_could_not_remove_is_not_offered_by_a_later_run(
 
         monkeypatch.setattr(Path, "open", unread)
     view.source_edit.textCursor().insertText("新内容。")
-    view._path = saved
-    assert view.save_document() and path.exists()
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (str(saved), ""))
+    assert view.save_document(save_as=True) and path.exists()
     monkeypatch.setattr(Path, "open", opened)
 
     later = _next_run(monkeypatch, folder)  # still not removable
@@ -713,8 +713,8 @@ def test_work_written_to_that_file_afterwards_is_offered(tmp_path, monkeypatch, 
         unlink(target, missing_ok)
 
     monkeypatch.setattr(Path, "unlink", refused)
-    view._path = saved
-    assert view.save_document()
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (str(saved), ""))
+    assert view.save_document(save_as=True)
     monkeypatch.setattr(Path, "unlink", unlink)
     view.source_edit.textCursor().insertText("还没保存。")
     assert view._save_recovery_snapshot() and view._drafts.wait()
@@ -723,7 +723,7 @@ def test_work_written_to_that_file_afterwards_is_offered(tmp_path, monkeypatch, 
     later = _next_run(monkeypatch, folder)
     assert later.recovery_banner.is_showing()
     _press(later, strings.RECOVERY_RESTORE_BUTTON)
-    assert later._payload["source"] == "旧内容。还没保存。"
+    assert later.source_edit.raw_text() == "旧内容。还没保存。"
     later.cancel_background_work(clear_recovery_draft=True)
 
 
@@ -819,13 +819,13 @@ def test_a_killed_windows_draft_is_offered_though_its_manuscript_has_changed_sin
     later = _next_run(monkeypatch, folder)
     assert later.recovery_banner.is_showing()
     _press(later, strings.RECOVERY_RESTORE_BUTTON)
-    assert "没保存。" in later._payload["source"]
+    assert "没保存。" in later.source_edit.raw_text()
     assert later._drafts.wait()
     monkeypatch.setattr(QMessageBox, "exec", lambda _: QMessageBox.StandardButton.Cancel)
     assert not later.save_document()
     assert later.document_dirty and later.document_path == saved
     assert manuscript.load_workfile(saved)["source"] == "别处改的。"
-    assert recovery.load_recovery(later._recovery_path).payload["source"] == later._payload["source"]
+    assert recovery.load_recovery(later._recovery_path).payload["source"] == later.source_edit.raw_text()
     later.cancel_background_work(clear_recovery_draft=True)
 
 
@@ -1140,15 +1140,35 @@ def test_locked_draft_retries_only_the_bounded_schedule(tmp_path, monkeypatch, q
 
 
 def test_denied_lock_creation_stops_before_submitting_a_draft(tmp_path, monkeypatch, qapp):
-    view = _view(tmp_path / "draft-own.json")
+    from PySide6.QtCore import QLockFile
 
-    def denied(path, *, writing):
-        assert writing
-        error = PermissionError(13, "denied")
-        error.winerror = 5
-        raise error
+    path = tmp_path / "draft-own.json"
+    holder = QLockFile(str(path.with_name(f"{path.name}.lock")))
+    holder.setStaleLockTime(0)
+    assert holder.tryLock(0)
+    try:
+        # A live lock held by another window returns None instead of raising PermissionError (#313).
+        assert recovery.claim_draft(path, writing=True) is None
+    finally:
+        holder.unlock()
 
-    monkeypatch.setattr(manuscript_view, "claim_draft", denied)
+    class _PermissionDeniedLock:
+        LockError = QLockFile.LockError
+
+        def tryLock(self, _timeout: int = 0) -> bool:
+            return False
+
+        def error(self):
+            return QLockFile.LockError.PermissionError
+
+        def removeStaleLockFile(self) -> bool:
+            return False
+
+    monkeypatch.setattr(recovery, "_lock_of", lambda _p: _PermissionDeniedLock())
+    with pytest.raises(PermissionError):
+        recovery.claim_draft(path, writing=True)
+
+    view = _view(path)
     try:
         view.source_edit.insertPlainText("未保存")
         view._recovery_timer.timeout.emit()
@@ -1156,3 +1176,61 @@ def test_denied_lock_creation_stops_before_submitting_a_draft(tmp_path, monkeypa
         assert not view._recovery_timer.isActive() and view._draft_misses == 1
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
+
+
+def test_claim_draft_mkdir_denial_skips_reads_and_raises_on_writes(tmp_path, monkeypatch) -> None:
+    blocked = tmp_path / "no-write" / "draft-own.json"
+    orig_mkdir = Path.mkdir
+
+    def deny_mkdir(self, *args, **kwargs):
+        if self == blocked.parent:
+            raise PermissionError(13, "denied", str(self))
+        return orig_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", deny_mkdir)
+    assert recovery.claim_draft(blocked, writing=False) is None
+    with pytest.raises(PermissionError):
+        recovery.claim_draft(blocked, writing=True)
+
+
+def test_draft_writer_distinguishes_too_large_from_other_workfile_errors(tmp_path) -> None:
+    writer = recovery.DraftWriter()
+    path = tmp_path / "draft-own.json"
+
+    def too_large() -> None:
+        raise manuscript.WorkfileError("workfile_too_large", "too large")
+
+    invalid_payload = manuscript.empty_workfile() | {"source": "甲", "direction": "invalid-dir"}
+    assert writer.submit(too_large).result(timeout=5) is None
+    assert writer.submit(lambda: recovery.save_recovery(path, invalid_payload)).result(timeout=5) == recovery.REFUSED
+
+
+def test_load_seen_digest_prevents_reoffer_when_unlink_and_reread_both_fail(tmp_path, monkeypatch) -> None:
+    folder = tmp_path / "recovery"
+    path = folder / "draft-preexisting.json"
+    _left_behind(path, "已有草稿。", 1_000_000)
+    monkeypatch.setattr(recovery, "_SEEN", {})
+    monkeypatch.setattr(recovery, "_DONE_WITH", {})
+
+    offer = recovery.offer_draft(folder / "draft-own.json", has_recovery_content)
+    assert offer is not None and offer.path == path
+
+    orig_unlink, orig_open = Path.unlink, Path.open
+
+    def deny_unlink(self, missing_ok=False):
+        if self == path:
+            raise PermissionError(13, "denied", str(self))
+        return orig_unlink(self, missing_ok=missing_ok)
+
+    def deny_open(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError(13, "denied", str(self))
+        return orig_open(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", deny_unlink)
+        patch.setattr(Path, "open", deny_open)
+        offer.discard()
+
+    assert path.exists()
+    assert _offered(monkeypatch, folder) is None

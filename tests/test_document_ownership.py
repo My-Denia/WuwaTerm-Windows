@@ -5,12 +5,13 @@ from pathlib import Path
 
 import pytest
 
-from wuwaterm_client import manuscript, semantic_session
+from wuwaterm_client import manuscript, segment_records as sr, semantic_session
 from wuwaterm_client.document.edit_store import DocumentEditStore, _splices
 from wuwaterm_client.document.ownership import (
     Document, edit, land_over, mark, plan, realign,
     translation_of)
 from wuwaterm_client.document.state import decode, encode
+from wuwaterm_client.document_edits import REASON_NOT_APPLICABLE
 
 FIXTURE = json.loads((Path(__file__).parents[1] / "contracts/document-ownership.json").read_text("utf-8"))
 
@@ -216,3 +217,217 @@ def test_two_memory_writes_in_reverse_order_leave_the_middle_review_live_across_
         assert store.payload["target"] == store.ownership.target == expected
         assert session.results[0].current(source, expected)
         assert [u["id"] for u in store.memory_units()] == identities
+
+
+def _make_store(source: str = "", target: str = "", direction: str = "en", doc: Document | None = None):
+    session = semantic_session.Session()
+    store = DocumentEditStore(session, editor_state_provider=dict, on_direction_changed=lambda: False)
+    store.open_document(dict(manuscript.empty_workfile(), source=source, target=target, direction=direction), doc)
+    return store, session
+
+
+def _trusted_term_report(source: str = "漂泊者。", target: str = "Rover.") -> tuple[dict, dict, dict]:
+    cand = {"candidate_id": "c1", "zh": "漂泊者", "en": "Rover", "category": "character"}
+    finding = {
+        "rule": "term_consistency",
+        "verdict": "needs_review",
+        "source_span": {"start": 0, "end": 3, "text": "漂泊者"},
+        "target_span": {"start": 0, "end": 5, "text": "Rover"},
+        "candidates": [cand],
+        "candidates_truncated": False,
+    }
+    report = {
+        "request_id": "req-1",
+        "rule_version": sr.RULE_VERSION,
+        "matcher_revision": "m1",
+        "dictionary": {"schema_version": 1, "source_commit": "abc", "term_count": 10, "revision": "rev-1"},
+        "truncated": False,
+        "coverage": {"evaluated": 1, "not_evaluated": 0, "rules": ["term_consistency"]},
+        "findings": [finding],
+    }
+    snapshot = {"source": source, "target": target, "direction": "en", "report": report}
+    return snapshot, finding, cand
+
+
+def test_memory_units_refreshes_after_target_edit_following_warmup() -> None:
+    doc = Document.seed("甲", "Old", [dict(start=0, end=1, left=0, right=3, drafted=True)])
+    store, _ = _make_store("甲", "Old", "en", doc)
+    warmed = store.memory_units()
+    assert warmed[0]["target"] == [0, 3] and warmed[0]["origin"] == "machine"
+    store.edit_text("target", "Updated", edit=(0, 3, 7))
+    refreshed = store.memory_units()
+    assert refreshed[0]["target"] == [0, 7] and refreshed[0]["origin"] == "hand"
+    pair, _, _ = store.active_memory_context("target", 0)
+    assert store.confirm(pair, "en") is True
+    assert store.memory_units()[0]["confirmed"] == "zh-en"
+
+
+def test_inflight_screening_survives_two_structural_edits_and_rebuilds_review_cache() -> None:
+    long_src = "\n\n".join(f"第{i}段测试内容。" + "文" * 120 for i in range(15))
+    long_tgt = "\n\n".join(f"Paragraph {i} content." + "w" * 120 for i in range(15))
+    doc = Document.reopen(long_src, long_tgt).change("confirm_order")
+    store, session = _make_store(long_src, long_tgt, "en", doc)
+    assert len(store.records(None)) == 2
+    store.current_pairs().keys()
+    assert store.cached_pairs() is not None
+    session.targets[1] = ("sig-1", 0, 10)
+
+    store.edit_text("source", "新增首段。\n\n" + long_src, edit=(0, 0, 7))
+    assert store.cached_pairs() is None
+    store.edit_text("target", "New lead.\n\n" + long_tgt, edit=(0, 0, 11))
+    assert store.cached_pairs() is None
+    store.current_pairs()
+    assert session.targets == {2: ("sig-1", 0, 10)}
+
+
+def test_unlocated_edit_distinguishes_delta_one_from_delta_two_on_duplicate_sentences() -> None:
+    doc1 = Document.seed("甲甲乙", "a1a2b", [
+        dict(start=0, end=1, left=0, right=2, drafted=True),
+        dict(start=1, end=2, left=2, right=4, drafted=True),
+        dict(start=2, end=3, left=4, right=5, drafted=True),
+    ])
+    store1, _ = _make_store("甲甲乙", "a1a2b", "en", doc1)
+    store1.edit_text("source", "甲乙", edit=None)
+    p1 = plan(store1.ownership)
+    assert [r["target"] for r in p1.done] == ["a1", "b"] and not p1.unresolved
+    assert store1.active_memory_context("source", 0)[0].status == "ready"
+
+    doc2 = Document.reopen("A\nA\nB", "a1\na2\nb").change("confirm_order")
+    store2, _ = _make_store("A\nA\nB", "a1\na2\nb", "en", doc2)
+    store2.edit_text("source", "A\nB", edit=None)
+    p2 = plan(store2.ownership)
+    assert [r["target"] for r in p2.done] == ["b"] and len(p2.unresolved) == 1
+
+
+def test_restore_progress_discards_cursor_only_placeholders_but_preserves_completed_segments() -> None:
+    long_src = "\n\n".join(f"第{i}段。" + "甲" * 1000 for i in range(2))
+    long_tgt = "\n\n".join(f"Seg {i}." + "a" * 1000 for i in range(2))
+    base = {**manuscript.empty_workfile(), "source": long_src, "target": long_tgt, "direction": "en"}
+
+    store_cursor, _ = _make_store(long_src, long_tgt, "en")
+    parts = sr.rebuild(store_cursor.payload, store_cursor.current_pairs(), check_limits=False)
+    cursor_only = sr.with_parts(base, sr.set_current(parts, 1))
+    store_cursor.open_document(cursor_only)
+    assert store_cursor.restore_progress(None) == 1
+    assert store_cursor.payload["segments"] == []
+
+    done_segs = list(parts.segments)
+    done_segs[0] = {
+        **done_segs[0],
+        "status": "done",
+        "direction": "en",
+        "alignment_input": "automatic",
+        "basis": {"rule_version": sr.RULE_VERSION, "matcher_revision": "2" * 64,
+                  "dictionary": {"schema_version": "test-schema", "source_commit": "test-commit",
+                                 "term_count": 1, "revision": "1" * 64}},
+        "result": {"truncated": False, "evaluated": 0, "not_evaluated": 0, "findings": []},
+    }
+    completed_parts = sr.Parts(done_segs, [], {"current": 1, "completed": [0]})
+    raw = manuscript.serialize_workfile(sr.with_parts(base, completed_parts))
+    store_done, _ = _make_store()
+    store_done.open_document(manuscript.parse_workfile(raw))
+    assert store_done.restore_progress(None) == 1
+    assert len(store_done.payload["segments"]) == 2
+    assert store_done.payload["progress"] == {"current": 1, "completed": [0]}
+    resaved = manuscript.parse_workfile(manuscript.serialize_workfile(store_done.payload))
+    assert resaved["progress"] == {"current": 1, "completed": [0]}
+
+
+def test_apply_edit_group_boundary_joins_same_session_and_splits_cross_session_undo() -> None:
+    store, _ = _make_store("甲\n乙", "", "en")
+    owner = object()
+    with store.group(store.ownership, owner, joining=True) as joined1:
+        d1 = edit(store.ownership, "target", 0, 0, "A")
+        store.apply_edit({"target": d1.target}, landing=d1)
+        with store.group(store.ownership, owner, joining=True) as joined2:
+            d2 = edit(store.ownership, "target", 1, 1, "\nB")
+            store.apply_edit({"target": d2.target}, landing=d2)
+    assert not joined1 and joined2
+    assert store.payload["target"] == "A\nB"
+    assert store.step_history(undo=True) is not None
+    assert store.payload["target"] == ""
+
+    store2, _ = _make_store("甲", "", "en")
+    with store2.group(store2.ownership, owner, joining=True):
+        same = edit(store2.ownership, "target", 0, 0, "A")
+        store2.apply_edit({"target": same.target}, landing=same)
+        other = Document.reopen("甲", "OTHER")
+        store2.apply_edit({"target": other.target}, landing=other)
+        with store2.group(store2.ownership, owner, joining=True) as joined_other:
+            pass
+    assert not joined_other
+    assert store2.step_history(undo=True) is not None
+    assert store2.payload["target"] == "A"
+
+
+def test_equal_text_paste_at_nonzero_offset_commits_and_rejects_inflight_request() -> None:
+    doc = Document.seed("甲\n乙", "A\nB", [
+        dict(start=0, end=1, left=0, right=1, drafted=True),
+        dict(start=2, end=3, left=2, right=3, drafted=True),
+    ])
+    store, _ = _make_store("甲\n乙", "A\nB", "en", doc)
+    store.ownership = mark(store.ownership, 1, [(2, 3)], over=(2, 3))
+    outcome = store.edit_text("target", "A\nB", edit=(2, 3, 1), pasted=True)
+    assert outcome.committed is True
+    assert land_over(store.ownership, 1, store.ownership.source, 2, 3, "NEW") is None
+
+
+def test_choose_document_returns_not_applicable_after_report_invalidated_or_service_reset() -> None:
+    store, _ = _make_store("漂泊者。", "Rover.", "en")
+    snapshot, finding, cand = _trusted_term_report()
+    store.trusted_snapshots.append(snapshot)
+    store.payload["history"].append(snapshot)
+    assert store.latest_trusted() == snapshot
+
+    # Service switch (#385) rejects confirmation using the prior service's report.
+    store.reset_session_tracking()
+    assert store.latest_trusted() is None
+    res_service = store.choose_document(finding, cand)
+    assert res_service is not None and not res_service.committed and res_service.reason == REASON_NOT_APPLICABLE
+    assert store.payload["choices"] == []
+
+    # Fresh report invalidated by source edit (#382) returns CommandOutcome(not_applicable), not None.
+    store.trusted_snapshots.append(snapshot)
+    assert store.latest_trusted() == snapshot
+    store.edit_text("source", "漂泊者！", edit=(3, 4, 1))
+    res_stale = store.choose_document(finding, cand)
+    assert res_stale is not None and not res_stale.committed and res_stale.reason == REASON_NOT_APPLICABLE
+    assert store.payload["choices"] == []
+
+
+def test_open_document_clears_pending_screening_so_new_doc_targets_are_not_remapped() -> None:
+    long_src = "\n\n".join(f"第{i}段。" + "文" * 120 for i in range(15))
+    long_tgt = "\n\n".join(f"Para {i}." + "w" * 120 for i in range(15))
+    doc1 = Document.reopen(long_src, long_tgt).change("confirm_order")
+    store, session = _make_store(long_src, long_tgt, "en", doc1)
+    store.current_pairs().keys()
+    session.targets[0] = ("old-sig", 0, 5)
+    store.edit_text("source", "头。\n\n" + long_src, edit=(0, 0, 4))
+
+    doc2_src = "\n\n".join(f"新稿{i}。" + "新" * 120 for i in range(15))
+    doc2_tgt = "\n\n".join(f"Fresh {i}." + "f" * 120 for i in range(15))
+    store.open_document(dict(manuscript.empty_workfile(), source=doc2_src, target=doc2_tgt, direction="en"))
+    session.targets = {0: ("new-sig", 0, 5)}
+    store.current_pairs()
+    assert session.targets == {0: ("new-sig", 0, 5)}
+
+
+def test_cross_session_whole_document_replacement_roundtrips_identity_and_content_across_undo_redo() -> None:
+    doc1 = Document.reopen("旧源。", "Old target.").change("confirm_order")
+    store, _ = _make_store("旧源。", "Old target.", "en", doc1)
+    id1 = store.ownership.info["id"]
+
+    doc2 = Document.reopen("新源。", "New target.").change("confirm_order")
+    id2 = doc2.info["id"]
+    assert doc2.journal is not store.ownership.journal and id1 != id2
+    assert store.apply_edit({"source": "新源。", "target": "New target."}, landing=doc2).committed
+
+    assert store.step_history(undo=True) is not None
+    assert store.ownership.info["id"] == id1
+    assert (store.payload["source"], store.payload["target"]) == ("旧源。", "Old target.")
+
+    assert store.step_history(undo=False) is not None
+    assert store.ownership.info["id"] == id2
+    assert (store.payload["source"], store.payload["target"]) == ("新源。", "New target.")
+    saved = manuscript.parse_workfile(manuscript.serialize_workfile(store.payload))
+    assert (saved["source"], saved["target"]) == ("新源。", "New target.")

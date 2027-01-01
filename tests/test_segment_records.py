@@ -1076,3 +1076,62 @@ def test_choice_in_unread_window_moves_once_after_an_edit_in_an_earlier_window()
     assert row["source_start"] == at
     assert row["choices"][0]["source_span"] == {"start": 1, "end": 3, "text": "甲术"}
     assert not store.payload["segment_choice_history"]
+
+
+def test_request_links_scopes_legacy_alignments_for_source_prefix_record() -> None:
+    source, target = "甲。\n\n乙。", "A."
+    listed = [
+        {"source": {"start": 0, "end": 2, "text": "甲。"}, "target": {"start": 0, "end": 2, "text": "A."}},
+        {"source": {"start": 4, "end": 6, "text": "乙。"}, "target": {"start": 0, "end": 2, "text": "A."}},
+    ]
+    payload = {**manuscript.empty_workfile(), "source": source, "target": target, "direction": "en", "alignments": listed}
+    prefix_record = {"index": 0, "source_start": 0, "source_end": 2, "target_start": 0, "target_end": len(target)}
+    whole_record = {"index": 0, "source_start": 0, "source_end": len(source), "target_start": 0, "target_end": len(target)}
+    assert sr.request_links(payload, whole_record) == listed
+    scoped = sr.request_links(payload, prefix_record)
+    assert scoped != listed and len(scoped) == 0
+
+
+def test_term_review_english_grouping_changes_with_direction() -> None:
+    source, target = "Echoes\nEcho", "声骸\n声骸"
+    doc = Document.reopen(source, target).change("confirm_order")
+    report = {
+        "request_id": "r1", "truncated": False,
+        "coverage": {"evaluated": 2, "not_evaluated": 0, "rules": ["term_consistency"]},
+        "findings": [
+            {"rule": "term_consistency", "verdict": "verified_constraint",
+             "source_span": {"start": 0, "end": 6, "text": "Echoes"},
+             "target_span": {"start": 0, "end": 2, "text": "声骸"},
+             "candidates": [{"candidate_id": "echo", "zh": "声骸", "en": "Echo", "category": "term"}],
+             "candidates_truncated": False},
+            {"rule": "term_consistency", "verdict": "needs_review",
+             "source_span": {"start": 7, "end": 11, "text": "Echo"},
+             "target_span": None,
+             "candidates": [{"candidate_id": "echo", "zh": "声骸", "en": "Echo", "category": "term"}],
+             "candidates_truncated": False},
+        ],
+    }
+    zh_review = sr.term_review(doc, {**manuscript.empty_workfile(), "source": source, "target": target, "direction": "zh"}, document=report)
+    en_review = sr.term_review(doc, {**manuscript.empty_workfile(), "source": source, "target": target, "direction": "en"}, document=report)
+    assert len(zh_review.groups) == 1 and zh_review.groups[0]["count"] == 2
+    assert len(en_review.groups) == 2
+
+
+def test_rebuild_relocates_shifted_choice_into_segment_zero() -> None:
+    old_src = "前文 鸣潮" + "甲" * 1000 + "\n\n" + "乙" * 1000
+    old_tgt = "Lead WW" + "a" * 1000 + "\n\n" + "b" * 1000
+    base = {**manuscript.empty_workfile(), "source": old_src, "target": old_tgt, "direction": "en"}
+    parts = sr.rebuild(base, pairs_of(base), check_limits=False)
+    choice = {
+        "source_span": {"start": 3, "end": 5, "text": "鸣潮"},
+        "choice": sr.NOT_A_TERM, "candidate": None, "offered": [], "confirmed": True,
+    }
+    segs = list(parts.segments)
+    segs[0] = {**segs[0], "choices": [choice]}
+    with_choice = sr.with_parts(base, sr.Parts(segs, parts.history, parts.progress))
+    updated = {**with_choice, "source": "新增 " + old_src}
+    rebuilt = sr.rebuild(updated, pairs_of(updated), check_limits=False, reopening=False, batches={"source": [(0, 0, 3)]})
+    assert len(rebuilt.segments[0]["choices"]) == 1
+    assert rebuilt.segments[0]["choices"][0]["source_span"] == {"start": 6, "end": 8, "text": "鸣潮"}
+    assert rebuilt.segments[0]["choices"][0]["confirmed"] is False
+    assert rebuilt.history == []
