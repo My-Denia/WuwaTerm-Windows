@@ -62,6 +62,20 @@ MAX_TM_ENTRIES: Final = 10_000
 MAX_TM_BYTES: Final = 8 * 1_048_576
 MAX_LOOKUP_LIMIT: Final = 50
 TM_FEW_SHOT_MAX_REFERENCES: Final = 3
+_FEW_SHOT_EXACT_LIMIT: Final = 10
+_FEW_SHOT_RARE_TRIGRAMS: Final = 8
+_FEW_SHOT_CANDIDATE_LIMIT: Final = 50
+_FEW_SHOT_DISPATCH_QUERIES: Final = 32
+_FEW_SHOT_ELIGIBLE: Final = (
+    "length(source_text) <= 400 AND length(target_text) <= 400"
+    " AND (? IS NULL OR terms_db_revision IS NULL OR terms_db_revision = ?)"
+    " AND (? IS NULL OR game_version IS NULL OR game_version = ?)"
+)
+_FEW_SHOT_ELIGIBLE_E: Final = (
+    "length(e.source_text) <= 400 AND length(e.target_text) <= 400"
+    " AND (? IS NULL OR e.terms_db_revision IS NULL OR e.terms_db_revision = ?)"
+    " AND (? IS NULL OR e.game_version IS NULL OR e.game_version = ?)"
+)
 
 TM_ERROR_CODES: Final[tuple[str, ...]] = (
     "tm_not_json",
@@ -410,6 +424,82 @@ _MULTILINE_INDEX = (
     " (direction, use_count DESC, updated_at DESC, id DESC)"
     " WHERE instr(source_text, char(10)) > 0 AND instr(target_text, char(10)) > 0"
 )
+_DIR_UPDATED_INDEX = (
+    "CREATE INDEX IF NOT EXISTS tm_entries_dir_updated ON tm_entries"
+    " (direction, updated_at DESC, id DESC)"
+)
+_UPDATED_INDEX = "CREATE INDEX IF NOT EXISTS tm_entries_updated ON tm_entries (updated_at DESC, id DESC)"
+_FTS_TABLE = """
+CREATE VIRTUAL TABLE IF NOT EXISTS tm_fts USING fts5(
+  source_text, target_text,
+  content='tm_entries', content_rowid='id',
+  tokenize='trigram case_sensitive 0',
+  detail='column'
+)
+"""
+_FTS_VOCAB_TABLE = "CREATE VIRTUAL TABLE IF NOT EXISTS tm_fts_v USING fts5vocab(tm_fts, row)"
+_FTS_TRIGGER_AI = """
+CREATE TRIGGER IF NOT EXISTS tm_entries_ai AFTER INSERT ON tm_entries BEGIN
+  INSERT INTO tm_fts(rowid, source_text, target_text)
+  VALUES (new.id, new.source_text, new.target_text);
+END
+"""
+_FTS_TRIGGER_AD = """
+CREATE TRIGGER IF NOT EXISTS tm_entries_ad AFTER DELETE ON tm_entries BEGIN
+  INSERT INTO tm_fts(tm_fts, rowid, source_text, target_text)
+  VALUES ('delete', old.id, old.source_text, old.target_text);
+END
+"""
+_FTS_TRIGGER_AU = """
+CREATE TRIGGER IF NOT EXISTS tm_entries_au
+AFTER UPDATE OF source_text, target_text ON tm_entries
+WHEN old.source_text IS NOT new.source_text OR old.target_text IS NOT new.target_text
+BEGIN
+  INSERT INTO tm_fts(tm_fts, rowid, source_text, target_text)
+  VALUES ('delete', old.id, old.source_text, old.target_text);
+  INSERT INTO tm_fts(rowid, source_text, target_text)
+  VALUES (new.id, new.source_text, new.target_text);
+END
+"""
+_FTS_TABLE_NAMES: Final = frozenset({"tm_fts", "tm_fts_v"})
+_FTS_TRIGGER_NAMES: Final = frozenset({"tm_entries_ai", "tm_entries_ad", "tm_entries_au"})
+_FTS_INDEX_NAMES: Final = frozenset({"tm_entries_dir_updated", "tm_entries_updated"})
+
+
+def _fts_quote(token: str) -> str:
+    return '"' + token.replace('"', '""') + '"'
+
+
+def _trigrams_unique(text: str) -> list[str]:
+    low = text.lower()
+    return list(dict.fromkeys(low[i : i + 3] for i in range(max(0, len(low) - 2))))
+
+
+def _cover_trigrams(text: str) -> list[str]:
+    """Non-overlapping trigrams plus final trigram covering the whole substring."""
+    n = len(text)
+    if n < 3:
+        return []
+    tokens = [text[i : i + 3] for i in range(0, n - 2, 3)]
+    last = text[n - 3 : n]
+    if tokens[-1] != last:
+        tokens.append(last)
+    seen: set[str] = set()
+    unique: list[str] = []
+    for token in tokens:
+        key = token.lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(token)
+    return unique
+
+
+def _escape_like(text: str) -> str:
+    return text.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+
+
+def _is_caseless_non_ascii(text: str) -> bool:
+    return not text.isascii() and all(ch.lower() == ch.upper() == ch.casefold() for ch in text)
 
 
 def _candidate(connection: sqlite3.Connection, entry: dict, keys: dict) -> sqlite3.Row | None:
@@ -423,16 +513,25 @@ def _candidate(connection: sqlite3.Connection, entry: dict, keys: dict) -> sqlit
 
 
 _COLUMNS = (*_ENTRY_KEYS, "source_hash", "source_norm", "source_masked")
+_META_COLUMNS = tuple(k for k in _COLUMNS if k not in ("source_text", "target_text"))
 _INSERT = f"INSERT INTO tm_entries ({', '.join(_COLUMNS)}) VALUES ({', '.join(':' + k for k in _COLUMNS)})"
 _UPDATE = "UPDATE tm_entries SET " + ", ".join(f"{k} = :{k}" for k in _COLUMNS) + " WHERE id = :id"
+_UPDATE_META = "UPDATE tm_entries SET " + ", ".join(f"{k} = :{k}" for k in _META_COLUMNS) + " WHERE id = :id"
 
 
-def _save(connection: sqlite3.Connection, entry: dict, keys: dict, row_id: int | None) -> TmEntry:
+def _save(
+    connection: sqlite3.Connection,
+    entry: dict,
+    keys: dict,
+    row_id: int | None,
+    *,
+    text_changed: bool = True,
+) -> TmEntry:
     values = entry | keys
     if row_id is None:
         row_id = connection.execute(_INSERT, values).lastrowid
     else:
-        connection.execute(_UPDATE, dict(values, id=row_id))
+        connection.execute(_UPDATE if text_changed else _UPDATE_META, dict(values, id=row_id))
     return TmEntry(id=row_id, **values)
 
 
@@ -509,18 +608,54 @@ class TranslationMemory:
     def _verify_existing(self) -> bool:
         """Refuses a file that is not this format instead of writing into it.
 
-        Returns False for an empty file or an interrupted first initialization.
+        Returns False for an empty file, an interrupted first initialization,
+        or an older v1 file missing the FTS5 trigram index / triggers.
         """
         try:
             connection = self._connect()
         except sqlite3.Error as exc:
             raise TmError("tm_unreadable", type(exc).__name__) from None
         try:
-            return self._schema_ready(connection)
+            return self._schema_ready(connection) and self._fts_ready(connection)
         except sqlite3.Error as exc:
             raise TmError("tm_unreadable", type(exc).__name__) from None
         finally:
             connection.close()
+
+    @staticmethod
+    def _fts_ready(connection: sqlite3.Connection) -> bool:
+        rows = connection.execute(
+            "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'trigger', 'index')"
+        ).fetchall()
+        tables = {name for kind, name in rows if kind == "table"}
+        triggers = {name for kind, name in rows if kind == "trigger"}
+        indexes = {name for kind, name in rows if kind == "index"}
+        return (
+            _FTS_TABLE_NAMES <= tables
+            and _FTS_TRIGGER_NAMES <= triggers
+            and _FTS_INDEX_NAMES <= indexes
+        )
+
+    @staticmethod
+    def _ensure_fts(connection: sqlite3.Connection) -> None:
+        rows = connection.execute(
+            "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'trigger', 'index')"
+        ).fetchall()
+        tables = {name for kind, name in rows if kind == "table"}
+        triggers = {name for kind, name in rows if kind == "trigger"}
+        indexes = {name for kind, name in rows if kind == "index"}
+        if _FTS_INDEX_NAMES - indexes:
+            connection.execute(_DIR_UPDATED_INDEX)
+            connection.execute(_UPDATED_INDEX)
+        needs_rebuild = "tm_fts" not in tables or not (_FTS_TRIGGER_NAMES <= triggers)
+        if needs_rebuild or "tm_fts_v" not in tables:
+            connection.execute(_FTS_TABLE)
+            connection.execute(_FTS_VOCAB_TABLE)
+            connection.execute(_FTS_TRIGGER_AI)
+            connection.execute(_FTS_TRIGGER_AD)
+            connection.execute(_FTS_TRIGGER_AU)
+            if needs_rebuild:
+                connection.execute("INSERT INTO tm_fts(tm_fts) VALUES('rebuild')")
 
     @contextlib.contextmanager
     def _write_transaction(self, *, preserve_empty_legacy: bool = False) -> Iterator[sqlite3.Connection]:
@@ -546,6 +681,7 @@ class TranslationMemory:
             connection.execute(_NORM_INDEX)
             connection.execute(_MASK_INDEX)
             connection.execute(_MULTILINE_INDEX)
+            self._ensure_fts(connection)
             yield connection
         if prior_cache is not None:
             (cached_dir, cached_rev), cached_entries = prior_cache
@@ -629,11 +765,13 @@ class TranslationMemory:
     ) -> list[TmEntry]:
         """Entries for the manager, newest first, filtered by text and direction.
 
-        ``query`` is a case-insensitive substring of the source or the target,
-        compared in Python because SQLite's ``lower()`` only folds ASCII.
+        Uses the FTS5 trigram index (``CROSS JOIN`` to force FTS5 as the outer
+        loop) with exact Python ``casefold()`` verification for queries of 3+
+        characters, and a streaming SQLite fallback for shorter queries.
         """
         if direction is not None and direction not in TM_DIRECTION_VALUES:
             raise TmError("tm_invalid_content", "direction")
+        raw_query = ""
         needle = None
         if query is not None:
             if not isinstance(query, str) or len(query) > 400:
@@ -642,28 +780,81 @@ class TranslationMemory:
                 raise TmError("tm_nul", "query")
             if re.search(r"[\ud800-\udfff]", query):
                 raise TmError("tm_surrogate", "query")
-            needle = query.strip().casefold() or None
+            raw_query = query.strip()
+            needle = raw_query.casefold() or None
         if limit is not None:
             _bounded_limit(limit)
-        sql = "SELECT * FROM tm_entries"
-        parameters: list[object] = []
-        if direction is not None:
-            sql += " WHERE direction = ?"
-            parameters.append(direction)
-        sql += " ORDER BY updated_at DESC, id DESC"
-        if needle is None and limit is not None:
-            sql += " LIMIT ?"
-            parameters.append(limit)
-        found = []
-        for row in self._rows(sql, parameters):
-            entry = TmEntry(**row)
-            if needle is not None and needle not in entry.source_text.casefold() \
-                    and needle not in entry.target_text.casefold():
-                continue
-            found.append(entry)
-            if limit is not None and len(found) >= limit:
-                break
-        return found
+        if needle is None:
+            sql = "SELECT * FROM tm_entries"
+            parameters: list[object] = []
+            if direction is not None:
+                sql += " WHERE direction = ?"
+                parameters.append(direction)
+            sql += " ORDER BY updated_at DESC, id DESC"
+            if limit is not None:
+                sql += " LIMIT ?"
+                parameters.append(limit)
+            return [TmEntry(**row) for row in self._rows(sql, parameters)]
+        with self._read_connection() as connection:
+            if connection is None:
+                return []
+            if len(raw_query) >= 3:
+                expr = " AND ".join(_fts_quote(token) for token in _cover_trigrams(raw_query))
+                # CROSS JOIN forces SQLite to drive from tm_fts rather than scanning
+                # tm_entries_dir_updated and probing the virtual table per row.
+                sql = (
+                    "SELECT e.* FROM tm_fts f CROSS JOIN tm_entries e ON e.id = f.rowid"
+                    " WHERE tm_fts MATCH ?"
+                )
+                parameters = [expr]
+                if direction is not None:
+                    sql += " AND e.direction = ?"
+                    parameters.append(direction)
+                sql += " ORDER BY e.updated_at DESC, e.id DESC"
+                found: list[TmEntry] = []
+                for row in connection.execute(sql, parameters):
+                    if needle in row["source_text"].casefold() or needle in row["target_text"].casefold():
+                        found.append(TmEntry(**row))
+                        if limit is not None and len(found) >= limit:
+                            break
+                return found
+
+            # Queries shorter than 3 characters cannot use FTS5 trigram.
+            clauses: list[str] = []
+            parameters = []
+            if direction is not None:
+                clauses.append("direction = ?")
+                parameters.append(direction)
+            if raw_query.isascii():
+                pattern = f"%{_escape_like(raw_query)}%"
+                clauses.append("(source_text LIKE ? ESCAPE '!' OR target_text LIKE ? ESCAPE '!')")
+                parameters.extend((pattern, pattern))
+                sql = "SELECT * FROM tm_entries WHERE " + " AND ".join(clauses)
+                sql += " ORDER BY updated_at DESC, id DESC"
+                if limit is not None:
+                    sql += " LIMIT ?"
+                    parameters.append(limit)
+                return [TmEntry(**row) for row in connection.execute(sql, parameters)]
+            if _is_caseless_non_ascii(raw_query):
+                clauses.append("(instr(source_text, ?) > 0 OR instr(target_text, ?) > 0)")
+                parameters.extend((raw_query, raw_query))
+                sql = "SELECT * FROM tm_entries WHERE " + " AND ".join(clauses)
+                sql += " ORDER BY updated_at DESC, id DESC"
+                if limit is not None:
+                    sql += " LIMIT ?"
+                    parameters.append(limit)
+                return [TmEntry(**row) for row in connection.execute(sql, parameters)]
+            sql = "SELECT * FROM tm_entries"
+            if clauses:
+                sql += " WHERE " + " AND ".join(clauses)
+            sql += " ORDER BY updated_at DESC, id DESC"
+            found = []
+            for row in connection.execute(sql, parameters):
+                if needle in row["source_text"].casefold() or needle in row["target_text"].casefold():
+                    found.append(TmEntry(**row))
+                    if limit is not None and len(found) >= limit:
+                        break
+            return found
 
     # -- writing -----------------------------------------------------------
 
@@ -698,7 +889,17 @@ class TranslationMemory:
                 entry = _dispatch("confirm_entry", existing=_portable(row), candidate=candidate, stamp=stamp)
             elif connection.execute("SELECT COUNT(*) FROM tm_entries").fetchone()[0] >= MAX_TM_ENTRIES:
                 raise TmError("tm_too_many_entries")
-            stored = _save(connection, entry, keys, row["id"] if row else None)
+            stored = _save(
+                connection,
+                entry,
+                keys,
+                row["id"] if row else None,
+                text_changed=(
+                    row is None
+                    or row["source_text"] != entry["source_text"]
+                    or row["target_text"] != entry["target_text"]
+                ),
+            )
             _check_export(connection, stamp)
             return stored
 
@@ -747,7 +948,16 @@ class TranslationMemory:
             clash = _candidate(connection, entry, keys)
             if clash and clash["id"] != entry_id:
                 raise TmError("tm_duplicate_entry", f"entries[{entry_id}]")
-            stored = _save(connection, entry, keys, entry_id)
+            stored = _save(
+                connection,
+                entry,
+                keys,
+                entry_id,
+                text_changed=(
+                    row["source_text"] != entry["source_text"]
+                    or row["target_text"] != entry["target_text"]
+                ),
+            )
             _check_export(connection, stamp)
             return stored
 
@@ -890,20 +1100,177 @@ class TranslationMemory:
         return tuple(self.few_shot_batch([source], direction, current_terms_db_revision,
                                          current_game_version, limit)[0])
 
+    def _few_shot_candidates(
+        self,
+        connection: sqlite3.Connection,
+        source: str,
+        direction: str,
+        terms: str | None,
+        game: str | None,
+        df_cache: dict[str, int],
+    ) -> list[int]:
+        keys = _keys(source)
+        norm = keys["source_norm"]
+        masked = keys["source_masked"]
+        if not norm:
+            return []
+        sql_terms = terms if isinstance(terms, str) else None
+        sql_game = game if isinstance(game, str) else None
+
+        # 1. Exact normalized & numeric-masked hits via B-tree indexes.
+        exact_ids: list[int] = [
+            row[0]
+            for row in connection.execute(
+                f"SELECT id FROM tm_entries"
+                f" WHERE direction = ? AND source_norm = ? AND {_FEW_SHOT_ELIGIBLE}"
+                f" ORDER BY use_count DESC, updated_at DESC, id DESC LIMIT ?",
+                (direction, norm, sql_terms, sql_terms, sql_game, sql_game, _FEW_SHOT_EXACT_LIMIT),
+            )
+        ]
+        if "\0" in masked:
+            exact_ids.extend(
+                row[0]
+                for row in connection.execute(
+                    f"SELECT id FROM tm_entries"
+                    f" WHERE direction = ? AND source_masked = ? AND {_FEW_SHOT_ELIGIBLE}"
+                    f" ORDER BY use_count DESC, updated_at DESC, id DESC LIMIT ?",
+                    (direction, masked, sql_terms, sql_terms, sql_game, sql_game, _FEW_SHOT_EXACT_LIMIT),
+                )
+            )
+
+        # 2. Short query (<3 chars): 1-char sources have no n-grams in Rust few_shot;
+        # 2-char sources have a single bigram, so ordering shortest source_norm first
+        # keeps every candidate able to reach the 0.35 Jaccard threshold inside LIMIT.
+        if len(norm) < 3:
+            if len(norm) < 2:
+                return sorted(set(exact_ids))
+            if norm.isascii() or _is_caseless_non_ascii(norm):
+                pattern = f"%{_escape_like(norm)}%"
+                like_ids = [
+                    row[0]
+                    for row in connection.execute(
+                        f"SELECT id FROM tm_entries"
+                        f" WHERE direction = ? AND {_FEW_SHOT_ELIGIBLE}"
+                        f" AND source_norm LIKE ? ESCAPE '!'"
+                        f" ORDER BY length(source_norm) ASC, use_count DESC, updated_at DESC, id ASC LIMIT ?",
+                        (direction, sql_terms, sql_terms, sql_game, sql_game, pattern, _FEW_SHOT_CANDIDATE_LIMIT),
+                    )
+                ]
+            else:
+                needle = norm.casefold()
+                like_ids = []
+                cursor = connection.execute(
+                    f"SELECT id, source_norm FROM tm_entries"
+                    f" WHERE direction = ? AND {_FEW_SHOT_ELIGIBLE}"
+                    f" ORDER BY length(source_norm) ASC, use_count DESC, updated_at DESC, id ASC",
+                    (direction, sql_terms, sql_terms, sql_game, sql_game),
+                )
+                for rid, candidate_norm in cursor:
+                    if needle in candidate_norm.casefold():
+                        like_ids.append(rid)
+                        if len(like_ids) >= _FEW_SHOT_CANDIDATE_LIMIT:
+                            break
+            return sorted(set(exact_ids + like_ids))
+
+        # 3. Long query (>=3 chars): look up trigram document frequencies in
+        # fts5vocab(tm_fts, row) and recall Top-50 by BM25 using only the rarest
+        # 8 trigrams (never full-trigram OR).
+        trigrams = _trigrams_unique(norm)
+        stripped = source.strip()
+        if stripped != norm:
+            seen_tri = set(trigrams)
+            trigrams.extend(t for t in _trigrams_unique(stripped) if t not in seen_tri)
+        if not trigrams:
+            return sorted(set(exact_ids))
+        missing = [t for t in trigrams if t not in df_cache]
+        for chunk in batched(missing, 500):
+            placeholders = ",".join("?" for _ in chunk)
+            found_df = dict(
+                connection.execute(
+                    f"SELECT term, doc FROM tm_fts_v WHERE term IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+            )
+            for t in chunk:
+                df_cache[t] = found_df.get(t, 0)
+        scored = sorted((df_cache[t], t) for t in trigrams if df_cache[t] > 0)
+        chosen = [t for _doc, t in scored[:_FEW_SHOT_RARE_TRIGRAMS]]
+        if not chosen:
+            return sorted(set(exact_ids))
+        expr = "source_text : (" + " OR ".join(_fts_quote(t) for t in chosen) + ")"
+        fts_ids = [
+            row[0]
+            for row in connection.execute(
+                f"SELECT f.rowid FROM tm_fts f CROSS JOIN tm_entries e ON e.id = f.rowid"
+                f" WHERE tm_fts MATCH ? AND e.direction = ? AND {_FEW_SHOT_ELIGIBLE_E}"
+                f" ORDER BY bm25(tm_fts) LIMIT ?",
+                (expr, direction, sql_terms, sql_terms, sql_game, sql_game, _FEW_SHOT_CANDIDATE_LIMIT),
+            )
+        ]
+        return sorted(set(exact_ids + fts_ids))
+
     def few_shot_batch(self, sources: Sequence[str], direction: str, terms: str | None,
                        game: str | None, limit: int = TM_FEW_SHOT_MAX_REFERENCES) -> list[list[dict]]:
         """One SQLite snapshot for all requested read-only model examples."""
-        rows = self._rows("SELECT * FROM tm_entries WHERE direction = ? ORDER BY id", (direction,))
-        entries = [_portable(row) for row in rows]
-        result = []
-        for chunk in batched(sources, MAX_TM_ENTRIES):
+        if not sources:
+            return []
+        if not all(isinstance(text, str) for text in sources):
+            raise TmError("tm_invalid_content")
+        unique_sources = list(dict.fromkeys(sources))
+        eff_limit = min(limit, TM_FEW_SHOT_MAX_REFERENCES)
+        per_source_ids: dict[str, list[int]] = {}
+        rows_by_id: dict[int, dict[str, Any]] = {}
+        with self._read_connection() as connection:
+            if connection is not None and direction in TM_DIRECTION_VALUES:
+                connection.execute("BEGIN")
+                df_cache: dict[str, int] = {}
+                union_ids: set[int] = set()
+                for text in unique_sources:
+                    cands = self._few_shot_candidates(connection, text, direction, terms, game, df_cache)
+                    per_source_ids[text] = cands
+                    union_ids.update(cands)
+                if union_ids:
+                    for chunk in batched(sorted(union_ids), 500):
+                        placeholders = ",".join("?" for _ in chunk)
+                        for row in connection.execute(
+                            f"SELECT * FROM tm_entries WHERE id IN ({placeholders}) ORDER BY id",
+                            chunk,
+                        ):
+                            rows_by_id[row["id"]] = _portable(row)
+
+        results_by_source: dict[str, list[dict]] = {}
+        batch_sources: list[str] = []
+        batch_ids: set[int] = set()
+
+        def flush() -> None:
+            if not batch_sources:
+                return
+            entries = [rows_by_id[rid] for rid in sorted(batch_ids)]
             queries = [
                 {"source": text, "direction": direction, "current_terms_db_revision": terms,
-                 "current_game_version": game, "limit": min(limit, TM_FEW_SHOT_MAX_REFERENCES)}
-                for text in chunk
+                 "current_game_version": game, "limit": eff_limit}
+                for text in batch_sources
             ]
-            result.extend(_dispatch("few_shot", entries=entries, queries=queries))
-        return result
+            for text, hits in zip(
+                batch_sources,
+                _dispatch("few_shot", entries=entries, queries=queries),
+                strict=True,
+            ):
+                results_by_source[text] = hits
+            batch_sources.clear()
+            batch_ids.clear()
+
+        for text in unique_sources:
+            cands = per_source_ids.get(text, ())
+            if batch_sources and (
+                len(batch_sources) >= _FEW_SHOT_DISPATCH_QUERIES
+                or len(batch_ids.union(cands)) > MAX_TM_ENTRIES
+            ):
+                flush()
+            batch_sources.append(text)
+            batch_ids.update(cands)
+        flush()
+        return [list(results_by_source[text]) for text in sources]
 
     def reference_revision(self):
         """Changes when the eligible example pool may have changed."""
@@ -990,7 +1357,17 @@ class TranslationMemory:
                 row = None if replace else _candidate(connection, entry, keys)
                 if row is not None:
                     entry = _dispatch("merge_pair", existing=_portable(row), incoming=entry)
-                _save(connection, entry, keys, row["id"] if row else None)
+                _save(
+                    connection,
+                    entry,
+                    keys,
+                    row["id"] if row else None,
+                    text_changed=(
+                        row is None
+                        or row["source_text"] != entry["source_text"]
+                        or row["target_text"] != entry["target_text"]
+                    ),
+                )
             _check_export(connection, self._clock())
         return result
 

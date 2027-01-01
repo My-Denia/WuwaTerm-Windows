@@ -1303,3 +1303,293 @@ def test_single_line_writes_preserve_empty_legacy_cache_and_push_down_limit(stor
     limited = store.entries(limit=3)
     assert len(limited) == 3
     assert "LIMIT ?" in seen_sql[-1][0] and seen_sql[-1][1][-1] == 3
+
+
+# -- SQLite FTS5 trigram index & guardrails -----------------------------------
+
+
+def test_legacy_db_without_fts5_migrates_in_one_transaction_and_reopens_idempotently(tmp_path, monkeypatch):
+    """Opening a pre-FTS5 v1 database creates tm_fts/tm_fts_v/triggers, rebuilds
+    in one transaction, switches to WAL, and reopens with zero extra writes."""
+    path = tmp_path / "legacy_tm.sqlite3"
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("PRAGMA journal_mode = DELETE")
+        conn.execute(tm._SCHEMA_TABLE)
+        conn.execute(tm._ENTRIES_TABLE)
+        conn.executemany(
+            "INSERT INTO tm_schema (key, value) VALUES (?, ?)",
+            [("format", tm.TM_FORMAT), ("schema_version", str(tm.TM_SCHEMA_VERSION))],
+        )
+        conn.execute(tm._CANDIDATE_INDEX)
+        conn.execute(tm._NORM_INDEX)
+        conn.execute(tm._MASK_INDEX)
+        seed_rows = [
+            ("打开宝箱获得奖励", "Open the chest to claim the reward", "en"),
+            ("Café Résumé：黑海岸加密档案", "Café Résumé: Black Shores archive", "en"),
+            ("今汐与守岸人", "Jinhsi and Shorekeeper", "en"),
+        ]
+        for idx, (src, tgt, direction) in enumerate(seed_rows):
+            row = _entry(idx, source_text=src, target_text=tgt, direction=direction, terms_db_revision="r14")
+            conn.execute(tm._INSERT, row | tm._keys(src))
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Opening migrates automatically without altering tm_schema or tm_entries columns.
+    store = tm.TranslationMemory(path, clock=lambda: STAMP)
+    assert store.usable and len(store) == 3
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        assert dict(db.execute("SELECT key, value FROM tm_schema")) == {
+            "format": "wuwaterm-tm-v1",
+            "schema_version": "1",
+        }
+        cols = [row[1] for row in db.execute("PRAGMA table_info(tm_entries)")]
+        assert cols == [
+            "id", "direction", "source_text", "source_norm", "source_masked", "source_hash",
+            "target_text", "prev_source_hash", "next_source_hash", "origin",
+            "terms_db_revision", "game_version", "note", "use_count", "created_at", "updated_at",
+        ]
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        triggers = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")}
+        assert {"tm_fts", "tm_fts_v"} <= tables
+        assert {"tm_entries_ai", "tm_entries_ad", "tm_entries_au"} <= triggers
+        db.execute("INSERT INTO tm_fts(tm_fts) VALUES('integrity-check')")
+
+    assert [e.source_text for e in store.entries(query="CAFÉ RÉSUMÉ")] == ["Café Résumé：黑海岸加密档案"]
+    assert [e.source_text for e in store.entries(query="今汐")] == ["今汐与守岸人"]
+    refs = store.select_tm_few_shot_references("请打开宝箱获得奖励", "en", current_terms_db_revision="r14")
+    assert refs and refs[0]["source"] == "打开宝箱获得奖励"
+
+    # Reopening a migrated DB is idempotent: no write transaction or rebuild runs.
+    writes = 0
+    orig_tx = tm.TranslationMemory._write_transaction
+
+    def spy_tx(self, *args, **kwargs):
+        nonlocal writes
+        writes += 1
+        return orig_tx(self, *args, **kwargs)
+
+    monkeypatch.setattr(tm.TranslationMemory, "_write_transaction", spy_tx)
+    reopened = tm.TranslationMemory(path, clock=lambda: STAMP)
+    assert reopened.usable and writes == 0
+
+    # If a trigger is dropped and data drifts, reopening repairs trigger + rebuilds.
+    monkeypatch.setattr(tm.TranslationMemory, "_write_transaction", orig_tx)
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TRIGGER tm_entries_au")
+        db.execute("UPDATE tm_entries SET source_text = '修复后的文本段落' WHERE id = 1")
+        db.commit()
+    repaired = tm.TranslationMemory(path, clock=lambda: STAMP)
+    assert repaired.usable
+    assert [e.source_text for e in repaired.entries(query="修复后的文本")] == ["修复后的文本段落"]
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO tm_fts(tm_fts) VALUES('integrity-check')")
+
+
+def test_concordance_fts5_cross_join_unicode_short_queries_and_false_positive_filtering(store):
+    store.add("今汐在黑海岸整理档案", "Jinhsi organizes archives at Black Shores", "en")
+    store.add("声骸强化成功", "Echo tuning succeeded", "en")
+    store.add("Café Résumé：黑海岸加密报告", "Café Résumé: Black Shores report", "en")
+    store.add("Über-Resonance 能量协议", "Über-Resonance energy protocol", "en")
+    store.add("abc---def", "non-adjacent trigrams", "en")
+    store.add("abc", "def", "en")
+    store.add("abcdef", "true contiguous match", "en")
+    store.add("Éclair", "pastry", "en")
+    store.add('foo:bar*baz "quoted" NOT OR AND', "special syntax target", "en")
+
+    # < 3 char Chinese, ASCII, and cased non-ASCII short queries.
+    assert [e.source_text for e in store.entries(query="今汐")] == ["今汐在黑海岸整理档案"]
+    assert [e.source_text for e in store.entries(query="声骸")] == ["声骸强化成功"]
+    assert [e.source_text for e in store.entries(query="汐")] == ["今汐在黑海岸整理档案"]
+    assert [e.source_text for e in store.entries(query="éc")] == ["Éclair"]
+
+    # 3+ char Unicode case-insensitive queries (both source and target).
+    assert [e.source_text for e in store.entries(query="CAFÉ RÉSUMÉ")] == ["Café Résumé：黑海岸加密报告"]
+    assert [e.source_text for e in store.entries(query="über-resonance")] == ["Über-Resonance 能量协议"]
+    assert [e.source_text for e in store.entries(query="JINHSI")] == ["今汐在黑海岸整理档案"]
+    assert {e.source_text for e in store.entries(query="黑海岸")} == {
+        "今汐在黑海岸整理档案",
+        "Café Résumé：黑海岸加密报告",
+    }
+
+    # detail='column' false-positive filtering: neither non-adjacent trigrams in one
+    # column nor trigrams split across source/target may match "abcdef".
+    assert [e.source_text for e in store.entries(query="abcdef")] == ["abcdef"]
+
+    # FTS5 operator characters and quotes are safely escaped.
+    for query in ("foo:bar*baz", '"quoted"', "NOT OR AND"):
+        assert [e.target_text for e in store.entries(query=query)] == ["special syntax target"]
+
+    # Guardrail 2: verify CROSS JOIN forces SQLite to drive from tm_fts first.
+    with store._read_connection() as conn:
+        plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT e.* FROM tm_fts f CROSS JOIN tm_entries e ON e.id = f.rowid"
+            " WHERE tm_fts MATCH ? AND e.direction = ?"
+            " ORDER BY e.updated_at DESC, e.id DESC",
+            ('"黑海岸"', "en"),
+        ).fetchall()
+    assert plan and "VIRTUAL TABLE" in str(plan[0][-1]), plan
+
+
+def test_fts5_triggers_sync_mutations_and_skip_use_count_updates(tmp_path):
+    moments = [STAMP, LATER, THIRD, THIRD]
+    store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: moments.pop(0))
+    added = store.add("初始文本段落", "Initial paragraph", "en", terms_db_revision="r1")
+    assert [e.id for e in store.entries(query="初始文本")] == [added.id]
+
+    # Repeat confirmation increments use_count without touching source/target in SQL or FTS5.
+    traced_updates: list[str] = []
+    orig_connect = store._connect
+
+    def traced_connect():
+        conn = orig_connect()
+        conn.set_trace_callback(lambda sql: traced_updates.append(sql) if sql.startswith("UPDATE tm_entries") else None)
+        return conn
+
+    store._connect = traced_connect
+    repeated = store.add("初始文本段落", "Initial paragraph", "en", terms_db_revision="r1")
+    store._connect = orig_connect
+    assert repeated.use_count == 2
+    assert traced_updates and "source_text" not in traced_updates[-1] and "target_text" not in traced_updates[-1]
+
+    # Raw SQL updating only use_count must not fire tm_entries_au (total_changes == 1).
+    with sqlite3.connect(store.path) as db:
+        before_changes = db.total_changes
+        db.execute("UPDATE tm_entries SET use_count = use_count + 1 WHERE id = ?", (added.id,))
+        db.commit()
+        assert db.total_changes - before_changes == 1
+        db.execute("INSERT INTO tm_fts(tm_fts) VALUES('integrity-check')")
+
+    # Text update synchronizes FTS5 immediately: old text gone, new text searchable.
+    store.update(added.id, "更新后的段落", "Updated paragraph", "en", terms_db_revision="r1")
+    assert store.entries(query="初始文本") == []
+    assert [e.id for e in store.entries(query="更新后的")] == [added.id]
+    refs = store.select_tm_few_shot_references("请看更新后的段落", "en", current_terms_db_revision="r1")
+    assert refs and refs[0]["target"] == "Updated paragraph"
+
+    # Delete removes FTS5 postings cleanly and passes integrity-check.
+    store.remove(added.id)
+    assert store.entries(query="更新后的") == []
+    assert store.select_tm_few_shot_references("更新后的段落", "en", current_terms_db_revision="r1") == ()
+    with sqlite3.connect(store.path) as db:
+        db.execute("INSERT INTO tm_fts(tm_fts) VALUES('integrity-check')")
+
+
+def test_large_memory_over_10k_serves_concordance_and_few_shot_without_refusal(tmp_path):
+    """Stores with >10,000 rows serve Concordance and few-shot retrieval via FTS5
+    without hitting tm_too_many_entries, while keeping strict auto-reuse safety."""
+    path = tmp_path / "tm_12k.sqlite3"
+    store = tm.TranslationMemory(path, clock=lambda: STAMP)
+    # Seed 12,000 rows directly in one transaction to simulate a large local store.
+    total_rows = 12_000
+    with store._write_transaction() as conn:
+        # Disable triggers during bulk synthetic seeding, then rebuild once.
+        conn.execute("DROP TRIGGER tm_entries_ai")
+        names = ("今汐", "长离", "散华", "漂泊者", "忌炎", "维里奈", "白芷", "安可", "椿", "菲比")
+        skills = ("共鸣解放", "共鸣技能", "重击", "普攻", "延奏技能", "变奏技能")
+        elems = ("衍射", "热熔", "气动", "冷凝", "导电", "湮灭")
+        base_rows = [
+            ("今汐", "Jinhsi", "r-new", "4.0"),
+            ("好好好", "Very good", "r-new", "4.0"),
+            ("Café Résumé：黑海岸加密档案。", "Café Résumé: Black Shores encrypted archive.", "r-new", "4.0"),
+            ("请立即开启黑海岸地下终端并核验频谱。", "Immediately open the Black Shores underground terminal and verify frequencies.", "r-new", "4.0"),
+            ("切勿开启黑海岸地下终端，请等待指令。", "Do not open the Black Shores underground terminal; await orders.", "r-new", "4.0"),
+            ("获得100点共鸣能量", "Gain 100 Resonance Energy", "r-old", "3.0"),
+            ("获得200点共鸣能量", "Gain 200 Resonance Energy", "r-new", "4.0"),
+        ]
+        for idx, (src, tgt, rev, game) in enumerate(base_rows):
+            row = _entry(idx, source_text=src, target_text=tgt, terms_db_revision=rev, game_version=game)
+            conn.execute(tm._INSERT, row | tm._keys(src))
+        # Fast deterministic synthetic rows for the remaining entries (no per-row FFI needed).
+        for idx in range(len(base_rows), total_rows):
+            n = names[idx % len(names)]
+            sk = skills[(idx // 10) % len(skills)]
+            el = elems[(idx // 60) % len(elems)]
+            pct = 1 + (idx % 99)
+            sec = 1 + (idx // 99) % 120
+            src = f"{n}施放{sk}后，{el}伤害提升{pct}%，持续{sec}秒（编号{idx}）。"
+            tgt = f"After {n} casts {sk}, {el} DMG +{pct}% for {sec}s (#{idx})."
+            conn.execute(
+                tm._INSERT,
+                {
+                    "direction": "en",
+                    "source_text": src,
+                    "target_text": tgt,
+                    "prev_source_hash": None,
+                    "next_source_hash": None,
+                    "origin": "human_confirmed",
+                    "terms_db_revision": "r-new",
+                    "game_version": "4.0",
+                    "note": "",
+                    "use_count": 1 + (idx % 5),
+                    "created_at": STAMP,
+                    "updated_at": STAMP,
+                    "source_hash": f"{idx:064x}",
+                    "source_norm": src,
+                    "source_masked": f"{n}施放{sk}后，{el}伤害提升\0%，持续\0秒（编号\0）。",
+                },
+            )
+        conn.execute(tm._FTS_TRIGGER_AI)
+        conn.execute("INSERT INTO tm_fts(tm_fts) VALUES('rebuild')")
+
+    assert len(store) == total_rows
+
+    # 1. Concordance search (>10k): 3+ char, Unicode folding, and 2-char CJK short query.
+    assert [e.source_text for e in store.entries(query="CAFÉ RÉSUMÉ", direction="en", limit=10)] == [
+        "Café Résumé：黑海岸加密档案。"
+    ]
+    assert len(store.entries(query="共鸣解放", direction="en", limit=20)) == 20
+    assert len(store.entries(query="今汐", direction="en", limit=20)) == 20
+
+    # 2. few_shot_batch & single-sentence lookup (>10k): never raises tm_too_many_entries.
+    batch_queries = [
+        "请立即开启黑海岸地下终端并核验频谱！",
+        "获得350点共鸣能量",
+        "好好",
+        "今汐施放共鸣解放后，衍射伤害提升50%，持续10秒（编号10000）！",
+        "完全不存在于翻译记忆中的随机无关句XYZ987。",
+    ]
+    batch = store.few_shot_batch(batch_queries, "en", "r-new", "4.0")
+    assert len(batch) == len(batch_queries)
+    # Near-paraphrase recalls the right terminal sentence as Top-1.
+    assert batch[0] and batch[0][0]["source"] == "请立即开启黑海岸地下终端并核验频谱。"
+    # Masked numeric match skips known-stale r-old and returns fresh r-new.
+    assert batch[1] == [
+        {"source": "获得200点共鸣能量", "target": "Gain 200 Resonance Energy", "match_kind": "masked"}
+    ]
+    # Short 2-char query falls back cleanly and recalls "好好好".
+    assert batch[2] and batch[2][0]["source"] == "好好好"
+    # Unrelated sentence returns empty.
+    assert batch[4] == []
+
+    # Single-sentence helper works identically over >10k entries.
+    single = store.select_tm_few_shot_references(
+        "请立即开启黑海岸地下终端并核验频谱！",
+        "en",
+        current_terms_db_revision="r-new",
+        current_game_version="4.0",
+    )
+    assert single and single[0]["source"] == "请立即开启黑海岸地下终端并核验频谱。"
+
+    # 3. Auto-reuse safety gate remains strict: a similar sentence never auto-reuses.
+    classified = store.classify_segments_for_tm(
+        ["请立即开启黑海岸地下终端并核验频谱！"],
+        "en",
+        current_terms_db_revision="r-new",
+        current_game_version="4.0",
+    )
+    assert classified[0].status == tm.TM_STATUS_UNMATCHED and classified[0].match is None
+
+    # 4. Verify FTS5 few-shot query plan drives from tm_fts and FTS5 integrity holds.
+    with store._read_connection() as conn:
+        plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT f.rowid FROM tm_fts f CROSS JOIN tm_entries e ON e.id = f.rowid"
+            " WHERE tm_fts MATCH ? AND e.direction = ?"
+            " AND length(e.source_text) <= 400 AND length(e.target_text) <= 400"
+            " ORDER BY bm25(tm_fts) LIMIT 50",
+            ('source_text : ("黑海岸" OR "下终端")', "en"),
+        ).fetchall()
+        assert plan and "VIRTUAL TABLE" in str(plan[0][-1]), plan
+        conn.execute("INSERT INTO tm_fts(tm_fts) VALUES('integrity-check')")
