@@ -10,18 +10,20 @@ ReviewCoordinator own their tasks and validate asynchronous results.
 from __future__ import annotations
 
 import bisect
+import hashlib
 import re
 import unicodedata
 import weakref
 from collections import Counter
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Hashable, Iterator, Mapping
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from time import monotonic
 from dataclasses import replace
 from typing import Any
 
-from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QLockFile, QSignalBlocker, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
@@ -40,6 +42,7 @@ from ..api import MetaResult
 from ..client_factory import DirectClient
 from ..config import MAX_PANEL_WIDTH, MIN_PANEL_WIDTH
 from ..errors import ClientError
+from ..file_io import atomic_writer
 from . import error_presentation
 from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
@@ -53,7 +56,7 @@ from ..document_edits import (
 )
 from ..manuscript import (
     MAX_SEGMENT_CHOICE_HISTORY, WorkfileError, choice_conflict_groups,
-    empty_workfile, load_workfile,
+    empty_workfile, load_workfile_with_digest,
     sanitize_duplicate_choices,
 )
 from ..recovery import (LEGACY_DRAFT_NAME, REFUSED, DraftOffer, DraftWriter, RecoveryState, claim_draft,
@@ -159,6 +162,31 @@ class _ManuscriptNotice(ElidedLabel):
         ))
 
 
+class _SaveConflict(Exception):
+    """The selected file no longer matches the window's copy."""
+
+
+def _disk_digest(path: Path) -> bytes | None:
+    try:
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").digest()
+    except FileNotFoundError:
+        return None
+
+
+@contextmanager
+def _guard_replacement(path: Path, expected: bytes | None) -> Iterator[None]:
+    lock = QLockFile(str(path) + ".lock")
+    if not lock.tryLock(0):
+        raise OSError(strings.MANUSCRIPT_LOCK_FAILED)
+    try:
+        if _disk_digest(path) != expected:
+            raise _SaveConflict(strings.MANUSCRIPT_DISK_CHANGED)
+        yield
+    finally:
+        lock.unlock()
+
+
 class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     """The manuscript workbench.
 
@@ -253,6 +281,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             on_meta_refresh_requested=self.serviceMetaRefreshRequested.emit,
         )
         self._path: Path | None = None
+        self._disk_baseline: tuple[Path, bytes | None] | None = None
         self._structured: sf.StructuredEnvelope | None = None
         self._terms: sr.TermReview | None = None
         self._term_summary: sr.TermSummary | None = None
@@ -4345,15 +4374,50 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return self.save_document()
         return result == QMessageBox.StandardButton.Discard
 
+    def _write_manuscript(self, path: Path, data: bytes, *, expected: bytes | None) -> None:
+        with atomic_writer(path, replace_guard=_guard_replacement(path, expected)) as file:
+            file.write(data)
+        self._disk_baseline = path, hashlib.sha256(data).digest()
+
+    def _offer_save_as(self, reason: str) -> bool:
+        box = QMessageBox(self)
+        box.setWindowTitle(strings.MANUSCRIPT_SAVE)
+        box.setText(reason)
+        box.setStandardButtons(QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Cancel)
+        box.button(QMessageBox.StandardButton.Save).setText(strings.MANUSCRIPT_SAVE_AS)
+        box.button(QMessageBox.StandardButton.Cancel).setText(strings.CANCEL_BUTTON)
+        box.setDefaultButton(QMessageBox.StandardButton.Save)
+        try:
+            return box.exec() == QMessageBox.StandardButton.Save
+        finally:
+            box.deleteLater()
+
     def save_document(self, _checked: bool = False, *, save_as: bool = False, resolve_conflicts: bool = False) -> bool:
         if not self._input_ready():
             return False
         path = None if save_as else self._path
+        # Recovery retains the original name but cannot attest to its contents.
+        if path is not None and self._disk_baseline == (path, None):
+            self.status_label.setText(strings.MANUSCRIPT_RECOVERED_SAVE)
+            if not self._offer_save_as(strings.MANUSCRIPT_RECOVERED_SAVE):
+                return False
+            path = None
+        picked = path is None
+        expected = None
         if path is None:
             name, _ = QFileDialog.getSaveFileName(self, strings.MANUSCRIPT_SAVE_AS, "", strings.MANUSCRIPT_FILE_FILTER)
             if not name:
                 return False
             path = Path(name)
+            # The native picker confirms replacement. Snapshot its choice before
+            # projecting the document, which can take time on a long manuscript.
+            try:
+                expected = _disk_digest(path)
+            except OSError as exc:
+                self.status_label.setText(strings.MANUSCRIPT_SAVE_FAILED.format(reason=str(exc)))
+                return False
+        elif self._disk_baseline is not None and self._disk_baseline[0] == path:
+            expected = self._disk_baseline[1]
         self._resolve_direction()
         # Records follow the text being saved; the selected segment becomes
         # progress.current only now, so navigating alone never looked edited.
@@ -4370,7 +4434,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             to_write["format_envelope"] = format_envelope_payload(self._structured)
         try:
             original = None if dropped else edits.unchanged_parts(cursor)
-            written, adopted_parts, features, checks_left_out = save_manuscript_file(path, to_write, original)
+            written, adopted_parts, features, checks_left_out = save_manuscript_file(
+                path, to_write, original, write=partial(self._write_manuscript, expected=expected),
+            )
+        except _SaveConflict as exc:
+            self.status_label.setText(str(exc))
+            if not picked and self._offer_save_as(str(exc)):
+                return self.save_document(save_as=True, resolve_conflicts=resolve_conflicts)
+            return False
         except WorkfileError as exc:
             if exc.code == "workfile_duplicate_choices":
                 self._conflict_mode = True
@@ -4418,24 +4489,24 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if not self._input_ready():
             return False
         name = str(name)
-        def read_candidate() -> dict:
-            value = load_workfile(name)
+        def read_candidate() -> tuple[dict, bytes]:
+            value, digest = load_workfile_with_digest(name)
             if not self.source_edit.can_display(value["source"]) or not self.target_edit.can_display(value["target"]):
                 raise ValueError(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
-            return value
+            return value, digest
         try:
-            value = read_candidate()
+            value, digest = read_candidate()
             # Only a dirty document can open a dialog that changes the selected
             # file. Validate before asking, then honor what is on disk afterwards.
             if self.document_dirty:
                 if not self.confirm_discard():
                     return False
-                value = read_candidate()
+                value, digest = read_candidate()
         except (OSError, WorkfileError, ValueError) as exc:
             self.status_label.setText(strings.MANUSCRIPT_REPORT_NOT_MANUSCRIPT if is_report_file(Path(name))
                                       else strings.MANUSCRIPT_OPEN_FAILED.format(reason=str(exc)))
             return False
-        self._replace_document(value, Path(name))
+        self._replace_document(value, Path(name), disk_digest=digest)
         self.documentOpened.emit(name)
         return True
 
@@ -4465,7 +4536,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         return True
 
     def _replace_document(self, value: dict, path: Path | None = None, read: Document | None = None,
-                          *, recovered: bool = False, imported: sf.StructuredEnvelope | None = None) -> None:
+                          *, recovered: bool = False, imported: sf.StructuredEnvelope | None = None,
+                          disk_digest: bytes | None = None) -> None:
         """Install a new, opened, recovered or imported document before projecting any rows."""
         self.documentLeaving.emit()
         self._clear_recovery_draft()
@@ -4494,6 +4566,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.my_terms.clear_context()
         self.provenance.reset_collisions()
         self._path = path
+        self._disk_baseline = (path, disk_digest) if path is not None else None
         edits = self._controller.edits
         unreadable = edits.open_document(value, read)
         self._show_payload(keep_view=False)

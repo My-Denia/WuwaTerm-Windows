@@ -1,7 +1,7 @@
 """Sibling-file publication for workfiles, exported documents and local dictionaries."""
 
 import os
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterator, TypeVar
 
@@ -47,7 +47,9 @@ def atomic_write_bytes(destination: Path, content: bytes) -> None:
 
 
 @contextmanager
-def atomic_writer(destination: Path) -> Iterator[BinaryIO]:
+def atomic_writer(
+    destination: Path, *, replace_guard: AbstractContextManager[None] | None = None,
+) -> Iterator[BinaryIO]:
     """Keep the previous file until the replacement has been flushed and closed."""
     destination = Path(destination)
     descriptor, temporary = create_temp_file(destination.parent, f".{destination.name}.tmp-")
@@ -62,14 +64,16 @@ def atomic_writer(destination: Path) -> Iterator[BinaryIO]:
             yield file
             file.flush()
             os.fsync(file.fileno())
-        try:
-            os.replace(temporary, destination)
-        except PermissionError as exc:
-            # A handle without delete sharing can yield ACCESS_DENIED as well
-            # as SHARING_VIOLATION or LOCK_VIOLATION. Creation already succeeded.
-            if getattr(exc, "winerror", None) in (5, 32, 33) and destination.is_file():
-                raise ReplacementBlocked(exc.errno, exc.strerror, temporary, exc.winerror, str(destination)) from exc
-            raise
+        # Check the destination after flushing, while the caller can still veto publication.
+        with replace_guard if replace_guard is not None else nullcontext():
+            try:
+                os.replace(temporary, destination)
+            except PermissionError as exc:
+                # A handle without delete sharing can yield ACCESS_DENIED as well
+                # as SHARING_VIOLATION or LOCK_VIOLATION. Creation already succeeded.
+                if getattr(exc, "winerror", None) in (5, 32, 33) and destination.is_file():
+                    raise ReplacementBlocked(exc.errno, exc.strerror, temporary, exc.winerror, str(destination)) from exc
+                raise
     except BaseException:
         with suppress(OSError):
             os.unlink(temporary)

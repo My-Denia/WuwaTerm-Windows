@@ -18,7 +18,12 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QScrollAre
 from segment_fixture import alignment_rows
 
 from wuwaterm_client.api import ApiClient
-from wuwaterm_client.manuscript import empty_workfile, load_workfile, save_workfile
+from wuwaterm_client.manuscript import (
+    empty_workfile,
+    load_workfile,
+    load_workfile_with_digest,
+    save_workfile,
+)
 from wuwaterm_client.ui.manuscript_view import LosslessEditor, ManuscriptView
 
 
@@ -255,8 +260,8 @@ def test_opening_same_file_after_save_reads_the_new_disk_contents(qapp, tmp_path
     monkeypatch.setattr(QMessageBox, "exec", lambda self: QMessageBox.StandardButton.Save)
     view = ManuscriptView(ApiClient(None))
     reads = []
-    monkeypatch.setattr("wuwaterm_client.ui.manuscript_view.load_workfile",
-                        lambda name: reads.append(name) or load_workfile(name))
+    monkeypatch.setattr("wuwaterm_client.ui.manuscript_view.load_workfile_with_digest",
+                        lambda name: reads.append(name) or load_workfile_with_digest(name))
     view.open_document()
     assert reads == [str(path)]
     cursor = view.source_edit.textCursor()

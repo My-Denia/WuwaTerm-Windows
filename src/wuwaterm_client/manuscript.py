@@ -23,7 +23,7 @@ import json
 import math
 import re
 from bisect import bisect_right
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from .file_io import atomic_write_bytes
 from typing import Any, NotRequired, TypedDict
@@ -1520,21 +1520,29 @@ def semantic_payload_fits(payload: Mapping[str, Any]) -> bool:
 
 
 def load_workfile(path: str | Path) -> dict[str, Any]:
+    return load_workfile_with_digest(path)[0]
+
+
+def load_workfile_with_digest(path: str | Path) -> tuple[dict[str, Any], bytes]:
+    """Fingerprint the exact input, before parsing or migrating older formats."""
     with Path(path).open("rb") as file:
         data = file.read(MAX_V3_BYTES + 1)
     size = len(data)
     if size > MAX_V3_BYTES:
         raise _too_large()
     try:
+        digest = hashlib.sha256(data).digest()
         content = data.decode("utf-8")
         del data
     except UnicodeDecodeError as exc:
         raise WorkfileError("workfile_not_json", _MSG_NOT_JSON) from exc
-    return _parse_workfile(content, size)
+    return _parse_workfile(content, size), digest
 
 
-def save_workfile(path: str | Path, payload: Mapping[str, Any]) -> dict[str, Any]:
+def save_workfile(
+    path: str | Path, payload: Mapping[str, Any], write: Callable[[Path, bytes], None] = atomic_write_bytes,
+) -> dict[str, Any]:
     """Atomically write the validated bytes and return a detached workfile matching disk reads."""
     content, written = _encode_v8_workfile(payload)
-    atomic_write_bytes(Path(path), content.encode("utf-8"))
+    write(Path(path), content.encode("utf-8"))
     return written
