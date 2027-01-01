@@ -66,6 +66,9 @@ _FEW_SHOT_STRATA: Final = 8
 _FEW_SHOT_PER_STRATUM: Final = 2
 _FEW_SHOT_MAX_TRIGRAMS: Final = _FEW_SHOT_STRATA * _FEW_SHOT_PER_STRATUM
 _FEW_SHOT_CANDIDATE_LIMIT: Final = 50
+_FEW_SHOT_FALLBACK_SCAN_LIMIT: Final = 2_000
+_SPECIAL_CASEFOLD_MERGE_CAP: Final = 512
+_ASCII_DIGITS = re.compile(r"[0-9]+")
 _FEW_SHOT_ELIGIBLE: Final = (
     "length(source_text) <= 400 AND length(target_text) <= 400"
     " AND (? IS NULL OR terms_db_revision IS NULL OR terms_db_revision = ?)"
@@ -626,7 +629,7 @@ class TranslationMemory:
         self._clock = clock
         self._write_version = 0
         self._legacy_split_cache = None
-        self._special_casefold_cache: tuple[object, bool, dict[str, tuple[int, ...]]] | None = None
+        self._special_casefold_cache: tuple[object, tuple[int, ...], dict[str, tuple[int, ...]]] | None = None
         self._fts_pending = False
         # A refused or unreadable file is kept as it is: ``error`` says why and
         # every read is empty until the person replaces the file or clears it.
@@ -805,9 +808,9 @@ class TranslationMemory:
             if not cached_entries and cached_rev == prior_rev:
                 self._legacy_split_cache = (cached_dir, new_rev), []
         if prior_special is not None:
-            cached_rev, has_any, _by_dir = prior_special
-            if not has_any and cached_rev == prior_rev:
-                self._special_casefold_cache = (new_rev, False, {})
+            cached_rev, special_any_ids, _by_dir = prior_special
+            if not special_any_ids and cached_rev == prior_rev:
+                self._special_casefold_cache = (new_rev, (), {})
 
     @staticmethod
     def _schema_ready(connection: sqlite3.Connection) -> bool:
@@ -881,24 +884,25 @@ class TranslationMemory:
         self,
         connection: sqlite3.Connection,
         revision: object,
-    ) -> tuple[bool, dict[str, tuple[int, ...]]]:
+    ) -> tuple[tuple[int, ...], dict[str, tuple[int, ...]]]:
         cached = self._special_casefold_cache
         if cached is not None and cached[0] == revision:
             return cached[1], cached[2]
-        has_any = False
+        any_ids: list[int] = []
         by_dir: dict[str, list[int]] = {}
         for rid, row_dir, src, tgt in connection.execute(
             "SELECT id, direction, source_text, target_text FROM tm_entries"
         ):
             src_special = _has_special_casefold(src)
             if src_special:
-                has_any = True
+                any_ids.append(rid)
                 by_dir.setdefault(row_dir, []).append(rid)
-            elif not has_any and _has_special_casefold(tgt):
-                has_any = True
-        frozen = {d: tuple(ids) for d, ids in by_dir.items()}
-        self._special_casefold_cache = (revision, has_any, frozen)
-        return has_any, frozen
+            elif _has_special_casefold(tgt):
+                any_ids.append(rid)
+        frozen_any = tuple(any_ids)
+        frozen_dir = {d: tuple(ids) for d, ids in by_dir.items()}
+        self._special_casefold_cache = (revision, frozen_any, frozen_dir)
+        return frozen_any, frozen_dir
 
     def entries(
         self,
@@ -912,8 +916,8 @@ class TranslationMemory:
         Uses the FTS5 trigram index (``CROSS JOIN`` to force FTS5 as the outer
         loop) with exact Python ``casefold()`` verification for queries of 3+
         characters, a streaming SQLite fallback for shorter queries, and exact
-        streaming ``casefold()`` scanning whenever Unicode multi-character
-        casefold expansions could affect recall or ordering.
+        ``casefold()`` merging/scanning whenever Unicode special-casefold rows
+        could affect recall or ordering.
         """
         if direction is not None and direction not in TM_DIRECTION_VALUES:
             raise TmError("tm_invalid_content", "direction")
@@ -946,18 +950,25 @@ class TranslationMemory:
         with self._read_connection() as connection:
             if connection is None:
                 return []
-            # Full Unicode casefold fallback when the query itself uses a
-            # special-casefold character or the store has one and the query
-            # is not pure caseless non-ASCII (e.g. CJK).
+            # When the query itself contains a non-ASCII cased/special-casefold
+            # char, or the store has too many special rows to merge cheaply,
+            # stream full casefold(). Otherwise keep the FTS5/SQLite fast path
+            # and merge exact casefold() matches from the small special-row set.
+            merge_special_ids: tuple[int, ...] = ()
             if _has_special_casefold(raw_query):
                 needs_casefold_scan = True
             elif _is_caseless_non_ascii(raw_query):
                 needs_casefold_scan = False
             else:
-                has_special_any, _ = self._special_casefold_state(connection, self.reference_revision())
-                needs_casefold_scan = has_special_any
-            use_fts = not self._fts_pending and not needs_casefold_scan and len(raw_query) >= 3
-            if use_fts:
+                special_any_ids, _ = self._special_casefold_state(connection, self.reference_revision())
+                if len(special_any_ids) > _SPECIAL_CASEFOLD_MERGE_CAP:
+                    needs_casefold_scan = True
+                else:
+                    needs_casefold_scan = False
+                    merge_special_ids = special_any_ids
+
+            found: list[TmEntry]
+            if not self._fts_pending and not needs_casefold_scan and len(raw_query) >= 3:
                 expr = " AND ".join(_fts_quote(token) for token in _cover_trigrams(raw_query))
                 # CROSS JOIN forces SQLite to drive from tm_fts rather than scanning
                 # tm_entries_dir_updated and probing the virtual table per row.
@@ -970,49 +981,65 @@ class TranslationMemory:
                     sql += " AND e.direction = ?"
                     parameters.append(direction)
                 sql += " ORDER BY e.updated_at DESC, e.id DESC"
-                found: list[TmEntry] = []
+                found = []
                 for row in connection.execute(sql, parameters):
                     if needle in row["source_text"].casefold() or needle in row["target_text"].casefold():
                         found.append(TmEntry(**row))
                         if limit is not None and len(found) >= limit:
                             break
-                return found
+            else:
+                clauses: list[str] = []
+                parameters = []
+                if direction is not None:
+                    clauses.append("direction = ?")
+                    parameters.append(direction)
+                if not needs_casefold_scan and len(raw_query) < 3 and raw_query.isascii():
+                    pattern = f"%{_escape_like(raw_query)}%"
+                    clauses.append("(source_text LIKE ? ESCAPE '!' OR target_text LIKE ? ESCAPE '!')")
+                    parameters.extend((pattern, pattern))
+                    sql = "SELECT * FROM tm_entries WHERE " + " AND ".join(clauses)
+                    sql += " ORDER BY updated_at DESC, id DESC"
+                    if limit is not None:
+                        sql += " LIMIT ?"
+                        parameters.append(limit)
+                    found = [TmEntry(**row) for row in connection.execute(sql, parameters)]
+                elif not needs_casefold_scan and len(raw_query) < 3 and _is_caseless_non_ascii(raw_query):
+                    clauses.append("(instr(source_text, ?) > 0 OR instr(target_text, ?) > 0)")
+                    parameters.extend((raw_query, raw_query))
+                    sql = "SELECT * FROM tm_entries WHERE " + " AND ".join(clauses)
+                    sql += " ORDER BY updated_at DESC, id DESC"
+                    if limit is not None:
+                        sql += " LIMIT ?"
+                        parameters.append(limit)
+                    found = [TmEntry(**row) for row in connection.execute(sql, parameters)]
+                else:
+                    sql = "SELECT * FROM tm_entries"
+                    if clauses:
+                        sql += " WHERE " + " AND ".join(clauses)
+                    sql += " ORDER BY updated_at DESC, id DESC"
+                    found = []
+                    for row in connection.execute(sql, parameters):
+                        if needle in row["source_text"].casefold() or needle in row["target_text"].casefold():
+                            found.append(TmEntry(**row))
+                            if limit is not None and len(found) >= limit:
+                                break
+                    return found
 
-            clauses: list[str] = []
-            parameters = []
-            if direction is not None:
-                clauses.append("direction = ?")
-                parameters.append(direction)
-            if not needs_casefold_scan and len(raw_query) < 3 and raw_query.isascii():
-                pattern = f"%{_escape_like(raw_query)}%"
-                clauses.append("(source_text LIKE ? ESCAPE '!' OR target_text LIKE ? ESCAPE '!')")
-                parameters.extend((pattern, pattern))
-                sql = "SELECT * FROM tm_entries WHERE " + " AND ".join(clauses)
-                sql += " ORDER BY updated_at DESC, id DESC"
-                if limit is not None:
-                    sql += " LIMIT ?"
-                    parameters.append(limit)
-                return [TmEntry(**row) for row in connection.execute(sql, parameters)]
-            if not needs_casefold_scan and len(raw_query) < 3 and _is_caseless_non_ascii(raw_query):
-                clauses.append("(instr(source_text, ?) > 0 OR instr(target_text, ?) > 0)")
-                parameters.extend((raw_query, raw_query))
-                sql = "SELECT * FROM tm_entries WHERE " + " AND ".join(clauses)
-                sql += " ORDER BY updated_at DESC, id DESC"
-                if limit is not None:
-                    sql += " LIMIT ?"
-                    parameters.append(limit)
-                return [TmEntry(**row) for row in connection.execute(sql, parameters)]
-            sql = "SELECT * FROM tm_entries"
-            if clauses:
-                sql += " WHERE " + " AND ".join(clauses)
-            sql += " ORDER BY updated_at DESC, id DESC"
-            found = []
-            for row in connection.execute(sql, parameters):
-                if needle in row["source_text"].casefold() or needle in row["target_text"].casefold():
-                    found.append(TmEntry(**row))
-                    if limit is not None and len(found) >= limit:
-                        break
-            return found
+            if not merge_special_ids:
+                return found
+            merged: dict[int, TmEntry] = {entry.id: entry for entry in found}
+            for chunk in batched(merge_special_ids, 500):
+                placeholders = ",".join("?" for _ in chunk)
+                sql = f"SELECT * FROM tm_entries WHERE id IN ({placeholders})"
+                params: list[object] = list(chunk)
+                if direction is not None:
+                    sql += " AND direction = ?"
+                    params.append(direction)
+                for row in connection.execute(sql, params):
+                    if needle in row["source_text"].casefold() or needle in row["target_text"].casefold():
+                        merged[row["id"]] = TmEntry(**row)
+            ordered = sorted(merged.values(), key=lambda entry: (entry.updated_at, entry.id), reverse=True)
+            return ordered[:limit] if limit is not None else ordered
 
     # -- writing -----------------------------------------------------------
 
@@ -1447,12 +1474,20 @@ class TranslationMemory:
             )
         ]
         # Bounded second pass if the first stratified batch yielded fewer than 3
-        # eligible hits (e.g. chosen rare trigrams mostly hit stale or other-direction
-        # rows) and additional present trigrams remain unqueried.
+        # eligible hits (e.g. chosen low-df trigrams belonged to stale or
+        # other-direction rows) and additional present trigrams remain unqueried.
         if len(fts_ids) < TM_FEW_SHOT_MAX_REFERENCES and len(chosen) < len(present):
             chosen_set = set(chosen)
             remaining = [t for t in present if t not in chosen_set]
-            second = _select_stratified_trigrams(remaining, df_cache)
+            # If pass 1 returned zero eligible rows (e.g. a stale r0 exact entry
+            # monopolized all doc=1 trigrams), jump past that df floor first.
+            if not fts_ids:
+                max_failed_df = max(df_cache[t] for t in chosen)
+                higher_df = [t for t in remaining if df_cache[t] > max_failed_df]
+                second_pool = higher_df if higher_df else remaining
+            else:
+                second_pool = remaining
+            second = _select_stratified_trigrams(second_pool, df_cache)
             if second:
                 expr2 = "source_text : (" + " OR ".join(_fts_quote(t) for t in second) + ")"
                 fts_ids.extend(
@@ -1462,6 +1497,27 @@ class TranslationMemory:
                         (expr2, direction, sql_terms, sql_terms, sql_game, sql_game, _FEW_SHOT_CANDIDATE_LIMIT),
                     )
                 )
+        # Bounded eligible fallback if FTS5 sampling yielded zero eligible hits
+        # despite query trigrams existing in the index (eliminates any recall
+        # blind spot when stale/filtered rows saturate fixed trigram budgets).
+        if not fts_ids and not exact_ids and not special_ids and not bigram_ids:
+            q_grams = _casefold_grams(norm_cf)
+            if q_grams:
+                scored_fb: list[tuple[float, int]] = []
+                for rid, cand_norm in connection.execute(
+                    f"SELECT id, source_norm FROM tm_entries"
+                    f" WHERE direction = ? AND {_FEW_SHOT_ELIGIBLE}"
+                    f" ORDER BY use_count DESC, updated_at DESC, id ASC LIMIT ?",
+                    (direction, sql_terms, sql_terms, sql_game, sql_game, _FEW_SHOT_FALLBACK_SCAN_LIMIT),
+                ):
+                    c_grams = _casefold_grams(cand_norm)
+                    inter = len(q_grams & c_grams)
+                    if inter:
+                        score = inter / (len(q_grams) + len(c_grams) - inter)
+                        if score >= 0.35:
+                            scored_fb.append((score, rid))
+                scored_fb.sort(key=lambda item: (-item[0], item[1]))
+                fts_ids = [rid for _score, rid in scored_fb[:_FEW_SHOT_CANDIDATE_LIMIT]]
         return sorted(set(exact_ids + special_ids + bigram_ids + fts_ids))
 
     @staticmethod
@@ -1469,8 +1525,18 @@ class TranslationMemory:
         """Rank one query's candidate pool in Rust without hitting the 10k wire cap."""
         if len(entries) <= MAX_TM_ENTRIES:
             return _dispatch("few_shot", entries=entries, queries=[query])[0]
+        # Pre-filter and deduplicate in Python using Rust's exact kind/score/
+        # freshness/use_count/instant ordering (without applying the 1,200-scalar
+        # budget prematurely), then send <= MAX_TM_ENTRIES in one shot so Rust
+        # computes the authoritative global budget and final ranking.
+        direction = query.get("direction")
+        q_source = query.get("source", "")
         cur_terms = query.get("current_terms_db_revision")
         cur_game = query.get("current_game_version")
+        q_norm = " ".join(q_source.split()) if isinstance(q_source, str) else ""
+        q_mask = _ASCII_DIGITS.sub("\0", q_source) if isinstance(q_source, str) else ""
+        has_digits = "\0" in q_mask
+        q_grams = _casefold_grams(q_norm) if q_norm else set()
 
         def is_known_stale(item: dict[str, Any]) -> bool:
             e_terms = item.get("terms_db_revision")
@@ -1489,43 +1555,65 @@ class TranslationMemory:
                 cur_game is not None and e_game is not None and cur_game == e_game
             )
 
-        def better_row(candidate: tuple[int, dict[str, Any]], current: tuple[int, dict[str, Any]]) -> bool:
-            c_idx, c_item = candidate
-            b_idx, b_item = current
-            c_fresh = 0 if is_verified_fresh(c_item) else 1
-            b_fresh = 0 if is_verified_fresh(b_item) else 1
-            if c_fresh != b_fresh:
-                return c_fresh < b_fresh
-            if c_item["use_count"] != b_item["use_count"]:
-                return c_item["use_count"] > b_item["use_count"]
-            c_inst = _instant_key(c_item["updated_at"])
-            b_inst = _instant_key(b_item["updated_at"])
-            if c_inst != b_inst:
-                return c_inst > b_inst
-            return c_idx < b_idx
+        # Keep the single strongest row for each casefolded (source, target) pair.
+        # Record tuple: (kind_rank, neg_score, fresh_rank, neg_use, instant, idx, item)
+        best_by_pair: dict[tuple[str, str], tuple[int, float, int, int, str, int, dict[str, Any]]] = {}
 
-        # Keep each chunk's strongest row per winning (source, target) pair without
-        # dropping stronger provenance rows from later chunks, then let Rust rank
-        # all surviving chunk winners in original row order.
-        selected_by_index: dict[int, dict[str, Any]] = {}
-        offset = 0
-        for chunk in batched(entries, MAX_TM_ENTRIES):
-            chunk_list = list(chunk)
-            hits = _dispatch("few_shot", entries=chunk_list, queries=[query])[0]
-            hit_pairs = {(hit["source"], hit["target"]) for hit in hits}
-            best_in_chunk: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
-            for local_idx, item in enumerate(chunk_list):
-                pair = (item["source_text"], item["target_text"])
-                if pair not in hit_pairs or is_known_stale(item):
+        def beats(
+            cand: tuple[int, float, int, int, str, int, dict[str, Any]],
+            prev: tuple[int, float, int, int, str, int, dict[str, Any]],
+        ) -> bool:
+            if cand[:4] != prev[:4]:
+                return cand[:4] < prev[:4]
+            if cand[4] != prev[4]:
+                return cand[4] > prev[4]  # newer updated_at wins
+            return cand[5] < prev[5]  # earlier row order wins
+
+        for idx, item in enumerate(entries):
+            if item.get("direction") != direction:
+                continue
+            src = item["source_text"]
+            tgt = item["target_text"]
+            if len(src) > 400 or len(tgt) > 400 or is_known_stale(item):
+                continue
+            e_norm = " ".join(src.split())
+            if e_norm == q_norm:
+                kind_rank, score = 0, 1.0
+            elif has_digits and _ASCII_DIGITS.sub("\0", src) == q_mask:
+                kind_rank, score = 1, 1.0
+            elif q_grams:
+                c_grams = _casefold_grams(e_norm)
+                inter = len(q_grams & c_grams)
+                if not inter:
                     continue
-                cand = (offset + local_idx, item)
-                prev = best_in_chunk.get(pair)
-                if prev is None or better_row(cand, prev):
-                    best_in_chunk[pair] = cand
-            for global_idx, item in best_in_chunk.values():
-                selected_by_index[global_idx] = item
-            offset += len(chunk_list)
-        pool = [selected_by_index[idx] for idx in sorted(selected_by_index)]
+                score = inter / (len(q_grams) + len(c_grams) - inter)
+                if score < 0.35:
+                    continue
+                kind_rank = 2
+            else:
+                continue
+            fresh_rank = 0 if is_verified_fresh(item) else 1
+            cand = (kind_rank, -score, fresh_rank, -item["use_count"], _instant_key(item["updated_at"]), idx, item)
+            pair_key = (src.strip().casefold(), tgt.strip().casefold())
+            prev = best_by_pair.get(pair_key)
+            if prev is None or beats(cand, prev):
+                best_by_pair[pair_key] = cand
+
+        survivors = list(best_by_pair.values())
+        if len(survivors) > MAX_TM_ENTRIES:
+            # Keep top half by exact Rust priority (stable multi-key sort:
+            # idx ASC, instant DESC, then kind/score/fresh/use_count ASC) and
+            # bottom half by scalar cost so short budget-fitting entries survive.
+            half = MAX_TM_ENTRIES // 2
+            by_priority = sorted(survivors, key=lambda r: r[5])
+            by_priority.sort(key=lambda r: r[4], reverse=True)
+            by_priority.sort(key=lambda r: r[:4])
+            chosen_indices = {r[5] for r in by_priority[:half]}
+            remaining_survivors = [r for r in by_priority[half:] if r[5] not in chosen_indices]
+            remaining_survivors.sort(key=lambda r: len(r[6]["source_text"]) + len(r[6]["target_text"]))
+            chosen_indices.update(r[5] for r in remaining_survivors[: MAX_TM_ENTRIES - len(chosen_indices)])
+            survivors = [r for r in survivors if r[5] in chosen_indices]
+        pool = [r[6] for r in sorted(survivors, key=lambda r: r[5])]
         return _dispatch("few_shot", entries=pool, queries=[query])[0]
 
     def few_shot_batch(self, sources: Sequence[str], direction: str, terms: str | None,

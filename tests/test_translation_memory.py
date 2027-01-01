@@ -1415,7 +1415,9 @@ def test_concordance_fts5_cross_join_unicode_short_queries_and_false_positive_fi
     assert [e.source_text for e in store.entries(query="JINHSI")] == ["今汐在黑海岸整理档案"]
 
     # Capture the actual production SQL executed by entries(query=...) and assert
-    # its EXPLAIN QUERY PLAN drives from tm_fts (CROSS JOIN guardrail 2).
+    # its EXPLAIN QUERY PLAN drives from tm_fts (CROSS JOIN guardrail 2) — BOTH
+    # for CJK ("黑海岸") AND for plain English ("Black Shores") even while the
+    # store contains a few special-casefold rows like "Café Résumé".
     traced_fts_sql: list[str] = []
     orig_connect = store._connect
 
@@ -1427,16 +1429,22 @@ def test_concordance_fts5_cross_join_unicode_short_queries_and_false_positive_fi
     store._connect = tracing_connect
     try:
         hits = store.entries(query="黑海岸", direction="en")
+        en_hits = store.entries(query="Black Shores", direction="en")
     finally:
         store._connect = orig_connect
     assert {e.source_text for e in hits} == {
         "今汐在黑海岸整理档案",
         "Café Résumé：黑海岸加密报告",
     }
-    assert traced_fts_sql, "expected entries() to query tm_fts"
+    assert {e.source_text for e in en_hits} == {
+        "今汐在黑海岸整理档案",
+        "Café Résumé：黑海岸加密报告",
+    }
+    assert len(traced_fts_sql) >= 2, f"expected both CJK and plain-ASCII queries to use tm_fts: {traced_fts_sql}"
     with store._read_connection() as conn:
-        plan = conn.execute("EXPLAIN QUERY PLAN " + traced_fts_sql[-1]).fetchall()
-    assert plan and "VIRTUAL TABLE" in str(plan[0][-1]), plan
+        for captured_sql in traced_fts_sql:
+            plan = conn.execute("EXPLAIN QUERY PLAN " + captured_sql).fetchall()
+            assert plan and "VIRTUAL TABLE" in str(plan[0][-1]), plan
 
     # detail='column' false-positive filtering: neither non-adjacent trigrams in one
     # column nor trigrams split across source/target may match "abcdef".
@@ -1541,8 +1549,8 @@ def test_few_shot_isolation_source_column_df_bigrams_and_special_casefold(store)
 
 
 def test_few_shot_stratified_trigrams_prevent_rare_clause_starvation(tmp_path):
-    """A rare tail clause (doc=1) must not consume the entire trigram budget and
-    starve higher-overlap clauses (doc=2) in a long query."""
+    """A rare tail clause (doc=1) or a stale r0 exact entry must not consume the
+    trigram budget and starve valid r1 references in a long query."""
     query = "请立即开启黑海岸地下终端并核验频谱之后请迅速返回今州城"
     for tail_revision in ("r0", "r1"):
         store = tm.TranslationMemory(tmp_path / f"tm_{tail_revision}.sqlite3", clock=lambda: STAMP)
@@ -1555,11 +1563,35 @@ def test_few_shot_stratified_trigrams_prevent_rare_clause_starvation(tmp_path):
             "请立即开启黑海岸地下终端并核验频谱！",
         ]
 
+    # A stale r0 exact row whose source_text equals a long query with 32+ unique
+    # trigrams must not crowd out valid r1 references.
+    base_blocks = [
+        "星声共鸣协议甲乙丙丁",
+        "黑海岸终端核验频谱一",
+        "今州城哨塔巡逻记录二",
+        "残象潮汐监测报告三四",
+        "鸣式能量衰减曲线五六",
+        "声骸调谐稳定参数七八",
+        "共鸣解放倍率统计九零",
+        "变奏延奏循环测试甲乙",
+    ]
+    base_text = "".join(base_blocks)
+    edits = ("倀倁", "倂倃", "倄倅", "倆倇", "倈倉", "倊個", "倌倍", "倎倏")
+    long_query = "".join(blk[:4] + ed + blk[6:] for blk, ed in zip(base_blocks, edits, strict=True))
+    stale_store = tm.TranslationMemory(tmp_path / "tm_stale_exact.sqlite3", clock=lambda: STAMP)
+    stale_store.add(base_text + "。", "Fresh ref A", "en", terms_db_revision="r1", game_version="4.0")
+    stale_store.add(base_text + "！", "Fresh ref B", "en", terms_db_revision="r1", game_version="4.0")
+    stale_store.add(long_query, "Stale exact r0", "en", terms_db_revision="r0", game_version="3.0")
+    refs = stale_store.select_tm_few_shot_references(
+        long_query, "en", current_terms_db_revision="r1", current_game_version="4.0",
+    )
+    assert {ref["source"] for ref in refs} == {base_text + "。", base_text + "！"}
+
 
 def test_few_shot_chunked_dispatch_preserves_stronger_provenance_across_10k_boundary():
     """Chunking past MAX_TM_ENTRIES (10,000 -> 10,001) must keep a verified,
-    higher-use row from a later chunk instead of deduplicating it behind an
-    earlier unknown-provenance row with the same (source, target)."""
+    higher-use row from a later chunk and never drop a short budget-fitting entry
+    behind longer entries in an earlier chunk."""
     query = {
         "source": "好",
         "direction": "en",
@@ -1617,6 +1649,30 @@ def test_few_shot_chunked_dispatch_preserves_stronger_provenance_across_10k_boun
     res_10k_plus_1 = tm.TranslationMemory._dispatch_few_shot_single(entries_10k_plus_1, query)
     assert [hit["target"] for hit in res_10k] == ["A", "B", "x3"]
     assert res_10k_plus_1 == res_10k
+
+    # 1,200-scalar budget preservation across 10,000 -> 10,001:
+    # 300-char source with A(400 chars, use=10) at the end, B(300, use=9),
+    # C(300, use=8), D(1, use=7) at the start. Global budget selects A(700) + D(301);
+    # pre-pruning chunk 1 with the 1,200-scalar budget would wrongly drop D behind B+C.
+    src_300 = "甲" * 300
+    budget_query = {
+        "source": src_300,
+        "direction": "en",
+        "current_terms_db_revision": "r1",
+        "current_game_version": "4.0",
+        "limit": 3,
+    }
+    row_b_300 = _entry(10, source_text=src_300, target_text="B" * 300, terms_db_revision="r1", game_version="4.0", use_count=9)
+    row_c_300 = _entry(11, source_text=src_300, target_text="C" * 300, terms_db_revision="r1", game_version="4.0", use_count=8)
+    row_d_1 = _entry(12, source_text=src_300, target_text="D", terms_db_revision="r1", game_version="4.0", use_count=7)
+    row_a_400 = _entry(13, source_text=src_300, target_text="A" * 400, terms_db_revision="r1", game_version="4.0", use_count=10)
+    four_only = [row_b_300, row_c_300, row_d_1, row_a_400]
+    budget_10k = [row_b_300, row_c_300, row_d_1, *fillers, row_a_400]
+    budget_10k_plus_1 = [row_b_300, row_c_300, row_d_1, *fillers, extra, row_a_400]
+    expected_budget = tm.TranslationMemory._dispatch_few_shot_single(four_only, budget_query)
+    assert [hit["target"] for hit in expected_budget] == ["A" * 400, "D"]
+    assert tm.TranslationMemory._dispatch_few_shot_single(budget_10k, budget_query) == expected_budget
+    assert tm.TranslationMemory._dispatch_few_shot_single(budget_10k_plus_1, budget_query) == expected_budget
 
 
 def test_few_shot_exact_matches_never_truncate_verified_entry_behind_ten_unknowns(tmp_path):
