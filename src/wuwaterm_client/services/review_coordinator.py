@@ -744,15 +744,19 @@ class ReviewCoordinator:
             self._structure_plan_revision = pairs.revision
         return self._plan
 
+    def record_structure_counts(self, pairs: Sequence[Any], total_checkable: int, skipped_count: int) -> None:
+        revision = getattr(pairs, "revision", None)
+        if revision is not None:
+            self._structure_counts = (total_checkable, skipped_count)
+            self._structure_counts_revision = revision
+
     def structure_counts(self, pairs: Sequence[Any] | None = None) -> tuple[int, int]:
         resolved = self._edits.current_pairs() if pairs is None else pairs
         revision = getattr(resolved, "revision", None)
         if revision is not None and self._structure_counts_revision is revision:
             return self._structure_counts
         counts = structure.count_checkable(resolved, self._edits.payload["source"])
-        if revision is not None:
-            self._structure_counts = counts
-            self._structure_counts_revision = revision
+        self.record_structure_counts(resolved, *counts)
         return counts
 
     def has_structure_batches(self) -> bool:

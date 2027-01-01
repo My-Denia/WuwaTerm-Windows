@@ -616,36 +616,72 @@ def test_deferred_consistency_lqa_runs_off_thread_and_guards_stale_revisions(
             await view._consistency_scan_task
             assert view.layers_card.consistency_overview.text() == strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT.format(n=1)
 
+            # Open a batch-unify preview before hiding/reopening: starting a deferred scan
+            # or hitting a background scan error must preserve active_preview.
+            req = clqa.ConsistencyPropagationRequest(
+                kind="source_rendering_inconsistency",
+                source="秧秧",
+                chosen_target="Yangyang",
+            )
+            preview = view._open_consistency_preview(req, "秧秧", "Yangyang")
+            assert preview is not None and view.consistency_card.active_preview is preview
+
             # Supersede an in-flight scan with an edit before release: stale scan is dropped.
             started.clear()
             release.clear()
             view.set_inspector_visible(False)
-            view.target_edit.textCursor().insertText(" ")
+            end_cursor = view.target_edit.textCursor()
+            end_cursor.movePosition(end_cursor.MoveOperation.End)
+            end_cursor.insertText(" ")
             view._refresh_derived()
             view.set_inspector_visible(True)
             assert view.layers_card.consistency_overview.text() == strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_CHECKING
+            assert view.consistency_card.active_preview is not None
+            assert view.consistency_card.active_preview.request == preview.request
+            assert view.consistency_card.active_preview.stale is True
             stale_task = view._consistency_scan_task
             assert stale_task is not None
             await asyncio.wait_for(started.wait(), timeout=5)
             rev_before_edit = view._controller.consistency_revision
-            view.target_edit.textCursor().insertText("!")
+            end_cursor = view.target_edit.textCursor()
+            end_cursor.movePosition(end_cursor.MoveOperation.End)
+            end_cursor.insertText("!")
             assert view._controller.consistency_revision != rev_before_edit
             release.set()
             await stale_task
             assert view.consistency_card.rendered_revision != rev_before_edit
 
-            # Background scan failure is caught cleanly without raising out of the task.
+            # Background scan failure shows failed state (not "0 项"), keeps preview,
+            # and does not mark the revision checked so reopening retries cleanly.
             started.clear()
             release.clear()
             should_fail[0] = True
             view.set_inspector_visible(False)
             view.set_inspector_visible(True)
+            assert view.consistency_card.active_preview is not None
+            assert view.consistency_card.active_preview.request == preview.request
             fail_task = view._consistency_scan_task
             assert fail_task is not None
             await asyncio.wait_for(started.wait(), timeout=5)
             release.set()
             await fail_task
-            assert view.layers_card.consistency_overview.text() == strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_NONE
+            assert view.layers_card.consistency_overview.text() == strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_FAILED
+            assert view.consistency_card.rendered_revision != view._controller.consistency_revision
+            assert view.consistency_card.active_preview is not None
+            assert view.consistency_card.active_preview.request == preview.request
+
+            # Reopening retries the failed scan and succeeds.
+            started.clear()
+            release.clear()
+            should_fail[0] = False
+            view.set_inspector_visible(False)
+            view.set_inspector_visible(True)
+            retry_task = view._consistency_scan_task
+            assert retry_task is not None
+            await asyncio.wait_for(started.wait(), timeout=5)
+            release.set()
+            await retry_task
+            assert view.layers_card.consistency_overview.text() == strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT.format(n=1)
 
             # Expanding inspector mid-typing on an empty side must not close the active native group.
             should_fail[0] = False
@@ -661,6 +697,50 @@ def test_deferred_consistency_lqa_runs_off_thread_and_guards_stale_revisions(
                 await view._consistency_scan_task
             view.target_edit.textCursor().insertText("b")
             assert len(view._controller.edits.history.undo) == 1
+        finally:
+            view.cancel_background_work(clear_recovery_draft=True)
+            view.close()
+
+    asyncio.run(scenario())
+
+
+def test_layer1_rerun_button_stays_enabled_after_editing_a_checked_segment(qapp) -> None:
+    """After running Layer 1 on 3 segments, editing 1 segment must leave the
+    rerun button enabled with the updated sendable count."""
+    import asyncio
+    from wuwaterm_client import strings
+    from wuwaterm_client.api import ApiClient
+    from wuwaterm_client.ui.manuscript_view import ManuscriptView
+
+    async def scenario() -> None:
+        view = ManuscriptView(ApiClient(None))
+        try:
+            pad_s = "声骸共振校验。" * 250
+            pad_t = " Echo resonance check." * 75
+            src = "\n\n".join(f"第{i + 1}段：数值 {i + 10}。{pad_s}" for i in range(3))
+            tgt = "\n\n".join(f"Seg {i + 1}: value {i + 10}.{pad_t}" for i in range(3))
+            payload = manuscript.empty_workfile()
+            payload.update(source=src, target=tgt, direction="en")
+            view.resize(1280, 760)
+            view.show()
+            view.set_inspector_visible(True)
+            view._replace_document(payload)
+            qapp.processEvents()
+
+            assert view._controller.reviews.start_structure_check() is True
+            assert view._controller.reviews.structure_task is not None
+            await view._controller.reviews.structure_task
+            qapp.processEvents()
+            assert view.layers_card.l1_run_button.text() == strings.MANUSCRIPT_L1_RERUN.format(count=3)
+            assert view.layers_card.l1_run_button.isEnabled()
+
+            # Edit 1 checked segment and settle derived refresh.
+            view.target_edit.textCursor().insertText("x")
+            view._refresh_derived()
+            qapp.processEvents()
+            assert strings.MANUSCRIPT_L1_UNCHECKED.format(count=1) in view.layers_card.l1_status.text()
+            assert view.layers_card.l1_run_button.text() == strings.MANUSCRIPT_L1_RERUN.format(count=3)
+            assert view.layers_card.l1_run_button.isEnabled()
         finally:
             view.cancel_background_work(clear_recovery_draft=True)
             view.close()

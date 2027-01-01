@@ -369,3 +369,42 @@ def test_same_version_leading_space_undo_redo_migrates_done_without_full_review_
     assert store.payload["target"] == " " + target
     assert store.payload["segments"][0]["status"] == "done"
     assert review_key_calls == [], "targeted migration must not scan full review_keys()"
+
+
+def test_mixed_insert_then_backspace_preserves_exact_unit_ownership_and_unconfirm():
+    """On adjacent duplicate targets AA|AA with unit 0 confirmed, typing A then B inside
+    unit 0 and backspacing B must yield AAA|AA with unit 0 unconfirmed (never AA|AAA)."""
+    draft = {
+        "source": "甲 乙",
+        "target": "AAAA",
+        "direction": "en",
+        "alignments": [
+            {"source": {"start": 0, "end": 1, "text": "甲"}, "target": {"start": 0, "end": 2, "text": "AA"}},
+            {"source": {"start": 2, "end": 3, "text": "乙"}, "target": {"start": 2, "end": 4, "text": "AA"}},
+        ],
+    }
+    controller, clock = _loaded(draft)
+    store = controller.edits
+    unit0_id = store.ownership.query("memory")[0]["id"]
+    assert store.protect(unit0_id, "en")
+    assert store.ownership.query("memory")[0]["confirmed"] is not None
+
+    # Type 'A' then 'B' inside unit 0 (offset 1 -> 2), then backspace 'B'.
+    # compute_minimal_splice("AAAA", "AAAAA") would falsely guess offset 4 (unit 1).
+    clock.at(100)
+    store.edit_text("target", "AAAAA", edit=(1, 1, 1))
+    clock.at(150)
+    store.edit_text("target", "AABAAA", edit=(2, 2, 1))
+    clock.at(200)
+    store.edit_text("target", "AAAAA", edit=(2, 3, 0))
+
+    rows = store.ownership.query("memory")
+    assert store.payload["target"] == "AAAAA"
+    assert rows[0]["target"] == [0, 3] and rows[0]["confirmed"] is None
+    assert rows[1]["target"] == [3, 5]
+    # All three keystrokes share one undo step (plus the initial protect step).
+    assert len(store.history.undo) == 2
+    assert controller.undo() is not None
+    restored = store.ownership.query("memory")
+    assert store.payload["target"] == "AAAA"
+    assert restored[0]["target"] == [0, 2] and restored[0]["confirmed"] is not None

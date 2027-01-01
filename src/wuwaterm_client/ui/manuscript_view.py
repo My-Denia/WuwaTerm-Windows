@@ -3247,7 +3247,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 reviewed_snapshot = self._controller.consistency_snapshot().reviewed(rules)
                 previous = self._consistency_scan
                 self._consistency_scan = clqa.EMPTY_CONSISTENCY_SCAN
-                self.consistency_card.reset()
+                self.consistency_card.clear_scan_results()
                 self.layers_card.consistency_overview.setText(strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_CHECKING)
                 self._consistency_scan_revision = revision
 
@@ -3264,14 +3264,16 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                         return
                     except Exception:
                         logging.getLogger(__name__).exception("deferred consistency LQA scan failed")
+                        if self._consistency_scan_revision == revision:
+                            self._consistency_scan_revision = None
+                            self._consistency_scan_task = None
                         if (self._closed
                                 or self._controller.consistency_revision != revision
                                 or not self.terms_page.isVisibleTo(self)):
                             return
-                        self._apply_consistency_scan(
-                            clqa.EMPTY_CONSISTENCY_SCAN, revision, personal_entries, official,
-                            schedule_lookup=False,
-                        )
+                        self._consistency_scan = clqa.EMPTY_CONSISTENCY_SCAN
+                        self.consistency_card.clear_scan_results()
+                        self.layers_card.consistency_overview.setText(strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_FAILED)
                         return
                     if (self._closed
                             or self._controller.consistency_revision != revision

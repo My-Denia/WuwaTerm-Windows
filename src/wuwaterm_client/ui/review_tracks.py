@@ -166,6 +166,7 @@ class LayersCardWidget(QFrame):
                 1 for pair, view in zip(pairs, views, strict=True)
                 if view.checkable and l1.pair_over_side_limit(pair)
             )
+            review.record_structure_counts(pairs, total_checkable, skipped_count)
         else:
             views = ()
             total_checkable, skipped_count = review.structure_counts(pairs)
@@ -1314,6 +1315,17 @@ class ConsistencyLqaCard(QFrame):
         self.feedback_label.clear()
         self.review_changed_host.hide()
         self.clear_preview()
+
+    def clear_scan_results(self) -> None:
+        """Clear stale scan issue cards while keeping any active preview or post-apply review bar."""
+        self._snapshot = self._render_key = self.rendered_revision = None
+        self._on_unify = self._on_jump = self._on_retry = self._sync_actions = None
+        self._clear_issues()
+        self.issues_host.hide()
+        self.title_label.hide()
+        self.note_label.hide()
+        self._has_scan_content = bool(self.feedback_label.text())
+        self._sync_visibility()
 
     def _clear_issues(self, *, keep_picker: bool = False) -> None:
         while self._issues_layout.count() > int(keep_picker):

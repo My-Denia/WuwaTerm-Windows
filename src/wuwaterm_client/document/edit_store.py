@@ -47,7 +47,7 @@ from ..segmentation import (
     Region,
     SegmentPair,
 )
-from .ownership import Document, realign, splice_texts
+from .ownership import Document, realign
 from .ownership import edit as edit_ownership
 from .state import decode
 
@@ -600,21 +600,18 @@ class DocumentEditStore:
         )
         if promote_to_group:
             # Undo the coalesced Local typing step (O(1)) and reopen it as one
-            # native group so mixed typing + backspace never consumes extra slots.
+            # native group using the exact edit coordinates (never guessing
+            # offsets with compute_minimal_splice over duplicate text).
             undone = held.native.undo()
-            base_source, base_target = splice_texts(held.source, held.target, undone["splices"])
-            base_side = base_source if side == "source" else base_target
+            (u_side, ua, ub, _), = undone["splices"]
+            assert u_side == side
             held.session.begin_group()
             self._group = held.session, self.history
             try:
-                net = compute_minimal_splice(base_side, text)
-                if net is not None:
-                    na, nb, nn = net
-                    step = held.session.edit_text(side, na, nb, text[na:na + nn])
+                if ua <= start and old_end <= ub and (start - ua) + (ub - old_end) > 0:
+                    remaining = current[ua:start] + current[old_end:ub]
+                    step = held.session.edit_text(side, ua, ua, remaining)
                 else:
-                    # Backspaced back to the exact pre-run text; keep the step
-                    # inside the group so undo/redo depth stays consistent.
-                    ua, ub = undone["splices"][0][1], undone["splices"][0][2]
                     held.session.edit_text(side, ua, ua, current[ua:ub])
                     step = held.session.edit_text(side, start, old_end, "")
             except BaseException:
@@ -735,10 +732,10 @@ class DocumentEditStore:
         entry_segs = entry.value["segments"]
         local_candidates: dict[int, tuple[dict, str]] = {}
         full_migration = False
-        if not switched and before_segs and entry_segs and before_segs is not entry_segs:
+        if not switched and before_segs and before_segs is not entry_segs:
             b_rows = before_segs.rows if isinstance(before_segs, sr._Records) else before_segs
             e_rows = entry_segs.rows if isinstance(entry_segs, sr._Records) else entry_segs
-            if entry.results_version == self._review_results_version and len(b_rows) == len(e_rows):
+            if entry.results_version == self._review_results_version and entry_segs and len(b_rows) == len(e_rows):
                 changed_slots = [i for i, (b, e) in enumerate(zip(b_rows, e_rows)) if b is not e]
                 if len(changed_slots) <= 8:
                     candidates = [
