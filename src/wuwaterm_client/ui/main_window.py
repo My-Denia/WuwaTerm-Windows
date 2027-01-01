@@ -14,7 +14,7 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -369,6 +369,9 @@ class MainWindow(QMainWindow):
         content_layout.addWidget(footer)
         self._meta = None
         self._closed = False
+        self._config_timer = QTimer(self)
+        self._config_timer.setSingleShot(True)
+        self._config_timer.timeout.connect(self._flush_preferences)
         QApplication.instance().applicationStateChanged.connect(self._on_application_state_changed)
         self._auto_meta_requested = False
         self._credential_changed_for_active_origin = False
@@ -399,7 +402,6 @@ class MainWindow(QMainWindow):
             manuscript_lookup_signal.connect(self._on_manuscript_lookup_requested)
         self.manuscript_view.documentChanged.connect(self._update_window_title)
         self.manuscript_view.documentChanged.connect(self._on_manuscript_document_changed)
-        self.manuscript_view.documentLeaving.connect(self._remember_position)
         self.manuscript_view.documentLeaving.connect(self._on_manuscript_document_leaving)
         self.manuscript_view.documentSaved.connect(self._remember_position)
         self.manuscript_view.documentOpened.connect(self._on_document_opened)
@@ -582,16 +584,17 @@ class MainWindow(QMainWindow):
         self._set_recent(())
 
     def _set_recent(self, entries: tuple[RecentEntry, ...]) -> None:
-        self.config = dataclasses.replace(self.config, recent=entries)
-        if not stored_file_is_replaceable():
-            return
-        try:
-            self.config.save()
-        except OSError:
-            # The list is a convenience; settings saves keep their own banner.
-            pass
+        if entries != self.config.recent:
+            self.config = dataclasses.replace(self.config, recent=entries)
+            self._flush_preferences()
 
-    def _remember_position(self) -> None:
+    def _flush_preferences(self) -> None:
+        self._config_timer.stop()
+        if stored_file_is_replaceable():
+            with contextlib.suppress(OSError):
+                self.config.save()
+
+    def _remember_position(self, *, leaving=False) -> None:
         """Record the open document's path and work position.
 
         Called when it is saved or left and when the window closes - never
@@ -600,9 +603,9 @@ class MainWindow(QMainWindow):
         path = self.manuscript_view.document_path
         if path is None:
             return
-        self._store_recent(os.path.abspath(path), self.manuscript_view.work_position())
+        self._store_recent(os.path.abspath(path), self.manuscript_view.work_position(), leaving=leaving)
 
-    def _store_recent(self, path: str, position: dict | None) -> None:
+    def _store_recent(self, path: str, position: dict | None, *, leaving=False) -> None:
         """Upsert `path` on top, keeping what an earlier entry knew.
 
         A position of None (just opened) keeps the old one; a hidden
@@ -613,11 +616,21 @@ class MainWindow(QMainWindow):
         for key, value in (position or {}).items():
             if key != "panel_width" or value is not None:
                 merged[key] = value
-        merged.update(path=path, opened_at=recent.utc_now())
+        merged["path"] = path
+        if previous is None or position is None:
+            merged["opened_at"] = recent.utc_now()
         # The loader's own check, so nothing is stored that would not load.
         entry = sanitize_recent_entry(merged)
-        if entry is not None:
-            self._set_recent(recent.upsert(self.config.recent, entry))
+        if entry is None or (position is not None and entry == previous):
+            return
+        entries = recent.upsert(self.config.recent, entry)
+        if leaving or (position is not None and previous is not None):
+            # Save/leave/open are synchronous. Opening commits both positions;
+            # a switch to an untitled draft flushes on the next event turn.
+            self.config = dataclasses.replace(self.config, recent=entries)
+            self._config_timer.start(0)
+        else:
+            self._set_recent(entries)
 
     def _on_document_opened(self, name: str) -> None:
         path = os.path.abspath(name)
@@ -668,9 +681,7 @@ class MainWindow(QMainWindow):
             return
         self.config = dataclasses.replace(self.config, zoom_percent=zoom)
         theme.apply_theme(QApplication.instance(), self.config.appearance, zoom=zoom)
-        if stored_file_is_replaceable():
-            with contextlib.suppress(OSError):
-                self.config.save()
+        self._config_timer.start(300)
 
     # -- status bar and shortcut sheet ------------------------------------
 
@@ -996,6 +1007,7 @@ class MainWindow(QMainWindow):
         self.terms_view.begin_manuscript_lookup(context)
 
     def _on_manuscript_document_leaving(self) -> None:
+        self._remember_position(leaving=True)
         self.terms_view.clear_manuscript_context()
 
     def _on_manuscript_document_changed(self) -> None:
@@ -1414,12 +1426,19 @@ class MainWindow(QMainWindow):
         self._meta = None
         self._refresh_status_bar()
 
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            self.manuscript_view.retry_unprotected_draft()
+
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
         if not self.manuscript_view.confirm_discard():
             event.ignore()
             return
         self._closed = True
         self._remember_position()
+        if self._config_timer.isActive():
+            self._flush_preferences()
         self.status_view.cancel_refresh()
         self._cancel_dictionary_identity_refresh()
         if self._bootstrap_listener_attached:
@@ -1432,7 +1451,7 @@ class MainWindow(QMainWindow):
             self._bootstrap_task.cancel()
             self._bootstrap_task = None
         self.manuscript_view.cancel_background_work(clear_recovery_draft=True)
-        self.terms_view.knowledge_panel.cancel_background_work()
+        self.terms_view.cancel_background_work()
         self._schedule_client_close(self.api_client)
         super().closeEvent(event)
 
@@ -1834,6 +1853,7 @@ class MainWindow(QMainWindow):
         )
         try:
             self.config.save()
+            self._config_timer.stop()
         except OSError:
             self.global_banner.show_message(
                 strings.SETTINGS_NOT_SAVED_MESSAGE,
@@ -1856,6 +1876,7 @@ class MainWindow(QMainWindow):
         )
         try:
             self.config.save()
+            self._config_timer.stop()
         except OSError:
             self.global_banner.show_message(
                 strings.SETTINGS_NOT_SAVED_MESSAGE,
@@ -1875,7 +1896,10 @@ class MainWindow(QMainWindow):
         about.setIcon(QMessageBox.Icon.Information)
         about.setStandardButtons(QMessageBox.StandardButton.Ok)
         about.button(QMessageBox.StandardButton.Ok).setText(strings.DIALOG_OK_BUTTON)
-        about.exec()
+        try:
+            about.exec()
+        finally:
+            about.deleteLater()
 
     # -- first run / pairing -----------------------------------------------
 

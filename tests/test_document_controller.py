@@ -3084,3 +3084,60 @@ def test_full_history_typing_never_replays_or_rereads_native_steps(monkeypatch):
     for i in range(51, 1, -1):
         assert controller.undo() and edits.ownership.target == "A" * i
     assert controller.undo() is None
+
+
+@pytest.mark.parametrize(("delay", "attempts"), [(0.001, 4), (0.04, 2)])
+def test_stalled_rate_limit_pauses_then_resumes_only_missing_units(monkeypatch, delay, attempts):
+    import json
+
+    import document_stream as ds
+    import httpx
+
+    from wuwaterm_client import api
+
+    # Keep the real SSE parser, retry loop and controller. Scale the time budget
+    # down so both the count and the cumulative deadline can be exercised.
+    monkeypatch.setattr(api, "_MAX_RATE_WAIT", 0.06)
+    source = "甲" * 1000 + "\n\n" + "乙" * 1000
+    pieces = segment_text(source)
+    requests = []
+
+    def respond(request):
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"api_version": "v1", "capabilities": ["document-translation-v1"],
+                                             "request_id": "caps"})
+        requests.append(json.loads(request.content))
+        number = len(requests)
+        assert number <= attempts + 3
+        stream = ds.begin(2 if number <= 2 else 1)
+        if number in (2, attempts + 3):
+            piece = pieces[0 if number == 2 else 1]
+            unit = {k: getattr(piece, k) for k in ("start", "end", "core_start", "core_end")}
+            stream += ds.frame("unit", **unit)
+            stream += ds.frame("segment", **unit, text="A" if number == 2 else "B", kind="llm", dictionary_miss=False)
+        if number == attempts + 3:
+            stream += ds.complete(1)
+        else:
+            stream += ds.frame("complete", status="partial", reason="rate_limited",
+                               retry_after=delay, usage={"model_calls": int(number == 2)})
+        return httpx.Response(200, content=stream)
+
+    async def scenario():
+        client = api.ApiClient("https://example.invalid", token_provider=lambda: "test-token",
+                               _test_transport=httpx.MockTransport(respond))
+        try:
+            controller, _, _ = make(client, document_draft(source, ""))
+            runner = controller.translator
+            runner.start_translation()
+            await settle(controller, limit=30)
+            assert runner.translate_state == "paused" and len(requests) == attempts + 2
+            assert controller.edits.payload["target"].strip() == "A"
+            assert requests[2]["done"] and all(r["done"] == requests[2]["done"] for r in requests[2:])
+            runner.start_translation()
+            await settle(controller, limit=30)
+            assert requests[-1]["done"] == requests[2]["done"]
+            assert controller.edits.payload["target"].split() == ["A", "B"]
+        finally:
+            await client.aclose()
+
+    asyncio.run(scenario())

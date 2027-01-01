@@ -205,6 +205,13 @@ class MyTermsPanel(QFrame):
                 out.append("\n".join(label.text() for label in widget.findChildren(QLabel)))
         return out
 
+    def clear_context(self) -> None:
+        """Release the previous manuscript even when the reference tab stays hidden."""
+        self._text = ""
+        self._last_inputs = self._official_terms = None
+        self._matches = tb.TermbaseMatches((), False)
+        self._clear_hits()
+
     def set_context(self, text: str, direction: str) -> None:
         """The source text and translation direction the hits are read from."""
         self.set_context_and_official_terms(text, direction, self._official_terms)
@@ -831,8 +838,11 @@ class TermbaseDialog(QDialog):
         keep = box.addButton(keep_label, QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(keep)
         box.setEscapeButton(keep)
-        box.exec()
-        return box.clickedButton() is confirm
+        try:
+            box.exec()
+            return box.clickedButton() is confirm
+        finally:
+            box.deleteLater()
 
     def import_file(self, _checked: bool = False) -> bool:
         name, _ = QFileDialog.getOpenFileName(self, strings.TERMBASE_IMPORT_TITLE, "", strings.TERMBASE_FILE_FILTER)

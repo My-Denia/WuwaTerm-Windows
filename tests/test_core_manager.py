@@ -357,3 +357,24 @@ def test_data_status_parses_optional_data_current() -> None:
     assert CoreDataStatus.from_json({**base, "data_current": False}).data_current is False
     with pytest.raises(ValueError, match="data_current"):
         CoreDataStatus.from_json({**base, "data_current": "false"})
+
+
+def test_unresponsive_client_and_child_do_not_hold_close(tmp_path, caplog):
+    async def scenario():
+        manager = CoreManager(data_dir=tmp_path, shutdown_timeout=0.01)
+        stalled = asyncio.Event()
+        calls = []
+
+        async def shutdown(*_args):
+            raise OSError
+
+        manager._client = SimpleNamespace(_request=shutdown, aclose=stalled.wait)
+        manager._process = SimpleNamespace(
+            stdin=None, returncode=None, wait=stalled.wait,
+            terminate=lambda: calls.append("terminate"), kill=lambda: calls.append("kill"),
+        )
+        await asyncio.wait_for(manager.stop(), 2)
+        assert calls == ["terminate", "kill"] and manager.running
+        assert "client did not close" in caplog.text and "after kill" in caplog.text
+
+    asyncio.run(scenario())

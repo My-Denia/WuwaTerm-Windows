@@ -17,6 +17,7 @@ from collections import Counter
 from collections.abc import Callable, Hashable, Mapping
 from functools import partial
 from pathlib import Path
+from time import monotonic
 from dataclasses import replace
 from typing import Any
 
@@ -44,7 +45,7 @@ from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
 from ..document.edit_store import MemoryPair
 from ..document.ownership import Document, translation_of
-from ..document.state import file_fields
+from ..document.state import file_fields, freeze
 from ..document_controller import DocumentRunController
 from ..document_edits import (
     REASON_FAILED, REASON_FULL, REASON_NOT_APPLICABLE, REASON_RECONFIRM,
@@ -56,7 +57,7 @@ from ..manuscript import (
     sanitize_duplicate_choices,
 )
 from ..recovery import (LEGACY_DRAFT_NAME, REFUSED, DraftOffer, DraftWriter, RecoveryState, claim_draft,
-                        offer_draft, release_lock, remove_draft, save_recovery)
+                        offer_draft, save_recovery)
 from ..segmentation import (
     SEGMENT_LIMIT, STATUS_NEEDS_MANUAL_SPLIT, STATUS_READY, STATUS_UNPAIRED_TARGET, STATUS_UNTRANSLATED,
 )
@@ -140,6 +141,8 @@ _DEFAULT_TERM_FILTER = "unhandled"
 # Tries in a row without a draft on disk before the person is told. A write the
 # system refuses outright is told at once.
 _DRAFT_MISSES_TOLD = 3
+_DRAFT_RETRIES_MS = (3000, 15000, 60000)
+_DRAFT_COOLDOWN = 60
 
 
 class _ManuscriptNotice(ElidedLabel):
@@ -229,12 +232,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._draft_lock = None  # held while this window's draft is on disk
         self._draft_misses = 0
         self._draft_job = None
+        self._draft_pending = False
+        self._draft_resume_at = 0.0
+        self._closed = False
         self._draft_finished.connect(self._draft_result, Qt.ConnectionType.QueuedConnection)
         self._offer: DraftOffer | None = None  # another window's, on the banner
         self._recovery_timer = QTimer(self)
         self._recovery_timer.setSingleShot(True)
-        self._recovery_timer.setInterval(1500)
-        self._recovery_timer.timeout.connect(self._save_recovery_snapshot)
+        self._recovery_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._recovery_timer.timeout.connect(self._retry_draft)
         self._controller = DocumentRunController(
             api_client,
             _WorkbenchHostAdapter(self),
@@ -278,6 +284,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # Subtitle QA is session-only: the selected preset is never written to
         # the manuscript, and the last report is just this render's result.
         self._subtitle_qa_preset: str | None = None
+        self._subtitle_qa_key = None
         # Ephemeral in-memory prompt references (never written to manuscript files).
         self._document_prompt_ref: knowledge.PromptReferenceRecord | None = None
         self._segment_prompt_refs: dict[str, knowledge.PromptReferenceRecord] = {}
@@ -466,6 +473,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.recovery_banner = Banner(self)
         self.recovery_banner.dismissed.connect(lambda _key: self._release_offer())
         self._page_layout.addWidget(self.recovery_banner)
+        self.draft_warning: Banner | None = None
         self.llm_hint_banner = Banner(self)
         self._page_layout.addWidget(self.llm_hint_banner)
         self.delivery_banner: Banner | None = None
@@ -501,6 +509,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 self.pair_button.setToolTip("选中两侧相应的文字即可配对。可以跨段选择。")
                 menu = QMenu(self.pair_button)
                 menu.aboutToShow.connect(lambda: self._pair_menu(menu, navigation=True))
+                menu.aboutToHide.connect(self._clear_pair_menu)
                 self.pair_button.setMenu(menu)
                 header_layout.addWidget(self.pair_button)
                 header_layout.addWidget(self.promote_editor_button)
@@ -1033,7 +1042,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         follow = self._caret_timer.isActive() or self._derived_timer.isActive() or self.sender() is self._derived_timer
         self._derived_timer.stop()
         self.find_bar.refresh_pending()
-        if self._session.results or self._semantic_state != "none":
+        if self._has_results() or self._semantic_state != "none":
             self._controller.edits.current_pairs()
         restored = False
         if self._report is None and self._review_state in ("none", "history", "stale", "saved", "current"):
@@ -1071,7 +1080,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _progress(self, states: list[str] | None = None) -> tuple[int, int, Counter[str]] | None:
         pairs = self._controller.edits.cached_pairs()
         if pairs is None:
-            self._derived_timer.start()
             return None
         if states is None:
             counts = Counter(self._controller.reviews.segment_statuses([p for p in pairs if p.status == STATUS_READY]))
@@ -1749,17 +1757,25 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _flush_deferred_inspector_refresh(self) -> None:
         """Compute deferred inspector-only cards once the sidebar becomes visible."""
+        if self.reference_scroll.isVisibleTo(self):
+            self._refresh_my_terms(derived=True)
         if not self.inspector_scroll.isVisibleTo(self):
             return
-        if (self._terms is not None and not self.terms_page.findings.source_model.rowCount()
-                and (self._terms.places or (self._terms.ambiguous and not self.terms_page.ambiguous_list.count()))):
-            self._show_term_rows(quiet=True)
+        self._refresh_subtitle_qa()
+        self._flush_terms()
         self._render_structure()
         if self.semantic_page.rendered_revision != self._controller.reviews.revision:
             self._refresh_semantic()
         self._update_tracks()
         if self._showing_segments():
             self._refresh_segments()
+
+    def _flush_terms(self) -> None:
+        if not self.terms_page.isVisibleTo(self):
+            return
+        if (self._terms is not None and not self.terms_page.findings.source_model.rowCount()
+                and (self._terms.places or (self._terms.ambiguous and not self.terms_page.ambiguous_list.count()))):
+            self._show_term_rows(quiet=True)
         self._refresh_consistency_lqa()
 
     def _update_inspector_button(self) -> None:
@@ -2148,8 +2164,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # Later edits must not postpone the first recoverable snapshot.
         if not dirty:
             self._clear_recovery_draft()
-        elif self._recovery_path is not None and not self._recovery_timer.isActive():
-            self._recovery_timer.start()
+        elif self._draft_job is not None:
+            self._draft_pending = True
+        elif self._recovery_path is not None and not self._recovery_timer.isActive() and not self._closed:
+            # After exhaustion, only a new edit can arm this one delayed probe.
+            cooldown = int(1000 * (self._draft_resume_at - monotonic()))
+            self._recovery_timer.start(max(1500, cooldown))
         self.documentChanged.emit()
 
     def _render_review_state(self) -> None:
@@ -2308,6 +2328,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def cancel_background_work(self, *, clear_recovery_draft: bool = False) -> None:
         """Stop every request this view started (window close)."""
+        self._closed = True
         self._controller.edits.end_group()
         self._clear_transient_views()
 
@@ -2401,7 +2422,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if offer.path.name == LEGACY_DRAFT_NAME:
             offer.copied(self._save_recovery_snapshot() and self._drafts.wait())
             return
-        self._clear_recovery_draft()  # what this window had has just been given up
         self._recovery_path, self._draft_lock = offer.path, offer.lock
         self._save_recovery_snapshot()
 
@@ -2411,74 +2431,106 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._offer = None
         self._offer_recovery_draft(again=True)
 
-    def _hold_draft(self) -> bool:
-        """Lock this window's draft. Nothing is written without the lock: another
-        window would take the draft for one left behind."""
-        if self._draft_lock is None:
-            self._draft_lock = claim_draft(self._recovery_path)
-        return self._draft_lock is not None
-
     def _draft_result(self, job) -> None:
-        # A newer write, manual save, document switch or close supersedes this result.
         if job is not self._draft_job:
             return
         self._draft_job = None
+        pending, self._draft_pending = self._draft_pending, False
         written = job.result()
-        if written is None:
-            # Retry only on a new edit. A timer cannot make this draft fit.
-            self.status_label.setText(strings.RECOVERY_TOO_LARGE)
-        elif written is True:
-            self._draft_settled()
+        if written is True:
+            if pending:
+                self._save_recovery_snapshot()
+            else:
+                self._draft_settled()
         else:
-            if written == REFUSED:
-                self._draft_misses = max(self._draft_misses, _DRAFT_MISSES_TOLD - 1)
-            self._draft_missed()
+            self._draft_missed(written, pending=pending)
 
-    def _draft_missed(self) -> None:
+    def _draft_missed(self, result=False, *, pending=False) -> None:
         self._draft_misses += 1
-        if self._draft_misses == _DRAFT_MISSES_TOLD:
-            self.status_label.setText(strings.RECOVERY_SAVE_FAILED)
-        self._recovery_timer.start()  # try again without waiting for another edit
+        if result is False and self._draft_misses <= len(_DRAFT_RETRIES_MS):
+            self._recovery_timer.start(_DRAFT_RETRIES_MS[self._draft_misses - 1])
+            if self._draft_misses < _DRAFT_MISSES_TOLD:
+                return
+        else:
+            self._draft_resume_at = monotonic() + _DRAFT_COOLDOWN
+            if pending:
+                self._recovery_timer.start(_DRAFT_COOLDOWN * 1000)
+        message = strings.RECOVERY_TOO_LARGE if result is None else strings.RECOVERY_SAVE_FAILED
+        if self.draft_warning is None:
+            self.draft_warning = Banner(self)
+            self._page_layout.insertWidget(self._page_layout.indexOf(self.recovery_banner) + 1, self.draft_warning)
+        if self.draft_warning.message_text != message:
+            self.status_label.setText(message)
+            self.draft_warning.show_message(message, SEVERITY_WARN, actions=[
+                ("重试自动保存", self._retry_draft),
+                ("另存为", lambda: self.save_document(save_as=True)),
+            ], closable=False)
+
+    def _retry_draft(self) -> None:
+        self._recovery_timer.stop()
+        self._save_recovery_snapshot()
+
+    def retry_unprotected_draft(self) -> None:
+        if (self._draft_resume_at and monotonic() >= self._draft_resume_at
+                and self._draft_job is None and not self._recovery_timer.isActive() and self.document_dirty):
+            self._retry_draft()
 
     def _draft_settled(self) -> None:
-        """The draft reached disk, or none is needed."""
+        """The latest draft reached disk, or none is needed."""
         self._draft_misses = 0
+        self._draft_resume_at = 0.0
+        if self.draft_warning is not None:
+            self.draft_warning.clear()
         if self.status_label.text() in (strings.RECOVERY_SAVE_FAILED, strings.RECOVERY_TOO_LARGE):
             self.status_label.setText("")
 
     def _clear_recovery_draft(self) -> None:
         self._recovery_timer.stop()
         self._draft_job = None
+        self._draft_pending = False
         if self._draft_lock is not None:
-            self._drafts.cancel()
-            remove_draft(self._recovery_path)
-            release_lock(self._draft_lock)
+            self._recovery_path = self._drafts.retire(self._recovery_path, self._draft_lock)
             self._draft_lock = None
         self._draft_settled()
 
     def _save_recovery_snapshot(self) -> bool:
-        """Whether a write of the draft was handed to the writer."""
-        if self._recovery_path is None:
+        """Queue at most one detached snapshot, even during streamed edits."""
+        if self._recovery_path is None or self._closed:
+            return False
+        if self._draft_job is not None:
+            if not self._draft_job.done():
+                return False
+            self._draft_result(self._draft_job)
+            return self._draft_job is not None
+        if self._draft_misses and self._recovery_timer.isActive():
             return False
         self._recovery_timer.stop()
         if self.document_dirty and self._has_recovery_content(self._payload):
-            self._draft_job = None
-            if not self._hold_draft():
-                self._draft_missed()
-                return False
-            # Take what may change while this thread goes on; the writer encodes,
-            # serializes and syncs. The ownership document is never altered.
             try:
+                if self._draft_lock is None:
+                    self._draft_lock = claim_draft(self._recovery_path, writing=True)
+                if self._draft_lock is None:
+                    self._draft_missed()
+                    return False
                 snapshot = copy_payload(self._controller.reviews.file_payload(self.bookmarked_segment()))
-            except WorkfileError:
+                # The native session advances in place. Read it here without
+                # forking (which would also close the user's undo group).
+                frozen = freeze(self._controller.edits.ownership, draft=True)
+            except WorkfileError as exc:
+                self._draft_missed(None if exc.code == "workfile_too_large" else REFUSED)
+                return False
+            except (PermissionError, ValueError, TypeError, OverflowError, RecursionError, RuntimeError):
+                self._draft_missed(REFUSED)
+                return False
+            except OSError:
                 self._draft_missed()
                 return False
             path, source_path = self._recovery_path, self._path
-            ownership = self._controller.edits.ownership
 
-            def write_draft() -> None:
+            # Keep the lock alive even if Qt destroys the owner mid-write.
+            def write_draft(_lock=self._draft_lock) -> None:
                 to_write, _ = sr.with_file_parts(snapshot)
-                to_write.update(file_fields(ownership, draft=True))
+                to_write.update(frozen.fields())
                 save_recovery(path, to_write, source_path=source_path)
 
             owner = weakref.ref(self)
@@ -2522,6 +2574,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._update_controls()
 
     def _clear_transient_views(self):
+        self._clear_pair_menu()
         self._clear_translation_feedback()
         self.preview.display(None)
         for picker in self.findChildren(PairingDialog):
@@ -2597,6 +2650,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._open_inspector(self.inspector_scroll)
         self.inspector_scroll.verticalScrollBar().setValue(0)
         self._controller.reviews.start_review()
+
+    def _clear_pair_menu(self) -> None:
+        menu = self.pair_button.menu()
+        for action in menu.actions():
+            menu.removeAction(action)
+            # Qt hides a menu before emitting triggered for the chosen action.
+            if action.parent() is menu:
+                action.deleteLater()
 
     def _pair_menu(self, menu: QMenu, *, navigation: bool = False) -> None:
         if navigation:
@@ -2803,7 +2864,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         box.button(QMessageBox.StandardButton.Ok).setText(strings.MANUSCRIPT_RETRANSLATE_PROTECTED_YES)
         box.button(QMessageBox.StandardButton.Cancel).setText(strings.CANCEL_BUTTON)
         box.setDefaultButton(QMessageBox.StandardButton.Cancel)
-        return box.exec() == QMessageBox.StandardButton.Ok
+        try:
+            return box.exec() == QMessageBox.StandardButton.Ok
+        finally:
+            box.deleteLater()
 
     def _translate_range(self, whole: bool) -> None:
         if not self._translate_ready():
@@ -3117,7 +3181,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         envelope = self._structured
         if envelope is None or envelope.kind != "srt":
             return
+        if not self.inspector_scroll.isVisibleTo(self):
+            return
         preset = self._effective_subtitle_qa_preset()
+        key = self._controller.edits.document_revision, preset
+        if self._subtitle_qa_key == key:
+            return
+        self._subtitle_qa_key = key
         try:
             report = sf.run_srt_qa(
                 envelope,
@@ -3479,17 +3549,20 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _refresh_my_terms(self, *, completed=False, derived=False) -> None:
         """The person's own terms found in the source text now on screen."""
-        official = self._collect_official_terms()
-        self.my_terms.set_context_and_official_terms(self._payload["source"], self._payload["direction"], official)
-        queries = [(hit.entry["source"], hit.entry["direction"]) for hit in self.my_terms.matches.matches]
-        if queries:
-            self.provenance.check_terms(queries)
-        if self._active_termbase_dialog is not None:
-            self._active_termbase_dialog.set_official_terms(official)
         if not derived:
             self.consistency_card.rendered_revision = None
+        if self.reference_scroll.isVisibleTo(self):
+            official = self._collect_official_terms()
+            self.my_terms.set_context_and_official_terms(self._payload["source"], self._payload["direction"], official)
+            queries = [(hit.entry["source"], hit.entry["direction"]) for hit in self.my_terms.matches.matches]
+            if queries:
+                self.provenance.check_terms(queries)
+            if self._active_termbase_dialog is not None:
+                self._active_termbase_dialog.set_official_terms(official)
+        elif self._active_termbase_dialog is not None:
+            self._active_termbase_dialog.set_official_terms(self._collect_official_terms())
         if completed or not self._derived_timer.isActive():
-            self._refresh_consistency_lqa(official=official)
+            self._refresh_consistency_lqa()
 
     def show_termbase_dialog(
         self,
@@ -3537,6 +3610,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         finally:
             if self._active_termbase_dialog is dialog:
                 self._active_termbase_dialog = None
+            dialog.deleteLater()
         self._refresh_my_terms()
         if preview_entry and self._current_manuscript_identity() == origin_identity:
             self._open_termbase_entry_preview(preview_entry[-1], expected_identity=origin_identity)
@@ -3551,7 +3625,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return
         dialog = TranslationMemoryDialog(memory, self)
         dialog.changed.connect(self._refresh_tm_panel)
-        dialog.exec()
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
         self._refresh_tm_panel()
 
     def set_service_meta(self, meta: MetaResult | None) -> None:
@@ -4244,9 +4321,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return
         before = [dict(profile) for profile in self._payload.get("entity_profiles") or ()]
         dialog = EntityProfilesDialog(before, ledger_supported=self._ledger_supported(), parent=self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        profiles = dialog.profiles()
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            profiles = dialog.profiles()
+        finally:
+            dialog.deleteLater()
         if profiles == before:
             return
         self._apply_edit({"entity_profiles": profiles}, editors_already_updated=True)
@@ -4265,7 +4345,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         box.button(QMessageBox.StandardButton.Save).setText(strings.MANUSCRIPT_SAVE)
         box.button(QMessageBox.StandardButton.Discard).setText(strings.MANUSCRIPT_DISCARD)
         box.button(QMessageBox.StandardButton.Cancel).setText(strings.CANCEL_BUTTON)
-        result = box.exec()
+        try:
+            result = box.exec()
+        finally:
+            box.deleteLater()
         if result == QMessageBox.StandardButton.Save:
             return self.save_document()
         return result == QMessageBox.StandardButton.Discard
@@ -4393,12 +4476,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                           *, recovered: bool = False, imported: sf.StructuredEnvelope | None = None) -> None:
         """Install a new, opened, recovered or imported document before projecting any rows."""
         self.documentLeaving.emit()
+        self._clear_recovery_draft()
         self._clear_transient_views()
         self.status_label.setText("")
         self._document_token += 1
         self._changed_review = None
         self._consistency_scan = clqa.EMPTY_CONSISTENCY_SCAN
-        self.consistency_card.clear_preview()
+        self.consistency_card.reset()
         self.layers_card.l1_run_button.setText(strings.MANUSCRIPT_L1_RUN.format(count=0))
         self._pending_issue_id = None
         self._restore_serial += 1
@@ -4415,6 +4499,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.semantic_page.handled_toggle.setChecked(False)
         self.find_bar.close_bar(restore_focus=False)
         self._lookup_official_matches = ()
+        self.my_terms.clear_context()
         self.provenance.reset_collisions()
         self._path = path
         edits = self._controller.edits
@@ -4459,10 +4544,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             label = notice or (strings.RECOVERY_RESTORED_STATUS if recovered else strings.MANUSCRIPT_OPENED)
             self.status_label.setText(label + (strings.MANUSCRIPT_STATE_UNREADABLE if unreadable else ""))
         self._refresh_my_terms()
-        if not recovered:
-            if imported is None:
-                edits.mark_saved(sr.parts_of(value), cursor)
-            self._clear_recovery_draft()
+        if not recovered and imported is None:
+            edits.mark_saved(sr.parts_of(value), cursor)
         self._render_document_labels()
         self._update_controls(states=states)
         self.workbenchStatusChanged.emit()
@@ -4538,7 +4621,16 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         return super().eventFilter(watched, event)
 
     def _files_dropped(self, paths: list[str], side: str) -> None:
-        QTimer.singleShot(0, lambda: self.import_files(paths, side))
+        self._after_layout(lambda: self.import_files(paths, side))
+
+    def _after_layout(self, callback) -> None:
+        token = self._document_token
+
+        def run():
+            if not self._closed and token == self._document_token:
+                callback()
+
+        QTimer.singleShot(0, self, run)
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802
         if LosslessEditor.local_files(event.mimeData()):
@@ -4699,11 +4791,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             envelope.target_col_index if envelope.target_col_index is not None else -1,
             self,
         )
-        accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        source_col, target_col = dialog.selection()
-        dialog.deleteLater()
-        if not accepted:
-            return False
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return False
+            source_col, target_col = dialog.selection()
+        finally:
+            dialog.deleteLater()
         if (source_col, target_col) == (envelope.source_col_index, envelope.target_col_index):
             self.status_label.setText(strings.STRUCTURED_COLUMNS_UNCHANGED)
             return False
@@ -4747,7 +4840,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         box.button(QMessageBox.StandardButton.Ok).setText(strings.STRUCTURED_COLUMNS_CONFIRM_YES)
         box.button(QMessageBox.StandardButton.Cancel).setText(strings.CANCEL_BUTTON)
         box.setDefaultButton(QMessageBox.StandardButton.Cancel)
-        return box.exec() == QMessageBox.StandardButton.Ok
+        try:
+            return box.exec() == QMessageBox.StandardButton.Ok
+        finally:
+            box.deleteLater()
 
     def _read_import_text(self, path: Path) -> str | None:
         text, error = read_import_text(path)
@@ -4874,7 +4970,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             # and setting the caret above scrolls to make it visible.
             self._restore_serial += 1
             serial = self._restore_serial
-            QTimer.singleShot(0, lambda: self._restore_scroll(serial, scroll))
+            self._after_layout(lambda: self._restore_scroll(serial, scroll))
 
     def _restore_scroll(self, serial: int, scroll: dict) -> None:
         if serial != self._restore_serial:

@@ -80,7 +80,7 @@ class TermReportMixin:
             # The edit already cleared both lists. Only the coverage and the
             # empty-state message can change when no findings survived.
             self._render_finding(-1)
-        elif self.inspector.isHidden() and (terms.places or terms.ambiguous):
+        elif not self.terms_page.isVisibleTo(self) and (terms.places or terms.ambiguous):
             # Save the selection, never a second copy of the report or a
             # queued render. Reopening projects only the most recent review.
             with QSignalBlocker(self.terms_page.findings), QSignalBlocker(self.terms_page.ambiguous_list):

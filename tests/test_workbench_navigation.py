@@ -556,6 +556,8 @@ def test_every_row_carries_one_of_the_five_states_and_a_saved_result_is_never_ve
                    for i in range(view.segments_page.segment_list.count()))
         report = _term_report(SOURCE, TARGET, ["verified_constraint", "confirmed_conflict"])
         view._show_term_report(report, state="saved")
+        assert not view.terms_page.findings.source_model.rowCount()
+        view.terms_track_button.click()
         states = [view.terms_page.findings.model().index(i, 0).data(review_states.STATE_ROLE) for i in range(2)]
         assert states == [review_states.STALE, review_states.STALE]
         assert not view.terms_page.findings.model().index(0, 0).data(Qt.ItemDataRole.DecorationRole).isNull()

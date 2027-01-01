@@ -435,6 +435,10 @@ async def _sse_lines(response: httpx.Response) -> AsyncIterator[str]:
         yield "".join(fragments)
 
 
+_MAX_STALLED_RETRIES = 3
+_MAX_RATE_WAIT = 60
+
+
 async def _read_document(response, body, receive, ranges):
     lines = _sse_lines(response)
     try:
@@ -506,12 +510,12 @@ async def _read_events(lines, body, receive, ranges):
                     return None
                 if item.get("reason") == "rate_limited":
                     if item.get("retry_after", 0) > 0:
-                        return item["retry_after"]
+                        return item["retry_after"], delivered
                     if not delivered:
                         raise ClientError("rate_limited")
                 if not delivered:
                     raise ClientError("document_no_progress")
-                return 0
+                return 0, delivered
             elif event == "draft":
                 if not pending or next(iter(pending)) != item.get("start") or not isinstance(item.get("text"), str):
                     continue
@@ -538,9 +542,9 @@ async def _read_events(lines, body, receive, ranges):
                 continue
             restart = await receive(event, item)
             if restart == "replan" and event == "unit":
-                return 0
+                return 0, delivered
             if restart and event == "segment" and delivered < remaining:
-                return 0
+                return 0, delivered
             event = ""
     raise ClientError(ERROR_OFFLINE)
 
@@ -993,6 +997,7 @@ class ApiClient:
                 capabilities_changed(caps)
             if CAPABILITY_DOCUMENT not in caps:
                 raise ClientError("document_core_required")
+            stalled = waited = 0
             while True:
                 body = await prepare()
                 ranges = pending_ranges(body)
@@ -1018,9 +1023,17 @@ class ApiClient:
                     if response.status_code >= 400:
                         await response.aread()
                         raise self._error_from_response(response)
-                    delay = await _read_document(response, body, receive, ranges)
-                if delay is None:
+                    retry = await _read_document(response, body, receive, ranges)
+                if retry is None:
                     return
+                delay, delivered = retry
+                if delivered:
+                    stalled = waited = 0
+                elif delay:
+                    stalled += 1
+                    waited += delay
+                    if stalled > _MAX_STALLED_RETRIES or waited > _MAX_RATE_WAIT:
+                        raise ClientError("rate_limited")
                 await asyncio.sleep(delay)
         except asyncio.CancelledError:
             raise ClientError(ERROR_CANCELLED) from None

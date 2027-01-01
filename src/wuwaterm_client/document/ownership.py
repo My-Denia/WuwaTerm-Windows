@@ -125,8 +125,11 @@ class Document:
     def needs_pairing(self) -> bool:
         return bool(self.target and self.info["pending"] and not self.resumable)
 
+    def protection_json(self, *, listed=False):
+        return self.native.request_json(_json(op="protection", listed=listed))
+
     def protection(self, *, listed=False):
-        return self.query("protection", listed=listed)
+        return json.loads(self.protection_json(listed=listed))
 
     def restore(self, entries, version=None):
         if not entries:

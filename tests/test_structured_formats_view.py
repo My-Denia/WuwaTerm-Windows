@@ -189,3 +189,21 @@ def test_column_switch_protects_edited_draft_and_rejects_non_tables(
     monkeypatch.setattr(view, "confirm_discard", lambda: True)
     assert view.import_files([str(srt_path)], "source")
     assert not view.choose_structured_columns()
+
+
+@pytest.mark.parametrize(("name", "text"), [("lines.srt", SRT), ("terms.csv", "source,target\n今汐,Jinhsi\n")])
+def test_import_alone_arms_first_structured_draft(qapp, tmp_path, name, text):
+    from wuwaterm_client.recovery import load_recovery
+
+    path = tmp_path / "draft-own.json"
+    view = ManuscriptView(ApiClient(None), recovery_path=path)
+    try:
+        assert _import_text(view, tmp_path, "source", text, name)
+        assert view._recovery_timer.isActive() and view._recovery_timer.interval() == 1500
+        view._recovery_timer.timeout.emit()
+        assert view._drafts.wait()
+        payload = load_recovery(path).payload
+        assert payload["source"] == view._payload["source"]
+        assert payload["format_envelope"] == view._payload["format_envelope"]
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)

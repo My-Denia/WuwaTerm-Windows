@@ -4212,3 +4212,46 @@ def test_missing_echo_goes_to_the_paired_passage_without_selecting_or_replacing_
         assert view._terms.places[1]["passage"] is None
     finally:
         view.close()
+
+
+def test_dialogs_and_menu_release_document_objects(qapp, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QDialog
+
+    from wuwaterm_client.translation_memory import TranslationMemory
+
+    view = ManuscriptView(ApiClient(None), translation_memory=TranslationMemory(tmp_path / "pairs.db"))
+    monkeypatch.setattr(QDialog, "exec", lambda _dialog: QDialog.DialogCode.Rejected)
+    monkeypatch.setattr(QMessageBox, "exec", lambda _box: QMessageBox.StandardButton.Cancel)
+    for _ in range(2):
+        view.show_tm_dialog()
+        view.show_termbase_dialog()
+        view.edit_entity_profiles()
+        assert not view._confirm_retranslate_protected(1)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert not view.findChildren(QDialog)
+
+    view.source_edit.insertPlainText("正文")
+    view.source_edit.selectAll()
+    menu = view.pair_button.menu()
+    menu.aboutToShow.emit()
+    assert view.pair_action in menu.actions() and len(menu.actions()) > 1
+    menu.aboutToHide.emit()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert not menu.actions()
+    menu.aboutToShow.emit()
+    assert view.pair_action in menu.actions()
+    view._replace_document(empty_workfile())
+    assert not menu.actions()
+
+
+def test_hidden_term_rows_and_uncached_progress_stay_idle(qapp):
+    view = ManuscriptView(ApiClient(None))
+    view._replace_document(dict(empty_workfile(), source="term", target="词", direction="zh"))
+    view._open_inspector(view.reference_scroll)
+    view._show_term_report(report("term", "词"))
+    assert view._terms.places and not view.terms_page.findings.source_model.rowCount()
+    view._open_inspector(view.inspector_scroll)
+    assert view.terms_page.findings.source_model.rowCount() == 1
+    view._controller.edits._review = None
+    assert view._progress() is None
+    assert not view._derived_timer.isActive()

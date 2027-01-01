@@ -378,7 +378,7 @@ def test_reading_does_not_postpone_or_repeat_a_pending_write(tmp_path, qapp) -> 
 def test_no_draft_is_written_without_its_lock(tmp_path, monkeypatch, qapp) -> None:
     folder = tmp_path / "recovery"
     held, claim = [False], manuscript_view.claim_draft
-    monkeypatch.setattr(manuscript_view, "claim_draft", lambda path: claim(path) if held[0] else None)
+    monkeypatch.setattr(manuscript_view, "claim_draft", lambda path, **kw: claim(path, **kw) if held[0] else None)
     view = _view(folder / "draft-own.json")
     view.source_edit.textCursor().insertText("打的字。")
 
@@ -399,8 +399,11 @@ def test_no_draft_is_written_without_its_lock(tmp_path, monkeypatch, qapp) -> No
 
     view.status_label.setText(strings.RECOVERY_SAVE_FAILED)
     held[0] = True
+    assert not view._recovery_timer.isActive()
+    view.source_edit.insertPlainText("续")
+    assert view._recovery_timer.interval() > 50000
     tries(1)
-    assert _on_disk(folder) == ["打的字。"] and view.status_label.text() == ""
+    assert _on_disk(folder) == ["打的字。续"] and view.status_label.text() == ""
     view.cancel_background_work(clear_recovery_draft=True)
 
 
@@ -557,7 +560,8 @@ def test_oversize_snapshot_keeps_last_readable_draft_until_an_edit_fits(tmp_path
         view.source_edit.selectAll()
         view.source_edit.insertPlainText("角")
         assert view._recovery_timer.isActive()
-        assert view._save_recovery_snapshot() and view._drafts.wait()
+        view._recovery_timer.timeout.emit()
+        assert view._drafts.wait()
         _drain_result(view)
         assert recovery.load_recovery(path).payload["source"] == "角"
         assert view.status_label.text() != strings.RECOVERY_TOO_LARGE
@@ -565,25 +569,29 @@ def test_oversize_snapshot_keeps_last_readable_draft_until_an_edit_fits(tmp_path
         view.cancel_background_work(clear_recovery_draft=True)
 
 
-def test_failed_background_write_retries_until_on_disk(tmp_path, monkeypatch, qapp):
+def test_io_failure_retries_three_times_then_waits_for_activation(tmp_path, monkeypatch, qapp):
     path = tmp_path / "draft-own.json"
     view = _view(path)
     save = manuscript_view.save_recovery
 
     def fail(*args, **kwargs):
-        raise PermissionError("in use")
+        raise OSError("busy")
 
     try:
         view.source_edit.textCursor().insertText("未保存")
         monkeypatch.setattr(manuscript_view, "save_recovery", fail)
-        for _ in range(3):
+        for delay in (1500, 3000, 15000, 60000):
+            assert view._recovery_timer.isActive() and view._recovery_timer.interval() == delay
             view._recovery_timer.timeout.emit()
             assert not view._drafts.wait()
             _drain_result(view)
-            assert view._recovery_timer.isActive()
+        assert not view._recovery_timer.isActive()
         assert view.status_label.text() == strings.RECOVERY_SAVE_FAILED
         monkeypatch.setattr(manuscript_view, "save_recovery", save)
-        view._recovery_timer.timeout.emit()
+        view.retry_unprotected_draft()
+        assert view._draft_job is None
+        monkeypatch.setattr(manuscript_view, "monotonic", lambda: view._draft_resume_at + 1)
+        view.retry_unprotected_draft()
         assert view._drafts.wait()
         _drain_result(view)
         assert not view._recovery_timer.isActive()
@@ -619,10 +627,10 @@ def test_a_refused_draft_write_is_told_at_once_and_written_once_allowed(tmp_path
         assert view._save_recovery_snapshot() and not view._drafts.wait()
         _drain_result(view)
         assert view.status_label.text() == strings.RECOVERY_SAVE_FAILED
-        assert view._recovery_timer.isActive() and not path.exists()
-
+        assert not view._recovery_timer.isActive() and not path.exists()
+        assert view.draft_warning.is_showing()
         refused[0] = False
-        view._recovery_timer.timeout.emit()
+        view.draft_warning._actions_layout.itemAt(0).widget().click()
         assert view._drafts.wait()
         _drain_result(view)
         assert view.status_label.text() != strings.RECOVERY_SAVE_FAILED
@@ -892,3 +900,96 @@ def test_a_mark_goes_with_its_draft(tmp_path, monkeypatch) -> None:
     assert [mark.name for mark in marks.iterdir()] == ["draft-gone.json.done"]
     gone.unlink()
     assert _offered(monkeypatch, folder) is None and not list(marks.iterdir())
+
+
+def test_busy_writer_freezes_native_state_and_coalesces_edits(tmp_path, monkeypatch, qapp):
+    path = tmp_path / "draft.json"
+    view = _view(path)
+    release, entered = threading.Event(), threading.Event()
+    calls, written = [], []
+    fields, save = manuscript_view.freeze, manuscript_view.save_recovery
+
+    def capture(doc, **kw):
+        assert threading.current_thread() is threading.main_thread()
+        calls.append(doc.source)
+        return fields(doc, **kw)
+
+    def slow(*args, **kwargs):
+        entered.set()
+        assert release.wait(3)
+        save(*args, **kwargs)
+        payload = recovery.load_recovery(path).payload
+        written.append(payload["source"])
+        assert decode(payload["translation_state"], payload["source"], payload["target"])
+
+    monkeypatch.setattr(manuscript_view, "freeze", capture)
+    monkeypatch.setattr(manuscript_view, "save_recovery", slow)
+    try:
+        view.source_edit.insertPlainText("A")
+        assert view._save_recovery_snapshot() and entered.wait(2)
+        for char in "BCD":
+            view.source_edit.insertPlainText(char)
+            assert not view._save_recovery_snapshot()
+        assert calls == ["A"] and not view._recovery_timer.isActive()
+        release.set()
+        _drain_result(view)
+        assert written == calls == ["A", "ABCD"]
+        assert view.draft_warning is None or not view.draft_warning.is_showing()
+    finally:
+        release.set()
+        view.cancel_background_work(clear_recovery_draft=True)
+
+
+def test_slow_retired_draft_keeps_lock_until_cleanup(tmp_path, monkeypatch, qapp, caplog):
+    path = tmp_path / "draft-own.json"
+    view = _view(path)
+    release, entered = threading.Event(), threading.Event()
+    save = manuscript_view.save_recovery
+
+    def slow(*args, **kwargs):
+        entered.set()
+        assert release.wait(3)
+        save(*args, **kwargs)
+
+    monkeypatch.setattr(manuscript_view, "save_recovery", slow)
+    monkeypatch.setattr(recovery, "_DRAIN_SECONDS", 0.01)
+    try:
+        view.source_edit.insertPlainText("A")
+        assert view._save_recovery_snapshot() and entered.wait(2)
+        view._clear_recovery_draft()
+        assert "deferring" in caplog.text and recovery.claim_draft(path) is None
+        assert view._recovery_path != path
+        view.source_edit.insertPlainText("B")
+        assert view._save_recovery_snapshot()
+        release.set()
+        assert view._drafts.wait()
+        _drain_result(view)
+        assert not path.exists() and not path.with_suffix(".json.lock").exists()
+        assert recovery.load_recovery(view._recovery_path).payload["source"] == "AB"
+    finally:
+        release.set()
+        view.cancel_background_work(clear_recovery_draft=True)
+
+
+def test_nonserializable_revision_stops_without_overwriting_or_clearing_new_failure(tmp_path, monkeypatch, qapp):
+    path = tmp_path / "draft-own.json"
+    view = _view(path)
+    try:
+        view.source_edit.insertPlainText("old")
+        assert view._save_recovery_snapshot() and view._drafts.wait()
+        previous = view._draft_job
+        _drain_result(view)
+        original = path.read_bytes()
+
+        def invalid(*_args, **_kwargs):
+            raise manuscript.WorkfileError("workfile_invalid_content", "invalid")
+
+        monkeypatch.setattr(manuscript_view, "save_recovery", invalid)
+        view.source_edit.insertPlainText("new")
+        view._recovery_timer.timeout.emit()
+        _drain_result(view)
+        view._draft_result(previous)
+        assert view.draft_warning.is_showing() and not view._recovery_timer.isActive()
+        assert path.read_bytes() == original
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)

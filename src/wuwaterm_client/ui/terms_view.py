@@ -15,8 +15,7 @@ the handler itself refuses to start a second task. Without that guard each
 press starts another request and overwrites ``_task``, and replies can land
 out of order with the table showing an older query's results.
 
-A request cancelled by this view - which happens only when the address
-changes - is not an event the owner caused, so its outcome is not rendered.
+A superseded request or one cancelled on close has no outcome to render.
 ``ApiClient._request`` CONSUMES ``CancelledError`` and raises
 ``ClientError(ERROR_CANCELLED)`` instead, so the cancelled task returns
 normally and arrives here looking like an outcome; drawing it would put a
@@ -867,13 +866,7 @@ class TermsView(QWidget):
         self._apply_lookup_mode(clear_rows=True)
         self._clear_outcome_surfaces()
         self._clear_localized_summary()
-        self._bump_request_generation()
-        # A reply that is already on its way belongs to the previous mode: its
-        # rows have the other table's shape. Cancel it the way an address
-        # change does; `_run_*` drops the resulting `cancelled` silently.
-        if self._task is not None and not self._task.done():
-            self._task.cancel()
-        self.progress.stop()
+        self._cancel_lookup()
         self._rebuild_category_filter()
         self._on_selection_changed()
         self._localized_blocked = False
@@ -1062,9 +1055,7 @@ class TermsView(QWidget):
             result = await self._api_client.lookup_terms(query)
         except ClientError as exc:
             if exc.code == ERROR_CANCELLED:
-                # Only `reset_for_endpoint_change` or a superseding lookup
-                # cancels. Drop silently, clearing manuscript context only
-                # when this generation still owns it.
+                # Clear manuscript context only if this request still owns it.
                 if generation == self._manuscript_context_generation:
                     self.clear_manuscript_context()
                 return
@@ -1905,6 +1896,16 @@ class TermsView(QWidget):
         self.knowledge_panel.set_api_client(api_client)
         self._apply_endpoint_state()
 
+    def _cancel_lookup(self) -> None:
+        self._bump_request_generation()
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+        self.progress.stop()
+
+    def cancel_background_work(self) -> None:
+        self._cancel_lookup()
+        self.knowledge_panel.cancel_background_work()
+
     def reset_for_endpoint_change(self) -> None:
         """Drop everything that came from the previous server address.
 
@@ -1923,11 +1924,8 @@ class TermsView(QWidget):
         # the newer one's loading state - the ordering bug this module no
         # longer has any machinery to defend against. Leaving it set means the
         # in-flight guard refuses that submit, which is what main did too.
-        self._bump_request_generation()
+        self._cancel_lookup()
         self.clear_manuscript_context()
-        if self._task is not None and not self._task.done():
-            self._task.cancel()
-        self.progress.stop()
         self.banner.clear()
         self.field_error.clear()
         mark_field_invalid(self.query_edit, False)

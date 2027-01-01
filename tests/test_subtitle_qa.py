@@ -417,3 +417,24 @@ def test_file_menu_lists_proofsheet_export_below_structured_export(
         window.hide()
         window.deleteLater()
         qapp.processEvents()
+
+
+def test_hidden_srt_rechecks_only_the_latest_edit_on_return(qapp, tmp_path, monkeypatch):
+    view = _fresh_view()
+    _import_srt(view, tmp_path, SRT_ONE_CUE)
+    view._open_inspector(view.reference_scroll)
+    calls = []
+    scan = sf.run_srt_qa
+
+    def count(envelope, target, **kw):
+        calls.append(target)
+        return scan(envelope, target, **kw)
+
+    monkeypatch.setattr(sf, "run_srt_qa", count)
+    _set_target(view, "Old")
+    _set_target(view, "New")
+    assert not calls and not view.subtitle_qa_card.findings_list.count()
+    view._open_inspector(view.inspector_scroll)
+    assert calls == ["New"]
+    view._refresh_derived()
+    assert calls == ["New"]
