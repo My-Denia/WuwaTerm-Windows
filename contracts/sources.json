@@ -1,10 +1,10 @@
 {
   "core": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "532342b9f419ad944b3882d47423094145b1b4e7",
+    "commit": "8d1a3169c21a36ae6728c9a0b03a2939f3f7192b",
     "files": {
       "src/wuwaterm_api/__init__.py": "899c04b074cc81c315c5d97c951bc26046d23abd10d0fb0f7ebb3dfed0dc47c6",
-      "docs/api/openapi.json": "b2350c88026d66a3cec5317c03fa5febfec8968022d96e9e23ed83d0570b2ec7",
+      "docs/api/openapi.json": "d26207e50eb86be2f973ad475947f0833fb9a25794b8f0db0bc6c91de25964a3",
       "contracts/established-renderings-v1.json": "0ad431f3fd22ea6171c8e3bba1a32c306f02368ee1654eb70772b1d22f6fd787",
       "contracts/segmentation-v1.json": "23886d22236e69ac44c2d824ac95d0c0d24a137596015fa3715b9567a425ab8a",
       "contracts/structured-formats-v1/cases.json": "632804d84fc340dd7162e618925d288c2ce993226d53862b29d2cc188f955d16",
@@ -34,13 +34,13 @@
   },
   "web": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "63c4959cffd2986c973ed745ec4ed02a82208f4f",
+    "commit": "7e583caf1fe9242a002a6d7dd7e4b68494137da9",
     "subdirectory": "web",
     "files": {
       "contracts/workbench-state/cases.json": "226368210e557d061f02fbb0fb1a48e215d050668a5cdb2fa42329c4af71e8c2",
       "contracts/workbench-state/duplicate-attribution.json": "9b8d6211a4bb9fc10c17b4ba0ee419397810a4410263e95f7d1e97fe9be1d2f4",
-      "package.json": "35eece14f0d75517de244e672111c8660edacb3d2496028ce37b761c4fb622c7",
-      "lib/manuscript.js": "29bc6292e1617f5856286b6e2478697c0fac507f168dc2148ef384b14adbe510",
+      "package.json": "965df6b88de61894ec06cd159ce937e55bd14fe99170e4eb36d46d7f1b9ac340",
+      "lib/manuscript.js": "68d3ba4b4dcfeb1fcb74a663f71b2d3fa7bfc74792b6cbcb94a421a1f5033411",
       "lib/direction.js": "f8af9ecc19e8fa792c873985efa38c958de7f1a0f3d61d85b3549edf4090e0d7",
       "lib/review-report.js": "b8d24c8478e7f91df78e6e4bdda78b25bd8a758a03bfb3d6fc2ba941e74f802f",
       "lib/semantic-review.js": "0dafc854435d330d8ef2fa315154bf440e4ac8e8c107b773242d29baf063341e",
@@ -115,7 +115,7 @@
       "contracts/manuscript-v3/valid-v3-with-semantic.json": "3e5c22a125fa57a2c718117fbb4f55ea78679854c838f6d7e2c02b11ad3e67ae",
       "contracts/manuscript-v3/invalid-v3-129-decisions.json": "e7d5b83839aa9d268ea93cf1ed513a0ebe09404acb2b031d6b052e3062d688b0",
       "lib/markdown-report.ts": "e13e50cc710aa6a261fb1aea87e7b8dd90ac838c3d5f4d11152f4fec0638bcb0",
-      "lib/messages.ts": "6e2768bd2ae3642a0b25a8e557bf6efb5b39aa47e83f627ab524227cf51928e2",
+      "lib/messages.ts": "1237464542518fb13dd6946ab0ce86eb5bdf8db59fa043932b0865124eeb240d",
       "lib/dictionary-labels.ts": "03ae9b8c2a68d9cb2bca1d76723b6bae9d93e1cf213abc903c8544a43ebe8468",
       "lib/review-navigation.js": "934460d7b961524ba876de4766076b4564c1c128adcbadf5f3d477464fc73929",
       "lib/ui-runtime.ts": "b74e937d91f40eb7c3b7fff77292d5507b2a06de403d535cd572d8a15eb9df21",
