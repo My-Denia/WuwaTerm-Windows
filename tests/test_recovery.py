@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import os
 import subprocess
@@ -14,7 +15,7 @@ from pathlib import Path
 import pytest
 from PySide6.QtCore import QLockFile
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PySide6.QtWidgets import QFileDialog, QMessageBox
 
 from wuwaterm_client import gc_pause, manuscript, recovery, strings
 from wuwaterm_client.api import ApiClient
@@ -184,11 +185,6 @@ def test_drafts_of_two_writers_are_written_one_at_a_time() -> None:
     for writer in writers:
         writer.wait()
     assert order == ["first", "second"] and gc.isenabled()
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 def _view(path: Path) -> ManuscriptView:
@@ -971,6 +967,19 @@ def test_a_mark_that_cannot_be_trusted_keeps_the_draft(tmp_path, monkeypatch, ma
         written.write_bytes(mark)
 
     assert _offered(monkeypatch, folder) == "还在。" and path.exists()
+
+
+def test_valid_digest_with_a_trailing_byte_still_offers_the_original_draft(tmp_path, monkeypatch):
+    folder = tmp_path / "recovery"
+    path = folder / "draft-gone.json"
+    _left_behind(path, "还在。", 1_000_000)
+    original = path.read_bytes()
+    mark = tmp_path / "recovery-done" / "draft-gone.json.done"
+    mark.parent.mkdir()
+    mark.write_bytes(hashlib.sha256(original).hexdigest().encode("ascii") + b"x")
+
+    assert _offered(monkeypatch, folder) == "还在。"
+    assert path.read_bytes() == original
 
 
 def test_a_mark_goes_with_its_draft(tmp_path, monkeypatch) -> None:

@@ -17,6 +17,7 @@ from wuwaterm_client import segment_records as sr
 from wuwaterm_client import semantic_session as sessions
 from wuwaterm_client.segmentation import pair_segments
 from wuwaterm_client.document.edit_store import DocumentEditStore
+from wuwaterm_client.document.ownership import Document
 
 NOT_CURRENT_INPUTS = ("valid-v3-hash-not-current.json", "valid-v3-inputs-not-current.json",
                       "valid-v3-2000-core-8-offered.json")
@@ -214,6 +215,13 @@ def manuscript_of(sizes: list[int], words: dict[int, str]) -> dict:
     return {"source": "\n\n".join(paragraph(i, n) for i, n in enumerate(sizes)),
             "target": "\n\n".join(f"Paragraph {i:03d} ".ljust(400, "x") for i in range(len(sizes))),
             "direction": "en", "alignments": None, "choices": [], "history": []}
+
+
+def test_direct_read_of_last_window_on_the_first_page():
+    payload = manuscript_of([1000] * 40, {})
+    windows = sr.Windows(Document.reopen(payload["source"], payload["target"]))
+    assert len(windows) == 40
+    assert windows[31] == pairs_of(payload)[31]
 
 
 def pairs_of(payload: dict) -> list:

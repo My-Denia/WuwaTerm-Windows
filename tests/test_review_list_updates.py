@@ -14,7 +14,7 @@ import pytest
 pytest.importorskip("PySide6.QtWidgets")
 
 from PySide6.QtCore import QSize  # noqa: E402
-from PySide6.QtWidgets import QApplication, QListView  # noqa: E402
+from PySide6.QtWidgets import QListView  # noqa: E402
 
 from wuwaterm_client import manuscript, segment_records as sr  # noqa: E402
 from wuwaterm_client.segmentation import pair_segments  # noqa: E402
@@ -23,11 +23,6 @@ from wuwaterm_client.ui.review_models import (  # noqa: E402
     _SIZE_CACHE_EVICT,
     ReviewRow,
 )
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 def test_delegate_size_cache_holds_a_2000_segment_document_and_evicts_incrementally(

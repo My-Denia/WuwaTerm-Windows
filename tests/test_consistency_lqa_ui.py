@@ -11,7 +11,7 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication, QComboBox, QFrame, QLabel, QPushButton, QSpinBox  # noqa: E402
+from PySide6.QtWidgets import QComboBox, QFrame, QLabel, QPushButton, QSpinBox  # noqa: E402
 
 from wuwaterm_client import consistency_lqa as clqa  # noqa: E402
 from wuwaterm_client import strings  # noqa: E402
@@ -25,11 +25,6 @@ from wuwaterm_client.official_collisions import OfficialCollisionSource  # noqa:
 from wuwaterm_client.ui.main_window import MainWindow  # noqa: E402
 from wuwaterm_client.ui.manuscript_view import ManuscriptView  # noqa: E402
 from wuwaterm_client.ui.termbase_dialog import MyTermsPanel, TermbaseDialog  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 def _uncheck(card, segment):

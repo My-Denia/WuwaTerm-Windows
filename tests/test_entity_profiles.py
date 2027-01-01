@@ -11,8 +11,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QDialog
 
 from wuwaterm_client import manuscript, strings
 from wuwaterm_client.document_edits import draft_of, merge_draft, restore_draft_into
@@ -22,11 +21,6 @@ from wuwaterm_client.ui.entity_profiles_dialog import EntityProfilesDialog
 
 PROFILE = {"name": "今汐", "rendering": "Jinhsi", "pronoun": "she", "address": ""}
 OTHER = {"name": "长离", "rendering": "Changli", "pronoun": "she", "address": "大人"}
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 # ---- drafts and copies (pure Python) ----------------------------------------

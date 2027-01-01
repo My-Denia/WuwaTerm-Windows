@@ -33,7 +33,8 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QDialog, QWidget  # noqa: E402
+from PySide6.QtWidgets import QDialog, QWidget  # noqa: E402
+from ui_navigation import assert_three_areas_reachable
 
 from wuwaterm_client import strings  # noqa: E402
 from wuwaterm_client.api import TermMatch, TermsResult
@@ -43,12 +44,6 @@ from wuwaterm_client.ui import main_window as main_window_module  # noqa: E402
 from wuwaterm_client.ui.main_window import MainWindow, endpoint_status_text  # noqa: E402
 
 CONFIGURED = "https://api.example.invalid/wuwaterm-api"
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    app = QApplication.instance() or QApplication([])
-    yield app
 
 
 def _visible_texts(window: MainWindow) -> list[str]:
@@ -68,27 +63,6 @@ def _visible_texts(window: MainWindow) -> list[str]:
             if isinstance(value, str) and value.strip():
                 texts.append(value.strip())
     return texts
-
-
-def _assert_the_three_areas_are_reachable(window: MainWindow) -> None:
-    from wuwaterm_client.ui import main_window as main_window_module
-
-    assert window.stack.count() == 3
-    assert [window.stack.widget(index) for index in range(3)] == [
-        window.manuscript_view, window.terms_view, window.status_view,
-    ]
-    for page, view in (
-        (main_window_module.PAGE_TRANSLATE, window.manuscript_view),
-        (main_window_module.PAGE_STATUS, window.status_view),
-        (main_window_module.PAGE_TERMS, window.terms_view),
-    ):
-        window._nav_by_page[page].click()
-        assert window.stack.currentWidget() is view
-        assert window._nav_by_page[page].isChecked()
-        assert sum(button.isChecked() for button in window.nav_buttons) == 1
-    window.status_action.trigger()
-    assert window.stack.currentWidget() is window.status_view
-    assert window._nav_by_page[main_window_module.PAGE_STATUS].isChecked()
 
 
 def test_the_state_logic_distinguishes_the_two_cases() -> None:
@@ -152,7 +126,7 @@ def test_the_window_says_so_when_nothing_is_configured(qapp, monkeypatch) -> Non
     # The window is still usable: Settings is how the owner recovers, so all
     # three areas have to stay reachable rather than be blocked behind a
     # broken client.
-    _assert_the_three_areas_are_reachable(window)
+    assert_three_areas_reachable(window)
 
 
 def test_unconfigured_window_has_no_request_id_text_in_any_area(
@@ -640,26 +614,17 @@ def test_pairing_wizard_saves_endpoint_and_keyring_token_from_all_entry_points(
     monkeypatch.setattr(credentials.keyring, "delete_password", lambda s, u: vault.pop((s, u), None))
     monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
 
-    class _PairingStub:
-        calls = 0
+    calls = 0
 
-        def __init__(self, parent=None, *, initial_base_url=None, validator=None):
-            _PairingStub.calls += 1
-            self.initial_base_url = initial_base_url
+    def accept_pairing(dialog):
+        nonlocal calls
+        calls += 1
+        dialog.select_mode("remote")
+        dialog.base_url_edit.setText("http://localhost:8788")
+        dialog.token_edit.setText("wtd1.local.secret")
+        return QDialog.DialogCode.Accepted
 
-        def exec(self):
-            return QDialog.DialogCode.Accepted
-
-        def base_url(self):
-            return "http://localhost:8788"
-
-        def token(self):
-            return "wtd1.local.secret"
-
-        def uses_existing_token(self):
-            return False
-
-    monkeypatch.setattr(main_window_module, "FirstRunDialog", _PairingStub)
+    monkeypatch.setattr(main_window_module.FirstRunDialog, "exec", accept_pairing)
 
     window = MainWindow(ClientConfig(mode="remote"))
     try:
@@ -680,12 +645,12 @@ def test_pairing_wizard_saves_endpoint_and_keyring_token_from_all_entry_points(
 
         # Menu, footer (when not ready), and Settings pairing button reuse the same dialog.
         window.connect_action.trigger()
-        assert _PairingStub.calls == 2
+        assert calls == 2
 
         window._apply_settings(ClientConfig(base_url="https://other.example.invalid"))
         assert window.endpoint_button.text() == strings.WORKBENCH_ENDPOINT_NEEDS_TOKEN
         window.endpoint_button.click()
-        assert _PairingStub.calls == 3
+        assert calls == 3
 
         from wuwaterm_client.ui.settings_dialog import SettingsDialog
 

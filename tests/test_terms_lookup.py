@@ -9,19 +9,13 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
+from PySide6.QtWidgets import QPushButton  # noqa: E402
 
 from wuwaterm_client import strings  # noqa: E402
 from wuwaterm_client.api import ApiClient, TermMatch, TermsResult  # noqa: E402
 from wuwaterm_client.errors import ClientError  # noqa: E402
 from wuwaterm_client.ui import terms_view as terms_view_module  # noqa: E402
 from wuwaterm_client.ui.terms_view import TermsView  # noqa: E402
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    app = QApplication.instance() or QApplication([])
-    yield app
 
 
 class _Service:

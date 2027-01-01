@@ -9,6 +9,7 @@ import pytest
 pytest.importorskip("PySide6")
 
 from PySide6.QtWidgets import QApplication, QDialog  # noqa: E402
+from ui_navigation import assert_three_areas_reachable
 
 from wuwaterm_client.api import ApiClient  # noqa: E402
 from wuwaterm_client.config import ClientConfig  # noqa: E402
@@ -20,38 +21,11 @@ from wuwaterm_client.ui.status_view import StatusView  # noqa: E402
 from wuwaterm_client.ui.terms_view import TermsView  # noqa: E402
 
 
-@pytest.fixture(scope="session")
-def qapp():
-    app = QApplication.instance() or QApplication([])
-    yield app
-
-
 def _dummy_client() -> ApiClient:
     async def handler(request):  # pragma: no cover - never invoked here
         raise AssertionError("no network calls expected in a construction smoke test")
 
     return ApiClient("https://test", _test_transport=httpx.MockTransport(handler))
-
-
-def _assert_the_three_areas_are_reachable(window: MainWindow) -> None:
-    from wuwaterm_client.ui import main_window as main_window_module
-
-    assert window.stack.count() == 3
-    assert [window.stack.widget(index) for index in range(3)] == [
-        window.manuscript_view, window.terms_view, window.status_view,
-    ]
-    for page, view in (
-        (main_window_module.PAGE_TRANSLATE, window.manuscript_view),
-        (main_window_module.PAGE_STATUS, window.status_view),
-        (main_window_module.PAGE_TERMS, window.terms_view),
-    ):
-        window._nav_by_page[page].click()
-        assert window.stack.currentWidget() is view
-        assert window._nav_by_page[page].isChecked()
-        assert sum(button.isChecked() for button in window.nav_buttons) == 1
-    window.status_action.trigger()
-    assert window.stack.currentWidget() is window.status_view
-    assert window._nav_by_page[main_window_module.PAGE_STATUS].isChecked()
 
 
 def test_terms_view_constructs(qapp) -> None:
@@ -85,7 +59,7 @@ def test_main_window_constructs(qapp, tmp_path, monkeypatch) -> None:
     assert window.windowTitle()
     assert window.stack.currentWidget() is window.manuscript_view
     assert window._nav_by_page[main_window_module.PAGE_TRANSLATE].isChecked()
-    _assert_the_three_areas_are_reachable(window)
+    assert_three_areas_reachable(window)
     # An invalid page must leave the current page unchanged.
     current = window.stack.currentWidget()
     window.show_page(99)
@@ -365,22 +339,32 @@ def test_a_status_refresh_does_not_start_while_one_is_running(qapp) -> None:
     """
     import asyncio
 
-    view = StatusView(_dummy_client())
+    async def scenario():
+        started, release = asyncio.Event(), asyncio.Event()
+        requests = []
 
-    class _Pending:
-        def done(self) -> bool:
-            return False
+        async def handler(request):
+            requests.append(request.url.path)
+            started.set()
+            await release.wait()
+            return httpx.Response(503)
 
-    view._task = _Pending()
-    started = []
-    original = asyncio.ensure_future
-    try:
-        asyncio.ensure_future = lambda *args, **kwargs: started.append(args) or _Pending()
-        view._on_refresh_clicked()
-    finally:
-        asyncio.ensure_future = original
+        client = ApiClient("https://test", token_provider=lambda: "test", _test_transport=httpx.MockTransport(handler))
+        view = StatusView(client)
+        try:
+            view.refresh_button.click()
+            view.refresh_button.click()
+            await asyncio.wait_for(started.wait(), timeout=5)
+            assert not view.refresh_button.isEnabled()
+            release.set()
+            await view._task
+            assert requests == ["/v1/meta"]
+            assert view.refresh_button.isEnabled()
+        finally:
+            release.set()
+            await client.aclose()
 
-    assert started == []
+    asyncio.run(scenario())
 
 
 def test_settings_that_cannot_be_written_still_apply_and_say_so(

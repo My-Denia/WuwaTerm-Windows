@@ -12,7 +12,7 @@ import httpx
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QFrame, QLabel, QPushButton
+from PySide6.QtWidgets import QFileDialog, QFrame, QLabel, QPushButton
 
 from wuwaterm_client import strings
 from wuwaterm_client import termbase as tb
@@ -26,11 +26,6 @@ from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS, ManuscriptView
 from wuwaterm_client.ui.termbase_dialog import MyTermsPanel, TermbaseDialog, refusal_text
 
 STAMP = "2026-11-25T00:00:00Z"
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 @pytest.fixture

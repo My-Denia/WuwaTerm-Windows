@@ -21,7 +21,8 @@ from wuwaterm_client.document.ownership import plan
 from wuwaterm_client.manuscript import empty_workfile
 from wuwaterm_client.recovery import load_recovery
 from wuwaterm_client.segmentation import SEGMENT_LIMIT
-from segment_fixture import alignment_rows, segment_text
+from segment_fixture import alignment_rows
+from wuwaterm.segmentation import segment_text
 from wuwaterm_client.ui.pairing import PairingDialog
 from wuwaterm_client.ui.editor_widget import scroll_to_position
 from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS, ManuscriptView
@@ -98,11 +99,6 @@ class Transport:
         raise AssertionError(f"request {number} was never sent")
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
-
-
 def make_view(transport: Transport, source: str = SOURCE, target: str = "", alignments=None) -> ManuscriptView:
     client = ApiClient("https://example.invalid", token_provider=lambda: "test-token",
                        _test_transport=httpx.MockTransport(transport))
@@ -118,10 +114,16 @@ def make_view(transport: Transport, source: str = SOURCE, target: str = "", alig
 
 async def settle(view: ManuscriptView) -> None:
     for _ in range(200):
-        if view._controller.translator.translate_task is None or view._controller.translator.translate_task.done():
-            await asyncio.sleep(0)
+        task = view._controller.translator.translate_task
+        if task is None:
             return
-        await asyncio.wait([view._controller.translator.translate_task])
+        await asyncio.wait([task])
+        # Undo can stop and detach a run while its stream is still active.
+        current = task is view._controller.translator.translate_task
+        if current or not task.cancelled():
+            task.result()
+        if current:
+            return
     raise AssertionError("translation did not settle")
 
 
@@ -1885,17 +1887,27 @@ def test_one_edit_scans_the_terms_once(qapp, monkeypatch, tmp_path) -> None:
     async def scenario():
         _, view = await translated_view("Alpha one.\nBeta one.")
         view.set_inspector_visible(True)
-        QTest.qWait(700)  # past what the translation itself left to do
+        # Drive both single-shot timers through Qt, including any refresh
+        # queued by the first pass. A further pending scan is a failure.
+        view._derived_timer.setInterval(0)
+        view._caret_timer.setInterval(0)
+
+        def flush():
+            qapp.processEvents()
+            qapp.processEvents()
+            assert not view._derived_timer.isActive()
+
+        flush()
         scans, scan = [], consistency_lqa.scan_consistency_lqa
         monkeypatch.setattr(consistency_lqa, "scan_consistency_lqa",
                             lambda *args, **kwargs: scans.append(1) or scan(*args, **kwargs))
         view.target_edit.textCursor().insertText("x")
-        QTest.qWait(700)
+        flush()
         assert len(scans) == 1
         for step in (view._undo_replace, view._redo_edit):
             scans.clear()
             step()
-            QTest.qWait(700)
+            flush()
             assert len(scans) == 1
 
         # Reopening before a scheduled refresh must not scan the new file twice.
@@ -1904,7 +1916,7 @@ def test_one_edit_scans_the_terms_once(qapp, monkeypatch, tmp_path) -> None:
         view._derived_timer.start()
         scans.clear()
         assert view.open_path(view._path)
-        QTest.qWait(700)
+        flush()
         assert len(scans) == 1
         view.close()
 

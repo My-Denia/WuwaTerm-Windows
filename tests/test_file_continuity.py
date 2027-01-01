@@ -19,11 +19,6 @@ from wuwaterm_client.ui.main_window import MainWindow
 from wuwaterm_client.ui.manuscript_view import MAX_IMPORT_BYTES, ManuscriptView
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
-
-
 @pytest.mark.parametrize(("version", "fixture"), [
     (1, "valid-v1-from-v4.json"),
     (2, "valid-all-parts.json"),
@@ -567,17 +562,26 @@ def test_switch_and_zoom_coalesce_writes_without_delaying_consent(qapp, tmp_path
 
 
 def test_scheduled_drop_and_scroll_do_not_follow_a_switch_or_close(qapp, monkeypatch):
+    from PySide6.QtCore import QTimer
+
     view = _view()
-    calls = []
+    calls, pending = [], []
+    monkeypatch.setattr(QTimer, "singleShot", lambda delay, context, callback: pending.append(callback))
     monkeypatch.setattr(view, "_restore_scroll", lambda *_: calls.append("scroll"))
     monkeypatch.setattr(view, "import_files", lambda *_: calls.append("drop"))
     view.restore_work_position({"scroll": {"source": 1}})
     view._files_dropped(["old.srt"], "source")
-    view.new_document()
-    qapp.processEvents()
+    scroll, drop = pending
+    assert view.new_document()
+    scroll()
+    drop()
+    assert not calls
+
+    pending.clear()
     view._files_dropped(["closed.srt"], "source")
+    (drop,) = pending
     view.close()
-    qapp.processEvents()
+    drop()
     assert not calls
 
 

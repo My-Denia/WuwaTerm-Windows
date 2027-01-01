@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
-import inspect
 import os
 from collections.abc import Callable
 from pathlib import Path
@@ -159,28 +158,6 @@ def base_url_refusal(base_url: str | None) -> str | None:
     if not usable_base_url(base_url):
         return message_for(ERROR_INSECURE_ENDPOINT)
     return None
-
-
-def _accepts_kwarg(factory: object, name: str) -> bool:
-    """Whether `factory` accepts keyword argument `name`.
-
-    Used when constructing dialogs that may be replaced by minimal test doubles
-    in unit tests, so extra keyword arguments never raise TypeError.
-    """
-    try:
-        parameters = inspect.signature(factory).parameters
-    except (TypeError, ValueError):
-        return False
-    if name in parameters:
-        return True
-    return any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD
-        for parameter in parameters.values()
-    )
-
-
-def _accepts_validator(factory: object) -> bool:
-    return _accepts_kwarg(factory, "validator")
 
 
 class _WindowBootstrapBridge(QObject):
@@ -1705,12 +1682,9 @@ class MainWindow(QMainWindow):
 
     def _new_settings_dialog(self) -> QDialog:
         """Hand the dialog the address check and shared bootstrap service."""
-        kwargs: dict[str, object] = {}
-        if _accepts_validator(SettingsDialog):
-            kwargs["validator"] = base_url_refusal
-        if _accepts_kwarg(SettingsDialog, "dictionary_bootstrap"):
-            kwargs["dictionary_bootstrap"] = self.dictionary_bootstrap
-        dialog = SettingsDialog(self.config, self, **kwargs)
+        dialog = SettingsDialog(
+            self.config, self, validator=base_url_refusal, dictionary_bootstrap=self.dictionary_bootstrap,
+        )
         signal = getattr(dialog, "diagnosticsRequested", None)
         if signal is not None:
             signal.connect(lambda: self.show_page(PAGE_STATUS))
@@ -1904,24 +1878,17 @@ class MainWindow(QMainWindow):
     # -- first run / pairing -----------------------------------------------
 
     def _build_pairing_dialog(self, initial_base_url: str | None) -> QDialog:
-        kwargs: dict[str, object] = {}
-        if _accepts_kwarg(FirstRunDialog, "initial_mode"):
-            kwargs["initial_mode"] = client_mode(self.config)
-        if _accepts_kwarg(FirstRunDialog, "initial_base_url"):
-            kwargs["initial_base_url"] = initial_base_url
-        if _accepts_kwarg(FirstRunDialog, "initial_llm_provider_preset"):
-            kwargs["initial_llm_provider_preset"] = self.config.llm_provider_preset
-        if _accepts_kwarg(FirstRunDialog, "initial_llm_base_url"):
-            kwargs["initial_llm_base_url"] = self.config.llm_base_url
-        if _accepts_kwarg(FirstRunDialog, "initial_llm_model"):
-            kwargs["initial_llm_model"] = self.config.llm_model
-        if _accepts_kwarg(FirstRunDialog, "initial_dictionary_mirror_prefix"):
-            kwargs["initial_dictionary_mirror_prefix"] = self.config.dictionary_mirror_prefix
-        if _accepts_kwarg(FirstRunDialog, "validator"):
-            kwargs["validator"] = base_url_refusal
-        if _accepts_kwarg(FirstRunDialog, "dictionary_bootstrap"):
-            kwargs["dictionary_bootstrap"] = self.dictionary_bootstrap
-        return FirstRunDialog(self, **kwargs)
+        return FirstRunDialog(
+            self,
+            initial_mode=client_mode(self.config),
+            initial_base_url=initial_base_url,
+            initial_llm_provider_preset=self.config.llm_provider_preset,
+            initial_llm_base_url=self.config.llm_base_url,
+            initial_llm_model=self.config.llm_model,
+            initial_dictionary_mirror_prefix=self.config.dictionary_mirror_prefix,
+            validator=base_url_refusal,
+            dictionary_bootstrap=self.dictionary_bootstrap,
+        )
 
     def _run_pairing_dialog(self, *, initial_base_url: str | None) -> bool:
         dialog = self._build_pairing_dialog(initial_base_url)

@@ -16,7 +16,7 @@ import pytest
 from PySide6.QtCore import QMimeData, Qt
 from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog
+from PySide6.QtWidgets import QFileDialog
 
 from wuwaterm_client import semantic, strings
 from wuwaterm_client import semantic_session as sessions
@@ -27,11 +27,6 @@ from wuwaterm_client.services.workspace_io import build_report_input
 from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS, TRACK_SEMANTIC, ManuscriptView
 
 HEX = "c" * 64
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 def visible_issues(view: ManuscriptView) -> list[sessions.LiveIssue]:

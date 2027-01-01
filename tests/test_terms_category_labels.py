@@ -19,7 +19,6 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from wuwaterm_client import strings  # noqa: E402
 from wuwaterm_client.api import ApiClient, TermMatch, TermsResult  # noqa: E402
@@ -44,12 +43,6 @@ SERVICE_CATEGORIES = (
     "item",
     "speaker",
 )
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    app = QApplication.instance() or QApplication([])
-    yield app
 
 
 def _view() -> TermsView:

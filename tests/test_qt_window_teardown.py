@@ -25,17 +25,12 @@ INNER_TESTS = '''
 import pytest
 import shiboken6
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QWidget
 
 from wuwaterm_client.config import ClientConfig
 from wuwaterm_client.ui.main_window import MainWindow
 
 LEFT_BEHIND = {}
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 @pytest.fixture(scope="module")

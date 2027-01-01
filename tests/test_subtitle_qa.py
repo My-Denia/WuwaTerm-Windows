@@ -11,7 +11,7 @@ import pytest
 pytest.importorskip("PySide6")
 
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QFileDialog, QMessageBox  # noqa: E402
 
 from wuwaterm_client import strings  # noqa: E402
 from wuwaterm_client import structured_formats as sf  # noqa: E402
@@ -20,11 +20,6 @@ from wuwaterm_client.config import ClientConfig  # noqa: E402
 from wuwaterm_client.manuscript import empty_workfile  # noqa: E402
 from wuwaterm_client.ui.main_window import MainWindow  # noqa: E402
 from wuwaterm_client.ui.manuscript_view import ManuscriptView  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 @pytest.fixture(autouse=True)

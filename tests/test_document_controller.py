@@ -33,7 +33,8 @@ from wuwaterm_client import targeted_review as tr
 from wuwaterm_client import translation_memory as tm
 from wuwaterm_client.manuscript import ReviewReport, empty_workfile
 from wuwaterm_client.segmentation import SEGMENT_LIMIT
-from segment_fixture import alignment_rows, segment_text
+from segment_fixture import alignment_rows
+from wuwaterm.segmentation import segment_text
 from wuwaterm_client.errors import ERROR_CANCELLED, ClientError
 
 TERM = "椿"

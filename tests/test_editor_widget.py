@@ -31,11 +31,6 @@ REWRITTEN = [
 ]
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
-
-
 @pytest.mark.parametrize("text", REWRITTEN)
 def test_can_display_never_approves_a_text_set_raw_text_refuses(qapp, text: str) -> None:
     editor = LosslessEditor()

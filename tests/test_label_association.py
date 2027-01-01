@@ -27,7 +27,6 @@ import pytest
 pytest.importorskip("PySide6")
 
 from PySide6.QtWidgets import (  # noqa: E402
-    QApplication,
     QComboBox,
     QDoubleSpinBox,
     QLabel,
@@ -47,12 +46,6 @@ NAMED_CONTROL_TYPES = (QLineEdit, QPlainTextEdit, QDoubleSpinBox, QComboBox)
 # 豁免不是「算了」,是一条写下了理由、并且有人能看见的决定。
 EXEMPTIONS: dict[tuple[str, str], str] = {
 }
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    app = QApplication.instance() or QApplication([])
-    yield app
 
 
 def _dialogs(tmp_path):

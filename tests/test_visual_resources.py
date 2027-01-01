@@ -15,7 +15,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import QSize  # noqa: E402
 from PySide6.QtGui import QIcon, QPalette  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
-    QApplication, QFrame, QLabel, QListWidget, QPlainTextEdit, QPushButton, QToolButton,
+    QFrame, QLabel, QListWidget, QPlainTextEdit, QPushButton, QToolButton,
     QVBoxLayout, QWidget,
 )
 
@@ -25,12 +25,6 @@ from wuwaterm_client.ui.icons import icon  # noqa: E402
 
 CLIENT_ROOT = Path(__file__).resolve().parents[1]
 ICON_DIR = CLIENT_ROOT / "src" / "wuwaterm_client" / "resources" / "icons"
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    app = QApplication.instance() or QApplication([])
-    yield app
 
 
 def _visible_color(image):
