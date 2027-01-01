@@ -1033,6 +1033,47 @@ def _context_snippet(core_text: str, hit: tuple[int, int], window: int = _CONTEX
     return ("…" if left > 0 else "") + body + ("…" if right < len(core_text) else "")
 
 
+def segment_term_records(payload, pairs, basis, features):
+    """The same checked windows feed the track count, coverage and detailed rows."""
+    for record in payload.get("segments") or ():
+        if pairs and pairs[record["index"]].status != STATUS_READY:
+            continue
+        view = record_view(record, payload, basis, features)
+        if view.content_current:
+            yield record, view.state
+
+
+class TermSummary(NamedTuple):
+    count: int
+    not_evaluated: int
+    truncated: bool
+    stale: int
+    checked: int
+    total: int
+
+
+def segment_term_summary(payload, pairs, basis, features, scope) -> TermSummary | None:
+    """Count compact findings without expanding spans, contexts or term groups."""
+    count = not_evaluated = stale = checked = 0
+    truncated = found = False
+    for record, state in segment_term_records(payload, pairs, basis, features):
+        found = True
+        checked += scope is None or record["index"] in scope
+        result = record["result"]
+        not_evaluated += result["not_evaluated"]
+        truncated |= result["truncated"]
+        for finding in result["findings"]:
+            if is_ambiguous_mention(finding):
+                not_evaluated -= 1
+                continue
+            count += 1
+            stale += state == "stale"
+            truncated |= finding["candidates_truncated"]
+    if not found:
+        return None
+    return TermSummary(count, max(0, not_evaluated), truncated, stale, checked, len(payload["segments"]))
+
+
 class TermReview(NamedTuple):
     """One display result. Groups reference the very same places as reading order.
     Only the original report or compact records ever go into a workfile.
@@ -1043,6 +1084,16 @@ class TermReview(NamedTuple):
     groups: list[dict]
     ambiguous: list[tuple[dict, tuple[int, int, int] | None]]
     problems: tuple[int, ...] = ()
+
+    def summary(self) -> TermSummary:
+        report = self.report
+        scope = report.get("scope") or {}
+        return TermSummary(
+            len(report["findings"]), report["coverage"]["not_evaluated"],
+            report["truncated"] or any(f["candidates_truncated"] for f in report["findings"]),
+            sum(p["freshness"] == "stale" for p in self.places),
+            scope.get("checked_segments", 0), scope.get("total_segments", 0),
+        )
 
 
 def term_review(
@@ -1108,17 +1159,11 @@ def term_review(
         include(document, state)
         report = document
     else:
-        for record in records:
-            index = record["index"]
-            if pairs and pairs[index].status != STATUS_READY:
-                continue
-            view = record_view(record, payload, basis, features)
-            if not view.content_current:
-                continue
-            checked.add(index)
+        for record, freshness in segment_term_records(payload, pairs, basis, features):
+            checked.add(record["index"])
             result = record["result"]
             if result["findings"]:
-                include(expand_result(record, source, target), view.state, record)
+                include(expand_result(record, source, target), freshness, record)
             evaluated += result["evaluated"]
             not_evaluated += result["not_evaluated"]
             truncated |= result["truncated"]

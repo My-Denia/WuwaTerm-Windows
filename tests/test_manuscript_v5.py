@@ -330,9 +330,10 @@ def test_a_stored_response_carries_the_features_it_was_asked_with() -> None:
 
 def test_ambiguous_names_are_no_place_in_a_term_group() -> None:
     payload, pairs = _long_payload([[AMB], [AMB], [AMB]], ambiguous=True)
-    groups = sr.term_review(sr.Document.open(payload["source"], payload["target"]), payload, pairs,
-                            basis=BASIS, features=(AMB,)).groups
-    assert groups == []
+    review = sr.term_review(sr.Document.open(payload["source"], payload["target"]), payload, pairs,
+                            basis=BASIS, features=(AMB,), scope={1})
+    assert review.groups == []
+    assert sr.segment_term_summary(payload, pairs, BASIS, (AMB,), {1}) == review.summary()
     # The finding itself is kept in the record; only the grouping leaves it out.
     assert [f["reason"] for f in payload["segments"][1]["result"]["findings"]] == ["ambiguous_mention"]
 

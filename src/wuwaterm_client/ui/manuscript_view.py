@@ -255,6 +255,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._path: Path | None = None
         self._structured: sf.StructuredEnvelope | None = None
         self._terms: sr.TermReview | None = None
+        self._term_summary: sr.TermSummary | None = None
         self._updating = False
         # Document history excludes report snapshots, saved baseline and path:
         # an edit undo must never erase a report added later or undo a save.
@@ -954,6 +955,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         or needs a check, located in both editors."""
         if not self._input_ready():
             return
+        self._restore_segment_terms(details=True)
         problems = self._terms.problems if self._terms else ()
         if not problems:
             self.status_label.setText(strings.MANUSCRIPT_NO_TERM_PROBLEMS)
@@ -1044,9 +1046,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.find_bar.refresh_pending()
         if self._has_results() or self._semantic_state != "none":
             self._controller.edits.current_pairs()
-        restored = False
-        if self._report is None and self._review_state in ("none", "history", "stale", "saved", "current"):
-            restored = self._show_segment_term_report()
+        restored = self._restore_segment_terms()
         states = self._refresh_segments(follow_caret=follow) if self._showing_segments() else None
         self._render_structure(refresh_progress=False)
         self._refresh_my_terms(derived=True)
@@ -1681,7 +1681,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _update_tracks(self) -> None:
         pairs = self._controller.edits.cached_pairs()
         segments = strings.MANUSCRIPT_TRACK_SEGMENTS.format(count=len(pairs) if pairs is not None else "").strip()
-        term_total = len(self._report["findings"]) if self._report is not None else 0
+        term_total = self._term_summary.count if self._term_summary else 0
         pending = self._controller.reviews.summary.pending_count if self.inspector_scroll.isVisibleTo(self) else 0
         for button, text in (
             (self.semantic_track_button, strings.MANUSCRIPT_TRACK_SEMANTIC.format(count=pending)),
@@ -1771,6 +1771,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._refresh_segments()
 
     def _flush_terms(self) -> None:
+        self._restore_segment_terms()
         if not self.terms_page.isVisibleTo(self):
             return
         if (self._terms is not None and not self.terms_page.findings.source_model.rowCount()
@@ -2183,33 +2184,26 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             "error": self._controller.reviews.review_detail,
         }
         tooltip = strings.MANUSCRIPT_REPORT_NOTE
-        if self._review_state == "saved" and self._report is not None:
-            label = strings.MANUSCRIPT_SAVED_REPORT.format(count=len(self._report["findings"]))
-        elif self._review_state == "current" and self._report is not None:
-            report = self._report
-            scope = report.get("scope") if isinstance(report, Mapping) else None
-            checked_segments = int(scope.get("checked_segments", 0)) if isinstance(scope, Mapping) else 0
-            total_segments = int(scope.get("total_segments", 0)) if isinstance(scope, Mapping) else 0
-            if total_segments > 0 and 0 <= checked_segments < total_segments:
+        summary = self._term_summary
+        if self._review_state == "saved" and summary is not None:
+            label = strings.MANUSCRIPT_SAVED_REPORT.format(count=summary.count)
+        elif self._review_state == "current" and summary is not None:
+            if 0 <= summary.checked < summary.total:
                 label = strings.MANUSCRIPT_SCOPED_REPORT.format(
-                    checked=checked_segments,
-                    total=total_segments,
-                    count=len(report["findings"]),
-                    not_evaluated=report["coverage"]["not_evaluated"],
+                    checked=summary.checked, total=summary.total,
+                    count=summary.count, not_evaluated=summary.not_evaluated,
                 )
                 tooltip = strings.MANUSCRIPT_SCOPED_REPORT_NOTE.format(
-                    checked=checked_segments,
-                    total=total_segments,
+                    checked=summary.checked, total=summary.total,
                 )
             else:
                 label = strings.MANUSCRIPT_CURRENT_REPORT.format(
-                    count=len(report["findings"]),
-                    not_evaluated=report["coverage"]["not_evaluated"],
+                    count=summary.count, not_evaluated=summary.not_evaluated,
                 )
-            if report["truncated"] or any(f["candidates_truncated"] for f in report["findings"]):
+            if summary.truncated:
                 label += strings.MANUSCRIPT_REPORT_TRUNCATED
-            if count := sum(p["freshness"] == "stale" for p in self._terms.places):
-                label += strings.MANUSCRIPT_REPORT_RECHECK.format(count=count)
+            if summary.stale:
+                label += strings.MANUSCRIPT_REPORT_RECHECK.format(count=summary.stale)
         else:
             label = labels.get(self._review_state, strings.MANUSCRIPT_NO_REPORT)
         self.report_label.setText(label)
@@ -2263,7 +2257,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.subtitle_qa_card.invalidate()
         if outcome.semantic_cleared:
             self.status_label.setText(strings.MANUSCRIPT_SEMANTIC_DIRECTION_CHANGED)
-        plain = not (self._report or self._session.results or self.semantic_page.has_rendered_summary
+        plain = not (self._term_summary or self._session.results or self.semantic_page.has_rendered_summary
                      or self._busy() or self.composing or outcome.semantic_cleared)
         if outcome.review_inputs_changed:
             self._invalidate_report(update_controls=False)
@@ -2560,7 +2554,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             state = "stopped"
         else:
             state = "history" if self._payload["history"] else "none"
-        if self._report is None and state == previous:
+        if self._term_summary is None and state == previous:
             return
         self._clear_term_rows()
         self._set_review_state(state)
@@ -3074,8 +3068,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _collect_official_terms(self) -> clqa.OfficialTermIndex:
         reports = list(self._payload.get("history") or ())
-        if self._report is not None:
-            reports.append({"direction": self._payload.get("direction"), "report": self._report})
+        reports.append({"direction": self._payload["direction"], "report": {"findings": self._reference_findings()}})
         return clqa.collect_session_official_terms(
             reports=reports,
             segments=self._payload.get("segments"),
@@ -3957,13 +3950,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             for item in record.references.items:
                 if item.kind != "memory_reference":
                     offer(item.source, item.en if active.direction == "en" else item.zh)
-        if self._report is not None:
-            for finding in self._report.get("findings") or ():
-                source_span = finding.get("source_span") or {}
-                target_span = finding.get("target_span") or {}
-                source_text, target_text = source_span.get("text"), target_span.get("text")
-                if isinstance(source_text, str) and isinstance(target_text, str):
-                    offer(source_text, target_text)
+        for finding in self._reference_findings():
+            source_span = finding.get("source_span") or {}
+            target_span = finding.get("target_span") or {}
+            source_text, target_text = source_span.get("text"), target_span.get("text")
+            if isinstance(source_text, str) and isinstance(target_text, str):
+                offer(source_text, target_text)
         return references
 
     def _offer_term_promotion(self, active: ActiveSegment, before: str | None) -> None:

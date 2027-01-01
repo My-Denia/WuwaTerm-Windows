@@ -364,3 +364,72 @@ def test_segment_status_tracks_in_place_failures_without_a_second_cache(qapp) ->
         view.close()
         view.deleteLater()
         qapp.processEvents()
+
+
+def test_hidden_term_review_waits_for_the_track_or_navigation(qapp, monkeypatch):
+    """On 3,200 units, 30 offscreen refreshes averaged 34.22 ms before and 2.62 ms after.
+
+    Count full projections on a smaller manuscript so the check is independent of CPU speed.
+    """
+    from wuwaterm_client import strings
+    from wuwaterm_client.api import ApiClient
+    from wuwaterm_client.ui.manuscript_view import (
+        TRACK_SEGMENTS,
+        TRACK_TERMS,
+        ManuscriptView,
+    )
+
+    payload, basis = _build_populated_payload(12)
+    view = ManuscriptView(ApiClient(None))
+    view._replace_document(payload)
+    view._controller.reviews.capabilities = frozenset()
+    view._term_basis = basis
+    view.set_inspector_visible(False)
+    calls = []
+    review = sr.term_review
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return review(*args, **kwargs)
+
+    monkeypatch.setattr(sr, "term_review", counted)
+    try:
+        for _ in range(2):
+            view.target_edit.textCursor().insertText("x")
+            view._refresh_derived()
+        view._open_inspector(view.reference_scroll)
+        references = view._collect_official_terms()
+        assert any(term.source == "声骸" for term in references.terms)
+        assert not calls
+        view._show_track(TRACK_SEGMENTS)
+        expected = 2 * (len(payload["segments"]) - 1)
+        button = view.terms_track_button
+        assert button.text() == button.accessibleName() == strings.MANUSCRIPT_TRACK_TERMS.format(count=expected)
+        view.target_edit.textCursor().insertText("y")
+        view._refresh_derived()
+        label = view.report_label.text()
+        assert label and not calls
+        view._show_track(TRACK_TERMS)
+        assert len(calls) == 1 and len(view._terms.places) == expected
+        assert view.report_label.text() == label
+        assert view._collect_official_terms() == references
+        assert view.terms_page.findings.source_model.rowCount() == expected
+
+        view.set_inspector_visible(False)
+        view.target_edit.textCursor().insertText("z")
+        view._refresh_derived()
+        assert len(calls) == 1 and "Echo" in view.report_markdown()
+        view._step_term_problem(1)
+        assert len(calls) == 2 and view.current_finding_index() in view._terms.problems
+        assert view.terms_page.isVisibleTo(view)
+
+        view._show_track(TRACK_SEGMENTS)
+        view.target_edit.textCursor().insertText("z")
+        view._refresh_derived()
+        monkeypatch.setattr(view, "confirm_discard", lambda: True)
+        assert view.new_document()
+        view._show_track(TRACK_TERMS)
+        assert button.text() == button.accessibleName() == strings.MANUSCRIPT_TRACK_TERMS.format(count=0)
+        assert view._terms is None and len(calls) == 2
+    finally:
+        view.close()
