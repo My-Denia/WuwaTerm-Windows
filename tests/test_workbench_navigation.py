@@ -12,7 +12,7 @@ from PySide6.QtGui import QAction, QKeyEvent, QShortcut
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
 
-from wuwaterm_client import document_controller as dc, document_edits as de, manuscript, strings
+from wuwaterm_client import document_controller as dc, manuscript, strings
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.config import ClientConfig
 from wuwaterm_client.document.ownership import Document, ManuscriptSession
@@ -543,17 +543,16 @@ def test_recovery_drops_retired_invalidations_and_typing_run_undo_steps(tmp_path
 
     type_at(0, "abc")
     type_at(100, "abcd")
-    assert len(controller.edits.history.undo) == 1
+    assert controller.edits.ownership.native.step_id == 1
     type_at(200, "abcd\n")
-    assert len(controller.edits.history.undo) == 2
+    assert controller.edits.ownership.native.step_id == 2
     type_at(300, "abcd\ne")
-    assert len(controller.edits.history.undo) == 3
+    assert controller.edits.ownership.native.step_id == 3
     controller.edits.apply_edit({**controller.edits.draft_snapshot(), "target": "译"})
     type_at(400, "abcd\nef")
-    assert len(controller.edits.history.undo) == 5
+    assert controller.edits.ownership.native.step_id == 5
     controller.undo()
     assert controller.edits.payload["source"] == "abcd\ne" and controller.edits.payload["target"] == "译"
-    assert de.HISTORY_LIMIT == 50
 
 
 def test_first_jump_uses_units_without_opening_review_windows(qapp, tmp_path, monkeypatch) -> None:

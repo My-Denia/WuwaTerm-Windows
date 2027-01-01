@@ -52,7 +52,7 @@ def _loaded(draft: dict) -> tuple[dc.DocumentRunController, _Clock]:
 
 def test_editor_transactions_keep_only_proven_relationships(fixture):
     assert fixture["schema"] == "wuwaterm-edit-transaction-cases-v2"
-    assert fixture["undo"] == {"limit": de.HISTORY_LIMIT, "coalesce_ms": de.TYPING_COALESCE_MS}
+    assert fixture["undo"] == {"limit": 50, "coalesce_ms": de.TYPING_COALESCE_MS}
     for case in fixture["cases"]:
         draft, tx, expected = case["draft"], case["transaction"], case["expect"]
         controller, _ = _loaded(draft)
@@ -106,10 +106,17 @@ def test_every_trace_steps_undo_redo_typing_and_composition_through_the_controll
             if not expect:
                 continue
             payload = controller.edits.payload
-            if "undo_depth" in expect:
-                assert len(controller.edits.history.undo) == expect["undo_depth"], f"{label}: undo depth"
-            if "redo_depth" in expect:
-                assert len(controller.edits.history.redo) == expect["redo_depth"], f"{label}: redo depth"
+            for action in ("undo", "redo"):
+                if (depth := expect.get(action + "_depth")) is None:
+                    continue
+                store = controller.edits
+                assert getattr(store, "can_" + action)() == bool(depth), label
+                # Count actual journal entries without moving the live cursor.
+                session = store.ownership.native.fork()
+                for _ in range(depth):
+                    getattr(session, action)()
+                with pytest.raises(ValueError, match="nothing to " + action):
+                    getattr(session, action)()
             for key in ("source", "target"):
                 if key in expect:
                     assert payload[key] == expect[key], f"{label}: {key}"
@@ -125,8 +132,9 @@ def test_undo_releases_flat_text_and_restores_the_same_native_request() -> None:
     source = store.payload["source"]
     assert store.edit_text("target", "A\nA").committed
     assert prior() is None
-    assert {"source", "target"}.isdisjoint(store.history.undo[-1].value)
-    assert controller.undo() and not store.dirty
+    undone = controller.undo()
+    assert undone and not store.dirty
+    assert {"source", "target"}.isdisjoint(undone.entry.value)
     assert store.ownership.revision is revision
     assert store.ownership.source is source and store.ownership.target == store.payload["target"] == ""
     assert store.ownership.request == 7 and store.ownership.session is snapshot
@@ -152,8 +160,7 @@ def test_a_composition_judges_alignments_against_the_text_before_it() -> None:
     a, b = controller.edits.ownership.query("memory")
     assert not a["trusted"] and a["source"] == [0, 6]
     assert b["trusted"] and b["source"] == [7, 11] and b["target"] == [2, 3]
-    assert len(controller.edits.history.undo) == 1
-    controller.undo()
+    assert controller.undo() and not controller.edits.can_undo()
     assert controller.edits.ownership is initial
 
 
@@ -172,14 +179,11 @@ def test_52_keystrokes_share_one_undo_group(initial, monkeypatch):
     for i in range(52):
         clock.at(10 * i)
         store.edit_text("target", initial + "月" * (i + 1), edit=(len(initial) + i, len(initial) + i, 1))
-    assert len(store.history.undo) == 1
     assert store.ownership.native.step_id == 1
-    if initial:
-        assert group_calls == [], "non-empty typing must use native coalesce instead of begin_group"
+    assert group_calls == [], "typing must use native coalesce even on an empty side"
     undone = controller.undo()
     assert store.ownership.native.step_id == 0 and store.payload["target"] == initial
-    if initial:
-        assert undone.edit.splices == (("target", len(initial), len(initial) + 52, ""),)
+    assert undone.edit.splices == (("target", len(initial), len(initial) + 52, ""),)
     controller.redo()
     assert store.payload["target"] == initial + "月" * 52
 
@@ -250,7 +254,7 @@ def test_step_history_skips_review_keys_and_preserves_review_delta_without_new_r
         cur = cur + "y"
         store.edit_text("target", cur, edit=(pos, pos, 1))
 
-    assert len(store.history.undo) == 10
+    assert store.ownership.native.step_id == 10
     deltas.clear()
     for _ in range(10):
         assert controller.undo() is not None
@@ -276,7 +280,7 @@ def test_command_between_typing_never_coalesces_across_checkpoints():
     assert store.set_direction("zh").committed
     clock.at(100)
     store.edit_text("target", "Xab", edit=(2, 2, 1))
-    assert len(store.history.undo) == 3
+    assert store.ownership.native.step_id == 3
 
     assert controller.undo() is not None
     assert (store.payload["target"], store.payload["direction"]) == ("Xa", "zh")
@@ -291,19 +295,23 @@ def test_command_between_typing_never_coalesces_across_checkpoints():
     assert store.ownership.native.step_id == store.ownership.step_id
 
 
-def test_55_consecutive_backspaces_and_mixed_typing_each_take_one_undo_step():
-    """55 backspaces on 60-char text and insert->backspace->insert bursts must each occupy
+@pytest.mark.parametrize("backspace", [True, False])
+def test_55_consecutive_deletes_and_mixed_typing_each_take_one_undo_step(backspace, monkeypatch):
+    """55 backward or forward deletes on 60-char text and insert->backspace->insert bursts must each occupy
     one undo step and one native journal slot without overflowing the 50-step stack."""
-    initial = "甲" * 60
+    initial = "甲乙丙🌙" * 15
     controller, clock = _loaded(dict(source="S", target=initial, direction="en", alignments=None))
     store = controller.edits
+    monkeypatch.setattr(type(store.ownership.session), "begin_group",
+                        lambda _: pytest.fail("deletion must use native keystroke coalescing"))
     cur = initial
     for i in range(55):
         clock.at(10 * i)
-        cur = cur[:-1]
-        store.edit_text("target", cur, edit=(len(cur), len(cur) + 1, 0))
+        at = len(cur) - 1 if backspace else 0
+        cur = cur[:at] + cur[at + 1:]
+        store.edit_text("target", cur, edit=(at, at + 1, 0))
     assert len(cur) == 5
-    assert len(store.history.undo) == 1
+    assert store.ownership.native.step_id == 1
     assert controller.undo() is not None
     assert store.payload["target"] == initial
     assert controller.redo() is not None
@@ -319,7 +327,7 @@ def test_55_consecutive_backspaces_and_mixed_typing_each_take_one_undo_step():
     store.edit_text("target", base + "a", edit=(len(base) + 1, len(base) + 2, 0))
     clock.at(5150)
     store.edit_text("target", base + "ac", edit=(len(base) + 1, len(base) + 1, 1))
-    assert len(store.history.undo) == 2
+    assert store.ownership.native.step_id == 2
     assert controller.undo() is not None
     assert store.payload["target"] == base
     assert controller.redo() is not None
@@ -403,7 +411,7 @@ def test_mixed_insert_then_backspace_preserves_exact_unit_ownership_and_unconfir
     assert rows[0]["target"] == [0, 3] and rows[0]["confirmed"] is None
     assert rows[1]["target"] == [3, 5]
     # All three keystrokes share one undo step (plus the initial protect step).
-    assert len(store.history.undo) == 2
+    assert store.ownership.native.step_id == 2
     assert controller.undo() is not None
     restored = store.ownership.query("memory")
     assert store.payload["target"] == "AAAA"
@@ -452,7 +460,7 @@ def test_single_char_selection_replace_then_delete_keeps_native_in_sync(
     assert getattr(decoded, side) == expected
 
     # One undo restores original 'abc'; redo restores expected; save-state stays valid.
-    assert len(store.history.undo) == 1
+    assert store.ownership.native.step_id == 1
     assert controller.undo() is not None
     assert store.payload[side] == "abc"
     assert getattr(store.ownership, side) == "abc"
@@ -469,3 +477,23 @@ def test_single_char_selection_replace_then_delete_keeps_native_in_sync(
     assert doc_state.decode(
         redone_saved, store.payload["source"], store.payload["target"]
     ) is not None
+
+
+def test_decision_receipts_release_evicted_and_branched_checkpoints():
+    controller, _ = _loaded(dict(source="甲", target="A", direction="en", alignments=None))
+    store = controller.edits
+    for i in range(52):
+        assert store.set_direction("en" if i % 2 else "zh").committed
+    assert store.ownership.step["evicted_tx_ids"] == [2]
+    journal = store.ownership.journal
+    assert set(store._checkpoints) == {(journal, n) for n in range(3, 53)}
+    for _ in range(3):
+        assert controller.undo()
+    store.edit_text("target", "AB")
+    assert store.ownership.step["truncated_tx_ids"] == [50, 51, 52]
+    assert set(store._checkpoints) == {(journal, n) for n in (*range(3, 50), 53)}
+    assert not store.can_redo()
+    for _ in range(48):
+        assert controller.undo()
+    assert not store.can_undo() and store.payload["direction"] == "en"
+    assert store.payload["target"] == "A"

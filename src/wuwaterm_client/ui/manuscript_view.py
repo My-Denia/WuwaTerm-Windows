@@ -343,7 +343,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._updating = False
         # Document history excludes report snapshots, saved baseline and path:
         # an edit undo must never erase a report added later or undo a save.
-        # The steps themselves are the controller's (document_edits.EditHistory);
+        # The native manuscript session owns the steps, and
         # this half only supplies the editor's own view state.
         self._conflict_mode = False
         # Work position (see work_position): the editor last focused, an issue

@@ -115,6 +115,9 @@ jobs:
           path: .contract-sources/web-release
           sparse-checkout: ${{ steps.pins.outputs.web_dir }}
           persist-credentials: false
+      - name: Install pinned Web runtime dependencies for manuscript contracts
+        working-directory: .contract-sources/web-release/${{ steps.pins.outputs.web_dir }}
+        run: npm ci --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund
       # Cache restores skip the download, never the SHA-256 verification below.
       - name: Restore the pinned Core wheels
         uses: actions/cache@v6

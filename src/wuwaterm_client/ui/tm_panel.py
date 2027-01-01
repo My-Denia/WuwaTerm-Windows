@@ -8,7 +8,7 @@ terms revision or the game version moved, or the numbers differ).
 
 It never writes text, the manuscript file or the memory by itself. The two
 writes belong to the workbench, because both are edits of the open document and
-one of them must be undoable: adopting a candidate is a single ``EditHistory``
+one of them must be undoable: adopting a candidate is a single manuscript
 step, and recording the active segment is the person saying so. The panel asks
 for them with ``apply_requested``, ``confirm_requested``, ``check_requested``
 and ``fill_requested`` and then shows what came back.

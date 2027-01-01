@@ -24,7 +24,7 @@ DATABASE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
 # managed API and dictionary builder with the dependencies declared here.
 ALLOWED_DEPENDENCIES = frozenset(
     {"pyside6", "certifi", "httpx", "keyring", "qasync",
-     "pypinyin", "anyio", "fastapi", "uvicorn"}
+     "cachetools", "rapidfuzz", "tenacity", "pypinyin", "anyio", "fastapi", "uvicorn"}
 )
 
 

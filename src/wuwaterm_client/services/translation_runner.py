@@ -641,7 +641,7 @@ class TranslationRunner:
         if (
             run.replace_revision is not None
             or run.segment is not None
-            or (undo and self._edits.history.undo and self._edits.history.undo[-1].token in run.writes)
+            or (undo and self._edits.ownership.transaction in run.writes)
         ):
             self._stop_changed()
 
@@ -944,7 +944,7 @@ class TranslationRunner:
                 run.replace_revision = landing.revision
             if not self.host.apply_target_edits(landing, [("target", x, y, length)]):
                 raise ClientError("write_rejected")
-            run.writes.add(self._edits.history.undo[-1].token)
+            run.writes.add(self._edits.ownership.transaction)
             if run.staged is not None:
                 run.staged = None
                 for record in run.deliveries:

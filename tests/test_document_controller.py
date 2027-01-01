@@ -678,10 +678,11 @@ def test_a_whole_manuscript_run_writes_every_piece_as_one_edit(echo: bool) -> No
         expected = written(4) if echo else written(4).replace("段", "P")
         assert controller.edits.payload["target"] == expected
         assert len(host.writes) == 4
-        assert len(controller.edits.history.undo) == 1
         assert controller.translator.translate_state == "idle" and controller.translator.translate_run is None
         assert bool(controller.edits.ownership.info.get("unchanged")) == echo
         assert host.completed == ([] if echo else [0])
+        assert controller.undo() and not controller.edits.can_undo()
+        assert controller.edits.payload["target"] == ""
     asyncio.run(scenario())
 
 
@@ -878,7 +879,6 @@ def test_an_edit_commits_as_one_step_and_undo_and_redo_restore_it_with_the_view(
     assert controller.edits.payload["target"] == "今汐 "
     assert controller.edits.can_undo() and not controller.edits.can_redo()
     assert controller.edits.document_revision == initial + 1
-    assert controller.edits.history.undo[-1].view == host.view, "the step keeps the host's own view state"
 
     host.view = {"side": "source", "source": {"row": 9}, "target": {"row": 9}}
     undone = controller.undo()
@@ -891,7 +891,7 @@ def test_an_edit_commits_as_one_step_and_undo_and_redo_restore_it_with_the_view(
     redone = controller.redo()
     assert controller.edits.document_revision == initial + 3
     assert redone is not None and controller.edits.payload["target"] == "今汐 "
-    assert controller.edits.history.undo[-1].view == {"side": "source", "source": {"row": 9}, "target": {"row": 9}}
+    assert controller.undo().entry.view == {"side": "source", "source": {"row": 9}, "target": {"row": 9}}
 
 
 def test_an_unchanged_draft_is_not_a_step() -> None:
@@ -2807,7 +2807,7 @@ def test_stream_outlives_native_undo_window_and_keeps_earlier_commands(count):
     for i in range(count):
         run.target, *_ = controller.translator._write_segment(run, 2 * i, 2 * i + 1, "A", [])
         run.revision = edits.document_revision
-    assert len(edits.history.undo) == 2
+    assert edits.ownership.native.step_id == 2
     assert run.target == "\n".join(["A"] * count)
     for command, expected in [(controller.undo, (source, "")), (controller.undo, ("A", "")),
                               (controller.redo, (source, "")), (controller.redo, (source, run.target))]:

@@ -262,7 +262,8 @@ def test_memory_units_refreshes_after_target_edit_following_warmup() -> None:
     assert store.memory_units()[0]["confirmed"] == "zh-en"
 
 
-def test_inflight_screening_survives_two_structural_edits_and_rebuilds_review_cache() -> None:
+@pytest.mark.parametrize(("padding", "destination"), [(0, 1), (1700, 2)])
+def test_inflight_screening_survives_two_structural_edits_and_rebuilds_review_cache(padding, destination) -> None:
     long_src = "\n\n".join(f"第{i}段测试内容。" + "文" * 120 for i in range(15))
     long_tgt = "\n\n".join(f"Paragraph {i} content." + "w" * 120 for i in range(15))
     doc = Document.reopen(long_src, long_tgt).change("confirm_order")
@@ -272,12 +273,16 @@ def test_inflight_screening_survives_two_structural_edits_and_rebuilds_review_ca
     assert store.cached_pairs() is not None
     session.targets[1] = ("sig-1", 0, 10)
 
-    store.edit_text("source", "新增首段。\n\n" + long_src, edit=(0, 0, 7))
+    # The kernel now pairs the new paragraph. A short lead fits the
+    # first window, while a long lead still moves the pending result.
+    source = "新增首段。" + "文" * padding + "\n\n"
+    target = "New lead." + "w" * padding + "\n\n"
+    store.edit_text("source", source + long_src, edit=(0, 0, len(source)))
     assert store.cached_pairs() is None
-    store.edit_text("target", "New lead.\n\n" + long_tgt, edit=(0, 0, 11))
+    store.edit_text("target", target + long_tgt, edit=(0, 0, len(target)))
     assert store.cached_pairs() is None
-    store.current_pairs()
-    assert session.targets == {2: ("sig-1", 0, 10)}
+    assert len(store.current_pairs()) == destination + 1
+    assert session.targets == {destination: ("sig-1", 0, 10)}
 
 
 def test_unlocated_edit_distinguishes_delta_one_from_delta_two_on_duplicate_sentences() -> None:
@@ -431,3 +436,25 @@ def test_cross_session_whole_document_replacement_roundtrips_identity_and_conten
     assert (store.payload["source"], store.payload["target"]) == ("新源。", "New target.")
     saved = manuscript.parse_workfile(manuscript.serialize_workfile(store.payload))
     assert (saved["source"], saved["target"]) == ("新源。", "New target.")
+
+
+def test_replacement_between_native_edits_preserves_protection_and_truncates_redo():
+    original = Document.reopen("旧。", "Old.").change("confirm_order")
+    store, _ = _make_store("旧。", "Old.", "en", original)
+    assert store.protect(store.memory_units()[0]["id"], "en")
+    protected = encode(store.ownership)
+    replacement = Document.reopen("新。", "New.")
+    assert store.apply_edit({"source": "新。", "target": "New."}, landing=replacement).committed
+    store.edit_text("target", "New.!")
+    for expected in ("New.", "Old.", "Old."):
+        assert store.step_history(undo=True) and store.ownership.target == expected
+    assert not store.can_undo() and not store.memory_units()[0]["confirmed"]
+    assert store.step_history(undo=False) and encode(store.ownership) == protected
+    assert store.memory_units()[0]["confirmed"] == "zh-en"
+    assert store.step_history(undo=False) and store.ownership is replacement
+    assert store.step_history(undo=False) and store.ownership.target == "New.!"
+    assert not store.can_redo()
+    assert store.step_history(undo=True) and store.step_history(undo=True)
+    store.edit_text("target", "Old.!")
+    assert not store.can_redo() and len(store._checkpoints) == 2
+    assert store.step_history(undo=True) and encode(store.ownership) == protected

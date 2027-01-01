@@ -432,23 +432,22 @@ def test_v8_unclaimed_passages_interchange_with_web(contract_source) -> None:
     program = """
       import { readFileSync } from 'node:fs';
       import { parseWorkfile, serializeWorkfile } from './lib/manuscript.js';
-      import { plan } from './lib/ownership.ts';
       import { decodeState, encodeState } from './lib/ownership-state.ts';
       const { winFile } = JSON.parse(readFileSync(0, 'utf8'));
       const parsed = parseWorkfile(winFile);
       const found = decodeState(parsed.translation_state, parsed.source, parsed.target);
       if (!found) throw new Error('Web failed to decode translation_state');
-      const planned = plan(found);
+      const planned = found.plan();
       const webFile = serializeWorkfile({
         ...parsed,
         translation_state: encodeState(found, false),
       });
       process.stdout.write(JSON.stringify({
         format: parsed.format,
-        inferred: found.inferred,
+        inferred: found.info().inferred,
         done: planned.done,
         pending: planned.pending,
-        layout: found.query({ op: 'layout' }),
+        layout: found.request({ op: 'layout' }),
         webFile,
       }));
     """
