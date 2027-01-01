@@ -23,7 +23,8 @@ import hashlib
 import json
 import sqlite3
 from contextlib import asynccontextmanager, closing, contextmanager
-from unittest.mock import patch
+from threading import Event, current_thread, get_ident
+from time import monotonic, sleep
 
 import document_stream as ds
 import httpx
@@ -850,6 +851,18 @@ def test_the_edit_menu_opens_the_translation_memory_dialog(qapp, monkeypatch) ->
         window.close()
 
 
+def _until(condition):
+    deadline = monotonic() + 3
+    while not condition():
+        assert monotonic() < deadline
+        QApplication.processEvents()
+        sleep(0.001)
+
+
+def _loaded(dialog):
+    _until(lambda: dialog.count_label.text() != strings.STATUS_LOADING)
+
+
 def test_manager_queries_sqlite_and_keeps_the_edited_row_selected(qapp, memory, monkeypatch):
     match = memory.add("Straße", "街道", "zh")
     memory.add("甲", "First", "en")
@@ -858,10 +871,12 @@ def test_manager_queries_sqlite_and_keeps_the_edited_row_selected(qapp, memory, 
     payload["entries"] = [dict(seed, source_text=f"今汐{i}") for i in range(120)]
     memory.import_tm_json_bytes(json.dumps(payload).encode())
     sql = []
+    threads = set()
     connect = sqlite3.connect
 
     def traced(*args, **kwargs):
         db = connect(*args, **kwargs)
+        threads.add(get_ident())
         db.set_trace_callback(sql.append)
         return db
 
@@ -869,55 +884,193 @@ def test_manager_queries_sqlite_and_keeps_the_edited_row_selected(qapp, memory, 
     dialog = TranslationMemoryDialog(memory)
     try:
         model = dialog.table.model()
+        _loaded(dialog)
         assert model.rowCount() == 122 and model.index(0, 0).data() == "今汐119"
-        assert model.index(121, 1).data() == "街道"
+        _until(lambda: model.index(121, 1).data() == "街道")
         dialog.search_edit.setText("今汐")
+        _loaded(dialog)
+        _until(lambda: model.index(119, 0).data() == "今汐0")
         assert model.rowCount() == 120 and model.index(119, 0).data() == "今汐0"
         dialog.search_edit.setText(" STRASSE ")
+        _loaded(dialog)
         assert any("tm_fts MATCH" in statement for statement in sql)
         assert model.rowCount() == 1 and model.index(0, 1).data() == "街道"
         assert dialog.count_label.text() == strings.TM_FILTERED_COUNT.format(n=1, total=122)
         dialog.direction_filter.setCurrentIndex(dialog.direction_filter.findData("en"))
+        _loaded(dialog)
         assert model.rowCount() == 0
         dialog.direction_filter.setCurrentIndex(0)
         dialog.search_edit.clear()
+        _loaded(dialog)
         assert dialog.count_label.text() == strings.TM_ENTRY_COUNT.format(n=122)
         dialog.table.selectRow(121)
+        _until(dialog.edit_button.isEnabled)
+        assert threads and get_ident() not in threads
         dialog.edit_button.click()
         assert dialog.target_edit.text() == "街道"
         dialog.target_edit.setText("街")
         dialog.submit_button.click()
-        assert dialog.table.selectionModel().selectedRows(1)[0].data() == "街"
+        _loaded(dialog)
+        _until(dialog.remove_button.isEnabled)
+        _until(lambda: dialog.table.selectionModel().selectedRows(1)[0].data() == "街")
         assert memory.entry(match.id).target_text == "街"
         def confirm():
             next(b for b in QApplication.activeModalWidget().buttons() if b.text() == strings.TM_REMOVE).click()
 
         QTimer.singleShot(0, confirm)
         dialog.remove_button.click()
+        _loaded(dialog)
         assert memory.entry(match.id) is None and model.rowCount() == 121
         assert not dialog.edit_button.isEnabled()
     finally:
         dialog.close()
 
 
-def test_manager_reads_a_page_only_once_after_external_deletions(qapp, memory):
-    for i in range(5):
-        memory.add(f"今汐{i}", f"Jinhsi {i}", "en")
+def test_manager_reads_a_page_only_once_after_external_deletions(qapp, memory, monkeypatch):
+    memory.add("今汐", "Jinhsi", "en")
+    payload = json.loads(memory.export_tm_json().data)
+    payload["entries"] = [dict(payload["entries"][0], source_text=f"今汐{i}") for i in range(100)]
+    memory.import_tm_json_bytes(json.dumps(payload).encode())
+    reads = []
+    page = tm.ManagerRows.page
+
+    def traced(rows, start):
+        reads.append(start)
+        return page(rows, start)
+
+    monkeypatch.setattr(tm.ManagerRows, "page", traced)
     dialog = TranslationMemoryDialog(memory)
     try:
+        _loaded(dialog)
         with sqlite3.connect(memory.path) as writer:
             writer.execute("DELETE FROM tm_entries")
         model = dialog.table.model()
-        assert model.rowCount() == 5
-        with patch.object(memory, "manager_page", wraps=memory.manager_page) as fetch:
-            for row in range(5):
+        assert model.rowCount() == 101
+        for _ in range(2):
+            for row in range(96, 101):
                 for column in range(model.columnCount()):
                     assert model.index(row, column).data() is None
-            fetch.assert_called_once()
+            _until(lambda: not model.pending)
+            assert reads.count(96) == 1
+        dialog.table.selectRow(96)
         dialog.search_edit.setText("今汐")
-        assert model.rowCount() == 0
+        _loaded(dialog)
+        assert model.rowCount() == 0 and not dialog.edit_button.isEnabled()
     finally:
         dialog.close()
+
+
+def test_manager_refreshes_changed_preview_when_count_grows(qapp, memory, monkeypatch):
+    memory.add("甲", "First", "en")
+    latest = memory.add("乙", "Second", "en")
+    monkeypatch.setattr(tm.ManagerRows, "PAGE", 1)
+    page = tm.ManagerRows.page
+
+    def delete_before_first_fetch(rows, start):
+        if start == 0:
+            with closing(sqlite3.connect(memory.path)) as db, db:
+                db.execute("DELETE FROM tm_entries WHERE id = ?", (latest.id,))
+        return page(rows, start)
+
+    monkeypatch.setattr(tm.ManagerRows, "page", delete_before_first_fetch)
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        model = dialog.table.model()
+        changed = QSignalSpy(model.dataChanged)
+        _loaded(dialog)
+        assert model.rowCount() == 2 and model.index(0, 0).data() is None
+        assert changed.count() and [index.row() for index in changed.at(0)[:2]] == [0, 0]
+    finally:
+        dialog.close()
+
+
+@pytest.mark.parametrize("shown", [False, True])
+def test_manager_close_releases_reader_before_deletion(qapp, memory, shown):
+    memory.add("甲", "First", "en")
+    dialog = TranslationMemoryDialog(memory)
+    if shown:
+        dialog.show()
+    _loaded(dialog)
+    reader = dialog._reader
+    rows = reader.rows
+    worker = reader.pool.submit(current_thread).result(timeout=1)
+    assert rows.db is not None
+    dialog.close()
+    assert reader.cancel.is_set() and reader.rows is None
+    dialog.search_edit.setText("late input")
+    dialog.direction_filter.setCurrentIndex(1)
+    assert reader.rows is None
+    _until(lambda: not worker.is_alive())
+    assert rows.db is None
+    dialog.deleteLater()
+    QTest.qWait(5)
+
+
+def test_manager_close_during_nested_dialog_prevents_clear_and_import(qapp, memory, monkeypatch, tmp_path):
+    entry = memory.add("甲", "First", "en")
+    dialog = TranslationMemoryDialog(memory)
+    monkeypatch.setattr(dialog, "_ask", lambda *args: dialog.close())
+    dialog._clear()
+    assert memory.entry(entry.id) == entry
+
+    path = tmp_path / "memory.json"
+    path.write_bytes(memory.export_tm_json().data)
+    memory.remove(entry.id)
+    dialog = TranslationMemoryDialog(memory)
+
+    def choose(*args):
+        dialog.close()
+        return str(path), ""
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", choose)
+    assert not dialog.import_file()
+    assert len(memory) == 0
+
+
+def test_manager_supersedes_pending_reads_and_closes_without_joining(qapp, memory, monkeypatch):
+    memory.add("甲", "First", "en")
+    memory.add("乙", "Second", "en")
+    dialog = TranslationMemoryDialog(memory)
+    dialog.show()
+    entered, release, exited = Event(), Event(), Event()
+    original = tm.ManagerRows.load
+
+    def blocked(rows, query, *args):
+        entered.set()
+        try:
+            assert release.wait(3)
+            return original(rows, query, *args)
+        finally:
+            exited.set()
+
+    try:
+        _loaded(dialog)
+        dialog.table.selectRow(0)
+        _until(dialog.edit_button.isEnabled)
+        dialog.edit_button.click()
+        dialog.target_edit.setText("Wrong")
+        monkeypatch.setattr(tm.ManagerRows, "load", blocked)
+        dialog.search_edit.setText("First")
+        assert entered.wait(1)
+        assert not dialog.edit_button.isEnabled() and not dialog.remove_button.isEnabled()
+        dialog._submit()
+        assert memory.entries()[0].target_text == "Second"
+        dialog.search_edit.setText("Second")
+        release.set()
+        _loaded(dialog)
+        assert dialog.table.model().index(0, 0).data() == "乙"
+        entered.clear()
+        release.clear()
+        exited.clear()
+        dialog.search_edit.clear()
+        assert entered.wait(1)
+        dialog.close()
+        assert dialog._reader.cancel.is_set() and not exited.is_set()
+        dialog.deleteLater()
+        QTest.qWait(5)
+    finally:
+        release.set()
+        assert exited.wait(1)
 
 
 def test_manager_reports_skipped_database_ids_and_file_positions(qapp, memory, tmp_path, monkeypatch):
