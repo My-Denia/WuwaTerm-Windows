@@ -67,8 +67,8 @@ _FEW_SHOT_PER_STRATUM: Final = 2
 _FEW_SHOT_MAX_TRIGRAMS: Final = _FEW_SHOT_STRATA * _FEW_SHOT_PER_STRATUM
 _FEW_SHOT_CANDIDATE_LIMIT: Final = 50
 _FEW_SHOT_FALLBACK_SCAN_LIMIT: Final = 2_000
+_FEW_SHOT_MAX_TOTAL_SCALARS: Final = 1_200
 _SPECIAL_CASEFOLD_MERGE_CAP: Final = 512
-_ASCII_DIGITS = re.compile(r"[0-9]+")
 _FEW_SHOT_ELIGIBLE: Final = (
     "length(source_text) <= 400 AND length(target_text) <= 400"
     " AND (? IS NULL OR terms_db_revision IS NULL OR terms_db_revision = ?)"
@@ -1308,12 +1308,12 @@ class TranslationMemory:
         game: str | None,
         df_cache: dict[str, int],
         special_source_ids: tuple[int, ...],
-    ) -> list[int]:
+    ) -> tuple[list[int], bool]:
         keys = _keys(source)
         norm = keys["source_norm"]
         masked = keys["source_masked"]
         if not norm:
-            return []
+            return [], False
         norm_cf = norm.casefold()
         sql_terms = terms if isinstance(terms, str) else None
         sql_game = game if isinstance(game, str) else None
@@ -1341,7 +1341,7 @@ class TranslationMemory:
                 )
             )
 
-        # Include eligible special-casefold source rows (e.g. ß/ﬁ/K) when the query
+        # Include eligible special-casefold source rows (e.g. ß/ﬁ/K/Ა) when the query
         # could match their expanded Unicode casefold (never needed for pure CJK).
         special_ids: list[int] = []
         if special_source_ids and not _is_caseless_non_ascii(norm):
@@ -1369,7 +1369,7 @@ class TranslationMemory:
         # able to reach the 0.35 Jaccard threshold inside LIMIT.
         if len(norm_cf) < 3:
             if len(norm_cf) < 2:
-                return sorted(set(exact_ids + special_ids))
+                return sorted(set(exact_ids + special_ids)), False
             if norm_cf.isascii() or _is_caseless_non_ascii(norm_cf):
                 pattern = f"%{_escape_like(norm_cf)}%"
                 like_ids = [
@@ -1395,7 +1395,7 @@ class TranslationMemory:
                         like_ids.append(rid)
                         if len(like_ids) >= _FEW_SHOT_CANDIDATE_LIMIT:
                             break
-            return sorted(set(exact_ids + special_ids + like_ids))
+            return sorted(set(exact_ids + special_ids + like_ids)), False
 
         # 3. Repeated-char queries of length >= 3 (e.g. "好好好" -> 2 unique grams) can
         # match a 2-char stored entry ("好好", 1 bigram, Jaccard = 0.50 >= 0.35) that
@@ -1444,7 +1444,7 @@ class TranslationMemory:
                     seen_tri.add(t)
                     trigrams.append(t)
         if not trigrams:
-            return sorted(set(exact_ids + special_ids + bigram_ids))
+            return sorted(set(exact_ids + special_ids + bigram_ids)), False
         missing = [t for t in trigrams if t not in df_cache]
         for chunk in batched(missing, 500):
             placeholders = ",".join("?" for _ in chunk)
@@ -1458,7 +1458,7 @@ class TranslationMemory:
                 df_cache[t] = found_df.get(t, 0)
         present = [t for t in trigrams if df_cache[t] > 0]
         if not present:
-            return sorted(set(exact_ids + special_ids + bigram_ids))
+            return sorted(set(exact_ids + special_ids + bigram_ids)), False
         chosen = _select_stratified_trigrams(present, df_cache)
         fts_sql = (
             f"SELECT f.rowid FROM tm_fts f CROSS JOIN tm_entries e ON e.id = f.rowid"
@@ -1497,46 +1497,50 @@ class TranslationMemory:
                         (expr2, direction, sql_terms, sql_terms, sql_game, sql_game, _FEW_SHOT_CANDIDATE_LIMIT),
                     )
                 )
-        # Bounded eligible fallback if FTS5 sampling yielded zero eligible hits
-        # despite query trigrams existing in the index (eliminates any recall
-        # blind spot when stale/filtered rows saturate fixed trigram budgets).
-        if not fts_ids and not exact_ids and not special_ids and not bigram_ids:
-            q_grams = _casefold_grams(norm_cf)
-            if q_grams:
-                scored_fb: list[tuple[float, int]] = []
-                for rid, cand_norm in connection.execute(
-                    f"SELECT id, source_norm FROM tm_entries"
-                    f" WHERE direction = ? AND {_FEW_SHOT_ELIGIBLE}"
-                    f" ORDER BY use_count DESC, updated_at DESC, id ASC LIMIT ?",
-                    (direction, sql_terms, sql_terms, sql_game, sql_game, _FEW_SHOT_FALLBACK_SCAN_LIMIT),
-                ):
-                    c_grams = _casefold_grams(cand_norm)
-                    inter = len(q_grams & c_grams)
-                    if inter:
-                        score = inter / (len(q_grams) + len(c_grams) - inter)
-                        if score >= 0.35:
-                            scored_fb.append((score, rid))
-                scored_fb.sort(key=lambda item: (-item[0], item[1]))
-                fts_ids = [rid for _score, rid in scored_fb[:_FEW_SHOT_CANDIDATE_LIMIT]]
-        return sorted(set(exact_ids + special_ids + bigram_ids + fts_ids))
+        return sorted(set(exact_ids + special_ids + bigram_ids + fts_ids)), True
+
+    def _few_shot_fallback_candidates(
+        self,
+        connection: sqlite3.Connection,
+        source: str,
+        direction: str,
+        terms: str | None,
+        game: str | None,
+    ) -> list[int]:
+        """Bounded non-stale scan used only when Rust returns zero valid references
+        from FTS5 candidates despite query trigrams existing in the index."""
+        norm = _keys(source)["source_norm"]
+        q_grams = _casefold_grams(norm)
+        if not q_grams:
+            return []
+        sql_terms = terms if isinstance(terms, str) else None
+        sql_game = game if isinstance(game, str) else None
+        scored_fb: list[tuple[float, int]] = []
+        for rid, cand_norm in connection.execute(
+            f"SELECT id, source_norm FROM tm_entries"
+            f" WHERE direction = ? AND {_FEW_SHOT_ELIGIBLE}"
+            f" ORDER BY use_count DESC, updated_at DESC, id ASC LIMIT ?",
+            (direction, sql_terms, sql_terms, sql_game, sql_game, _FEW_SHOT_FALLBACK_SCAN_LIMIT),
+        ):
+            c_grams = _casefold_grams(cand_norm)
+            inter = len(q_grams & c_grams)
+            if inter:
+                score = inter / (len(q_grams) + len(c_grams) - inter)
+                if score >= 0.35:
+                    scored_fb.append((score, rid))
+        scored_fb.sort(key=lambda item: (-item[0], item[1]))
+        return [rid for _score, rid in scored_fb[:_FEW_SHOT_CANDIDATE_LIMIT]]
 
     @staticmethod
     def _dispatch_few_shot_single(entries: list[dict[str, Any]], query: dict[str, Any]) -> list[dict]:
         """Rank one query's candidate pool in Rust without hitting the 10k wire cap."""
         if len(entries) <= MAX_TM_ENTRIES:
             return _dispatch("few_shot", entries=entries, queries=[query])[0]
-        # Pre-filter and deduplicate in Python using Rust's exact kind/score/
-        # freshness/use_count/instant ordering (without applying the 1,200-scalar
-        # budget prematurely), then send <= MAX_TM_ENTRIES in one shot so Rust
-        # computes the authoritative global budget and final ranking.
-        direction = query.get("direction")
-        q_source = query.get("source", "")
+        target_limit = min(int(query.get("limit", TM_FEW_SHOT_MAX_REFERENCES)), TM_FEW_SHOT_MAX_REFERENCES)
+        if target_limit <= 0:
+            return _dispatch("few_shot", entries=[], queries=[query])[0]
         cur_terms = query.get("current_terms_db_revision")
         cur_game = query.get("current_game_version")
-        q_norm = " ".join(q_source.split()) if isinstance(q_source, str) else ""
-        q_mask = _ASCII_DIGITS.sub("\0", q_source) if isinstance(q_source, str) else ""
-        has_digits = "\0" in q_mask
-        q_grams = _casefold_grams(q_norm) if q_norm else set()
 
         def is_known_stale(item: dict[str, Any]) -> bool:
             e_terms = item.get("terms_db_revision")
@@ -1555,66 +1559,78 @@ class TranslationMemory:
                 cur_game is not None and e_game is not None and cur_game == e_game
             )
 
-        # Keep the single strongest row for each casefolded (source, target) pair.
-        # Record tuple: (kind_rank, neg_score, fresh_rank, neg_use, instant, idx, item)
-        best_by_pair: dict[tuple[str, str], tuple[int, float, int, int, str, int, dict[str, Any]]] = {}
-
-        def beats(
-            cand: tuple[int, float, int, int, str, int, dict[str, Any]],
-            prev: tuple[int, float, int, int, str, int, dict[str, Any]],
+        def same_pair_beats(
+            cand: tuple[int, dict[str, Any]],
+            prev: tuple[int, dict[str, Any]],
         ) -> bool:
-            if cand[:4] != prev[:4]:
-                return cand[:4] < prev[:4]
-            if cand[4] != prev[4]:
-                return cand[4] > prev[4]  # newer updated_at wins
-            return cand[5] < prev[5]  # earlier row order wins
+            c_idx, c_item = cand
+            b_idx, b_item = prev
+            c_fresh = 0 if is_verified_fresh(c_item) else 1
+            b_fresh = 0 if is_verified_fresh(b_item) else 1
+            if c_fresh != b_fresh:
+                return c_fresh < b_fresh
+            if c_item["use_count"] != b_item["use_count"]:
+                return c_item["use_count"] > b_item["use_count"]
+            c_inst = _instant_key(c_item["updated_at"])
+            b_inst = _instant_key(b_item["updated_at"])
+            if c_inst != b_inst:
+                return c_inst > b_inst
+            return c_idx < b_idx
 
-        for idx, item in enumerate(entries):
-            if item.get("direction") != direction:
-                continue
-            src = item["source_text"]
-            tgt = item["target_text"]
-            if len(src) > 400 or len(tgt) > 400 or is_known_stale(item):
-                continue
-            e_norm = " ".join(src.split())
-            if e_norm == q_norm:
-                kind_rank, score = 0, 1.0
-            elif has_digits and _ASCII_DIGITS.sub("\0", src) == q_mask:
-                kind_rank, score = 1, 1.0
-            elif q_grams:
-                c_grams = _casefold_grams(e_norm)
-                inter = len(q_grams & c_grams)
-                if not inter:
-                    continue
-                score = inter / (len(q_grams) + len(c_grams) - inter)
-                if score < 0.35:
-                    continue
-                kind_rank = 2
+        # Exact multi-round greedy selection using Rust's own limit=1 and
+        # max_total_scalars=remaining_budget: mathematically identical to a
+        # single full-table Rust few_shot call with zero Python re-ranking.
+        selected: list[dict] = []
+        chosen_keys: set[tuple[str, str]] = set()
+        remaining_budget = _FEW_SHOT_MAX_TOTAL_SCALARS
+        round_query = dict(query, limit=1)
+        for _ in range(target_limit):
+            if remaining_budget <= 0:
+                break
+            config = {"max_total_scalars": remaining_budget}
+            eligible = (
+                entries
+                if not chosen_keys
+                else [
+                    item
+                    for item in entries
+                    if (item["source_text"].strip().casefold(), item["target_text"].strip().casefold())
+                    not in chosen_keys
+                ]
+            )
+            if not eligible:
+                break
+            if len(eligible) <= MAX_TM_ENTRIES:
+                winner = _dispatch("few_shot", entries=eligible, queries=[round_query], config=config)[0]
             else:
-                continue
-            fresh_rank = 0 if is_verified_fresh(item) else 1
-            cand = (kind_rank, -score, fresh_rank, -item["use_count"], _instant_key(item["updated_at"]), idx, item)
-            pair_key = (src.strip().casefold(), tgt.strip().casefold())
-            prev = best_by_pair.get(pair_key)
-            if prev is None or beats(cand, prev):
-                best_by_pair[pair_key] = cand
-
-        survivors = list(best_by_pair.values())
-        if len(survivors) > MAX_TM_ENTRIES:
-            # Keep top half by exact Rust priority (stable multi-key sort:
-            # idx ASC, instant DESC, then kind/score/fresh/use_count ASC) and
-            # bottom half by scalar cost so short budget-fitting entries survive.
-            half = MAX_TM_ENTRIES // 2
-            by_priority = sorted(survivors, key=lambda r: r[5])
-            by_priority.sort(key=lambda r: r[4], reverse=True)
-            by_priority.sort(key=lambda r: r[:4])
-            chosen_indices = {r[5] for r in by_priority[:half]}
-            remaining_survivors = [r for r in by_priority[half:] if r[5] not in chosen_indices]
-            remaining_survivors.sort(key=lambda r: len(r[6]["source_text"]) + len(r[6]["target_text"]))
-            chosen_indices.update(r[5] for r in remaining_survivors[: MAX_TM_ENTRIES - len(chosen_indices)])
-            survivors = [r for r in survivors if r[5] in chosen_indices]
-        pool = [r[6] for r in sorted(survivors, key=lambda r: r[5])]
-        return _dispatch("few_shot", entries=pool, queries=[query])[0]
+                round_winners: list[tuple[int, dict[str, Any]]] = []
+                offset = 0
+                for chunk in batched(eligible, MAX_TM_ENTRIES):
+                    chunk_list = list(chunk)
+                    hits = _dispatch("few_shot", entries=chunk_list, queries=[round_query], config=config)[0]
+                    if hits:
+                        win_pair = (hits[0]["source"], hits[0]["target"])
+                        best_cand: tuple[int, dict[str, Any]] | None = None
+                        for local_idx, item in enumerate(chunk_list):
+                            if (item["source_text"], item["target_text"]) != win_pair or is_known_stale(item):
+                                continue
+                            cand = (offset + local_idx, item)
+                            if best_cand is None or same_pair_beats(cand, best_cand):
+                                best_cand = cand
+                        if best_cand is not None:
+                            round_winners.append(best_cand)
+                    offset += len(chunk_list)
+                if not round_winners:
+                    break
+                round_pool = [item for _idx, item in round_winners]
+                winner = _dispatch("few_shot", entries=round_pool, queries=[round_query], config=config)[0]
+            if not winner:
+                break
+            best = winner[0]
+            selected.append(best)
+            chosen_keys.add((best["source"].strip().casefold(), best["target"].strip().casefold()))
+            remaining_budget -= len(best["source"]) + len(best["target"])
+        return selected
 
     def few_shot_batch(self, sources: Sequence[str], direction: str, terms: str | None,
                        game: str | None, limit: int = TM_FEW_SHOT_MAX_REFERENCES) -> list[list[dict]]:
@@ -1627,63 +1643,94 @@ class TranslationMemory:
         eff_limit = min(limit, TM_FEW_SHOT_MAX_REFERENCES)
         if self._fts_pending:
             self._try_migrate_fts()
-        per_source_ids: dict[str, list[int]] = {}
-        rows_by_id: dict[int, dict[str, Any]] = {}
-        fallback_entries: list[dict[str, Any]] | None = None
-        with self._read_connection() as connection:
-            if connection is not None and direction in TM_DIRECTION_VALUES:
-                revision = self.reference_revision()
-                connection.execute("BEGIN")
-                if self._fts_pending:
-                    sql_terms = terms if isinstance(terms, str) else None
-                    sql_game = game if isinstance(game, str) else None
-                    fallback_entries = [
-                        _portable(row)
-                        for row in connection.execute(
-                            f"SELECT * FROM tm_entries"
-                            f" WHERE direction = ? AND {_FEW_SHOT_ELIGIBLE} ORDER BY id ASC",
-                            (direction, sql_terms, sql_terms, sql_game, sql_game),
-                        )
-                    ]
-                else:
-                    if all(_is_caseless_non_ascii(text.strip()) for text in unique_sources if text.strip()):
-                        special_ids: tuple[int, ...] = ()
-                    else:
-                        _, special_by_dir = self._special_casefold_state(connection, revision)
-                        special_ids = special_by_dir.get(direction, ())
-                    df_cache: dict[str, int] = {}
-                    union_ids: set[int] = set()
-                    for text in unique_sources:
-                        cands = self._few_shot_candidates(
-                            connection, text, direction, terms, game, df_cache, special_ids,
-                        )
-                        per_source_ids[text] = cands
-                        union_ids.update(cands)
-                    if union_ids:
-                        for chunk in batched(sorted(union_ids), 500):
-                            placeholders = ",".join("?" for _ in chunk)
-                            for row in connection.execute(
-                                f"SELECT * FROM tm_entries WHERE id IN ({placeholders}) ORDER BY id",
-                                chunk,
-                            ):
-                                rows_by_id[row["id"]] = _portable(row)
-
-        # Rank each unique query strictly against its own candidates so single-query
-        # and batched calls always return identical results.
         results_by_source: dict[str, list[dict]] = {}
-        for text in unique_sources:
-            query = {
-                "source": text,
-                "direction": direction,
-                "current_terms_db_revision": terms,
-                "current_game_version": game,
-                "limit": eff_limit,
-            }
-            if fallback_entries is not None:
-                entries = fallback_entries
+        with self._read_connection() as connection:
+            if connection is None or direction not in TM_DIRECTION_VALUES:
+                for text in unique_sources:
+                    query = {
+                        "source": text,
+                        "direction": direction,
+                        "current_terms_db_revision": terms,
+                        "current_game_version": game,
+                        "limit": eff_limit,
+                    }
+                    results_by_source[text] = self._dispatch_few_shot_single([], query)
+                return [list(results_by_source[text]) for text in sources]
+
+            revision = self.reference_revision()
+            connection.execute("BEGIN")
+            if self._fts_pending:
+                sql_terms = terms if isinstance(terms, str) else None
+                sql_game = game if isinstance(game, str) else None
+                fallback_entries = [
+                    _portable(row)
+                    for row in connection.execute(
+                        f"SELECT * FROM tm_entries"
+                        f" WHERE direction = ? AND {_FEW_SHOT_ELIGIBLE} ORDER BY id ASC",
+                        (direction, sql_terms, sql_terms, sql_game, sql_game),
+                    )
+                ]
+                for text in unique_sources:
+                    query = {
+                        "source": text,
+                        "direction": direction,
+                        "current_terms_db_revision": terms,
+                        "current_game_version": game,
+                        "limit": eff_limit,
+                    }
+                    results_by_source[text] = self._dispatch_few_shot_single(fallback_entries, query)
+                return [list(results_by_source[text]) for text in sources]
+
+            if all(_is_caseless_non_ascii(text.strip()) for text in unique_sources if text.strip()):
+                special_ids: tuple[int, ...] = ()
             else:
-                entries = [rows_by_id[rid] for rid in per_source_ids.get(text, ())]
-            results_by_source[text] = self._dispatch_few_shot_single(entries, query)
+                _, special_by_dir = self._special_casefold_state(connection, revision)
+                special_ids = special_by_dir.get(direction, ())
+            df_cache: dict[str, int] = {}
+            per_source_ids: dict[str, list[int]] = {}
+            per_source_has_present: dict[str, bool] = {}
+            union_ids: set[int] = set()
+            for text in unique_sources:
+                cands, has_present = self._few_shot_candidates(
+                    connection, text, direction, terms, game, df_cache, special_ids,
+                )
+                per_source_ids[text] = cands
+                per_source_has_present[text] = has_present
+                union_ids.update(cands)
+            rows_by_id: dict[int, dict[str, Any]] = {}
+
+            def load_rows(ids: Iterable[int]) -> None:
+                missing_ids = sorted(rid for rid in ids if rid not in rows_by_id)
+                for chunk in batched(missing_ids, 500):
+                    placeholders = ",".join("?" for _ in chunk)
+                    for row in connection.execute(
+                        f"SELECT * FROM tm_entries WHERE id IN ({placeholders}) ORDER BY id",
+                        chunk,
+                    ):
+                        rows_by_id[row["id"]] = _portable(row)
+
+            load_rows(union_ids)
+
+            # Rank each unique query strictly against its own candidates. Only if
+            # Rust returns zero valid references despite query trigrams existing
+            # in the index do we run the bounded non-stale fallback scan.
+            for text in unique_sources:
+                query = {
+                    "source": text,
+                    "direction": direction,
+                    "current_terms_db_revision": terms,
+                    "current_game_version": game,
+                    "limit": eff_limit,
+                }
+                cands = per_source_ids[text]
+                hits = self._dispatch_few_shot_single([rows_by_id[rid] for rid in cands], query)
+                if not hits and eff_limit > 0 and per_source_has_present[text]:
+                    fb_ids = self._few_shot_fallback_candidates(connection, text, direction, terms, game)
+                    if fb_ids:
+                        load_rows(fb_ids)
+                        merged_ids = sorted(set(cands) | set(fb_ids))
+                        hits = self._dispatch_few_shot_single([rows_by_id[rid] for rid in merged_ids], query)
+                results_by_source[text] = hits
         return [list(results_by_source[text]) for text in sources]
 
     def reference_revision(self):

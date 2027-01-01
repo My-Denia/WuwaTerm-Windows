@@ -1485,7 +1485,7 @@ def test_concordance_special_unicode_casefold_expansions_and_limit_ordering(tmp_
     assert [e.id for e in store.entries(query="ss", limit=1)] == [newer_ss.id]
 
 
-def test_few_shot_isolation_source_column_df_bigrams_and_special_casefold(store):
+def test_few_shot_isolation_source_column_df_bigrams_and_special_casefold(store, monkeypatch):
     # 1. Single-query vs batched call isolation + 2-char bigram recall ("好好" vs "好好好").
     store.add("好好", "Good good", "en", terms_db_revision="r1")
     single = store.few_shot_batch(["好好好"], "en", "r1", None)
@@ -1494,11 +1494,9 @@ def test_few_shot_isolation_source_column_df_bigrams_and_special_casefold(store)
     assert batched_res[1] == single[0]
 
     # 2. target_text-only rare trigrams (never appearing in source_text) must not
-    # crowd out source_text matches in fts5vocab(col). Each 10-char block of the
-    # 80-char query has 2 edited chars generating 4 target_text-only trigrams
-    # (doc=1 in target_text, doc=0 in source_text), while the 3 matching source
-    # rows share every remaining trigram with doc=3. Under row-mode vocab every
-    # stratum would pick only target_text-only trigrams and return empty.
+    # crowd out source_text matches in fts5vocab(col). Assert the FTS5 stage alone
+    # recalls all 3 valid references without invoking the fallback scan (so reverting
+    # to row-mode vocab fails immediately).
     store.clear()
     base_blocks = [
         "星声共鸣协议甲乙丙丁",
@@ -1513,8 +1511,6 @@ def test_few_shot_isolation_source_column_df_bigrams_and_special_casefold(store)
     base_text = "".join(base_blocks)
     for suffix in ("。", "！", "？"):
         store.add(base_text + suffix, f"Matched target {suffix}", "en", terms_db_revision="r1")
-    # Build query with 2 edited chars per block (indices 4..5), creating 4
-    # target-only trigrams per block while keeping Jaccard well above 0.35.
     edits = ("倀倁", "倂倃", "倄倅", "倆倇", "倈倉", "倊個", "倌倍", "倎倏")
     query_blocks = [blk[:4] + ed + blk[6:] for blk, ed in zip(base_blocks, edits, strict=True)]
     query_text = "".join(query_blocks)
@@ -1523,7 +1519,13 @@ def test_few_shot_isolation_source_column_df_bigrams_and_special_casefold(store)
     assert len(target_only_trigrams) >= 32
     for idx, tok in enumerate(target_only_trigrams):
         store.add(f"无关干扰原句编号{idx:03d}", f"target-only {tok} noise", "en", terms_db_revision="r1")
-    refs = store.select_tm_few_shot_references(query_text, "en", current_terms_db_revision="r1")
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            store,
+            "_few_shot_fallback_candidates",
+            lambda *args, **kwargs: pytest.fail("col='source_text' FTS5 recall must not need fallback"),
+        )
+        refs = store.select_tm_few_shot_references(query_text, "en", current_terms_db_revision="r1")
     assert len(refs) == 3
     assert {ref["source"] for ref in refs} == {base_text + "。", base_text + "！", base_text + "？"}
 
@@ -1586,6 +1588,14 @@ def test_few_shot_stratified_trigrams_prevent_rare_clause_starvation(tmp_path):
         long_query, "en", current_terms_db_revision="r1", current_game_version="4.0",
     )
     assert {ref["source"] for ref in refs} == {base_text + "。", base_text + "！"}
+
+    # Adding a short fresh entry that matches FTS5 trigrams but falls below Rust's
+    # 0.35 Jaccard threshold must NOT suppress fallback when Rust returns 0 valid hits.
+    stale_store.add(long_query[:8], "Short ref", "en", terms_db_revision="r1", game_version="4.0")
+    refs_with_short = stale_store.select_tm_few_shot_references(
+        long_query, "en", current_terms_db_revision="r1", current_game_version="4.0",
+    )
+    assert {ref["source"] for ref in refs_with_short} == {base_text + "。", base_text + "！"}
 
 
 def test_few_shot_chunked_dispatch_preserves_stronger_provenance_across_10k_boundary():
@@ -1673,6 +1683,27 @@ def test_few_shot_chunked_dispatch_preserves_stronger_provenance_across_10k_boun
     assert [hit["target"] for hit in expected_budget] == ["A" * 400, "D"]
     assert tm.TranslationMemory._dispatch_few_shot_single(budget_10k, budget_query) == expected_budget
     assert tm.TranslationMemory._dispatch_few_shot_single(budget_10k_plus_1, budget_query) == expected_budget
+
+    # Adversarial middle-rank + middle-cost budget test:
+    # A(400, use=10) + 4,999 x 300-char(use=9) + D(180, use=7) + 5,000 x short(use=1) = 10,001.
+    # D is neither in the top-5,000 by priority nor in the shortest-5,000 by cost, yet
+    # exact 3-round Rust max_total_scalars greedy selection returns [A, D] for both 10,000 and 10,001.
+    mid_b = [
+        _entry(i, source_text=src_300, target_text=f"B{i:04d}" + "b" * 295, terms_db_revision="r1", game_version="4.0", use_count=9)
+        for i in range(4_999)
+    ]
+    row_d_180 = _entry(20_000, source_text=src_300, target_text="D" * 180, terms_db_revision="r1", game_version="4.0", use_count=7)
+    shorts = [
+        _entry(30_000 + i, source_text=src_300, target_text=f"s{i}", terms_db_revision="r1", game_version="4.0", use_count=1)
+        for i in range(5_000)
+    ]
+    adv_10k = [*mid_b, row_d_180, *shorts[:-1], row_a_400]
+    adv_10k_plus_1 = [*mid_b, row_d_180, *shorts, row_a_400]
+    assert len(adv_10k) == tm.MAX_TM_ENTRIES and len(adv_10k_plus_1) == tm.MAX_TM_ENTRIES + 1
+    adv_res_10k = tm.TranslationMemory._dispatch_few_shot_single(adv_10k, budget_query)
+    adv_res_10k_plus_1 = tm.TranslationMemory._dispatch_few_shot_single(adv_10k_plus_1, budget_query)
+    assert [hit["target"] for hit in adv_res_10k] == ["A" * 400, "D" * 180]
+    assert adv_res_10k_plus_1 == adv_res_10k
 
 
 def test_few_shot_exact_matches_never_truncate_verified_entry_behind_ten_unknowns(tmp_path):
