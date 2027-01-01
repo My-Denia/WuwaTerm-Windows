@@ -22,6 +22,7 @@ import asyncio
 import hashlib
 import json
 import sqlite3
+from unittest.mock import patch
 
 import document_stream as ds
 import httpx
@@ -941,6 +942,26 @@ def test_manager_queries_sqlite_and_keeps_the_edited_row_selected(qapp, memory, 
         dialog.remove_button.click()
         assert memory.entry(match.id) is None and model.rowCount() == 121
         assert not dialog.edit_button.isEnabled()
+    finally:
+        dialog.close()
+
+
+def test_manager_reads_a_page_only_once_after_external_deletions(qapp, memory):
+    for i in range(5):
+        memory.add(f"今汐{i}", f"Jinhsi {i}", "en")
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        with sqlite3.connect(memory.path) as writer:
+            writer.execute("DELETE FROM tm_entries")
+        model = dialog.table.model()
+        assert model.rowCount() == 5
+        with patch.object(memory, "manager_page", wraps=memory.manager_page) as fetch:
+            for row in range(5):
+                for column in range(model.columnCount()):
+                    assert model.index(row, column).data() is None
+            fetch.assert_called_once()
+        dialog.search_edit.setText("今汐")
+        assert model.rowCount() == 0
     finally:
         dialog.close()
 

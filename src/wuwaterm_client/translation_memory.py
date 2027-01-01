@@ -446,14 +446,16 @@ BEGIN
   VALUES (new.id, new.source_text, new.target_text);
 END
 """
-# SQLite's built-in folding suffices for ASCII and uncased CJK. Keep a
-# conservative superset of exceptions in a partial index maintained even by
-# external writers. GLOB uses only built-ins, so older clients can still write.
-_NON_BASIC = "[^ -~\u3000-\u303f\u3400-\u9fff\uff01-\uff20]"
+# SQLite folds ASCII. The other ranges are uncased typography, kana and
+# CJK shared by Python regex and SQLite GLOB. Exclude µ (U+00B5 folds to μ).
+# Only built-ins in the index predicate, so external writers maintain it too.
+_NON_BASIC = (
+    "[^\t\n\r -~\u00a0-\u00b4\u00b6-\u00bf\u00d7\u00f7\u2000-\u206f"
+    "\u3000-\u30ff\u3400-\u9fff\ufe30-\ufe6f\uff01-\uff20\uff3b-\uff40\uff5b-\uff65]"
+)
 _EXTRA_ROWS = f"(source_text GLOB '*{_NON_BASIC}*' OR target_text GLOB '*{_NON_BASIC}*')"
-_EXTRA_INDEX = f"CREATE INDEX IF NOT EXISTS tm_entries_unicode ON tm_entries(id) WHERE {_EXTRA_ROWS}"
+_EXTRA_INDEX = f"CREATE INDEX tm_entries_unicode ON tm_entries(id) WHERE {_EXTRA_ROWS}"
 _FTS_TRIGGER_NAMES: Final = {"tm_entries_ai", "tm_entries_ad", "tm_entries_au"}
-_FTS_INDEX_NAMES: Final = {"tm_entries_dir_updated", "tm_entries_updated", "tm_entries_unicode"}
 
 
 def _fts_quote(token: str) -> str:
@@ -665,8 +667,14 @@ class TranslationMemory:
     def _fts_setup(schema: dict) -> list[str]:
         """Use the same schema snapshot for readiness and transactional repair."""
         statements = []
-        if not _FTS_INDEX_NAMES <= schema["index"].keys():
-            statements.extend((_DIR_UPDATED_INDEX, _UPDATED_INDEX, _EXTRA_INDEX))
+        indexes = schema["index"]
+        if not {"tm_entries_dir_updated", "tm_entries_updated"} <= indexes.keys():
+            statements.extend((_DIR_UPDATED_INDEX, _UPDATED_INDEX))
+        # INDEXED BY requires the persisted partial predicate to match the query.
+        if indexes.get("tm_entries_unicode") != _EXTRA_INDEX:
+            if "tm_entries_unicode" in indexes:
+                statements.append("DROP INDEX tm_entries_unicode")
+            statements.append(_EXTRA_INDEX)
         tables = schema["table"]
         rebuild = "tm_fts" not in tables or not _FTS_TRIGGER_NAMES <= schema["trigger"].keys()
         if rebuild:
@@ -818,20 +826,21 @@ class TranslationMemory:
             # An exceptional folded character cannot come from a basic row.
             sql = extra
         else:
-            cjk = re.fullmatch(r"[\u3400-\u9fff]+", needle)
+            # Only ASCII letters in this range can result from a case fold.
+            caseless = not any("a" <= ch <= "z" for ch in needle)
             if len(needle) >= 3:
                 # detail=column cannot prove adjacency or a same-column match.
                 params["expr"] = " AND ".join(map(_fts_quote, _cover_trigrams(needle)))
                 sql = (f"SELECT {columns} FROM tm_fts f CROSS JOIN tm_entries e ON e.id = f.rowid"
-                       f" WHERE tm_fts MATCH :expr AND {where}{literal if cjk else folded}")
+                       f" WHERE tm_fts MATCH :expr AND {where}{literal if caseless else folded}")
             else:
                 # Short substrings have no trigrams. For a full result set,
                 # read the table sequentially instead of probing by date.
                 scan = " NOT INDEXED" if not direction and limit is None else ""
                 params["pattern"] = f"%{_escape_like(needle)}%"
                 like = "(source_text LIKE :pattern ESCAPE '!' OR target_text LIKE :pattern ESCAPE '!')"
-                sql = f"{base}{scan} WHERE {where}{literal if cjk else like}"
-            if not cjk:
+                sql = f"{base}{scan} WHERE {where}{literal if caseless else like}"
+            if not caseless:
                 sql += f" UNION {extra}"
         sql += " ORDER BY updated_at DESC, id DESC"
         if limit is not None:

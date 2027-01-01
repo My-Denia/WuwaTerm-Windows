@@ -116,8 +116,10 @@ class _MemoryTable(QAbstractTableModel):
         entry_id = self.ids[row]
         if entry_id not in self.page:
             start = max(0, row - 32)
-            self.page = self.memory.manager_page(self.ids[start:start + 96])
-        entry = self.page.get(entry_id)
+            window = self.ids[start:start + 96]
+            fetched = self.memory.manager_page(window)
+            self.page = {eid: fetched.get(eid) for eid in window}
+        entry = self.page[entry_id]
         if entry is None:  # Deleted by another writer since the last filter change.
             return None
         return (entry["source_text"], entry["target_text"], direction_label(entry["direction"]),

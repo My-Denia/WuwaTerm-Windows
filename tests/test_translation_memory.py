@@ -1445,6 +1445,31 @@ def test_concordance_fts5_cross_join_unicode_short_queries_and_false_positive_fi
         assert [e.target_text for e in store.entries(query=query)] == ["special syntax target"]
 
 
+def test_concordance_keeps_uncased_typography_out_of_unicode_fallback(store):
+    text = "“共鸣解放：”……——‘’·×÷～かなカナ\n下一行"
+    entry = store.add(text, "“Black Shores” — it’s open…", "en")
+    # An older partial predicate cannot serve the new INDEXED BY query.
+    with sqlite3.connect(store.path) as db:
+        db.execute("DROP INDEX tm_entries_unicode")
+        db.execute("CREATE INDEX tm_entries_unicode ON tm_entries(id) WHERE source_text GLOB '*[^ -~]*'")
+    store = tm.TranslationMemory(store.path)
+    with sqlite3.connect(store.path) as db:
+        definition = db.execute("SELECT sql FROM sqlite_master WHERE name='tm_entries_unicode'").fetchone()[0]
+        predicate = definition.split(" WHERE ", 1)[1]
+        assert not db.execute(f"SELECT id FROM tm_entries INDEXED BY tm_entries_unicode WHERE {predicate}").fetchall()
+    with _trace_sql("FROM tm_fts f") as statements:
+        for query in ("共鸣解放：", "”……——", "かなカナ\n下"):
+            assert list(store.manager_ids(query, None)[0]) == [entry.id]
+    assert len(statements) == 3
+    assert all("tm_fts MATCH" in sql and "instr(" in sql and "UNION" not in sql for sql in statements)
+
+
+def test_concordance_non_ascii_folding_still_finds_exceptional_rows(store):
+    for source, query in (("µ", "μ"), ("Café", "CAFÉ"), ("İstanbul", "i\u0307stanbul"), ("ſong", "SONG")):
+        entry = store.add(source, "译文", "en")
+        assert list(store.manager_ids(query, None)[0]) == [entry.id]
+
+
 def test_concordance_special_unicode_casefold_expansions_and_limit_ordering(tmp_path):
     """Unicode full casefold expansions (ß->ss, ﬁ->fi, K->k) and non-ASCII cased
     scripts (e.g. Georgian Ა/ა) must match in both long and short queries, and
