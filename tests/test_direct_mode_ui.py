@@ -10,46 +10,48 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-import httpx
 import document_stream as ds
+import httpx
 import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QDialog, QLineEdit  # noqa: E402
+from PySide6.QtTest import QSignalSpy
+from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLineEdit, QPushButton
 
-from wuwaterm_client import credentials, managed_client, strings  # noqa: E402
-from wuwaterm_client.api import ApiClient, MetaResult, TermMatch, TermsResult  # noqa: E402
-from wuwaterm_client.config import (  # noqa: E402
+from wuwaterm_client import credentials, managed_client, strings
+from wuwaterm_client.api import ApiClient, MetaResult, TermMatch, TermsResult
+from wuwaterm_client.config import (
     MODE_DIRECT,
     MODE_REMOTE,
     ClientConfig,
     config_path,
 )
-from wuwaterm_client.errors import (  # noqa: E402
+from wuwaterm_client.core_manager import CoreDataStatus, CoreManagerError
+from wuwaterm_client.errors import (
     ERROR_CORE_DISCONNECTED,
     ERROR_CORE_START_FAILED,
     ClientError,
 )
 from wuwaterm_client.managed_client import ManagedClient, ManagedDictionary
-from wuwaterm_client.core_manager import CoreDataStatus, CoreManagerError
-from wuwaterm_client.services.dictionary_bootstrap import (  # noqa: E402
+from wuwaterm_client.services.dictionary_bootstrap import (
     STATE_ERROR,
     STATE_READY,
     DictionarySnapshot,
 )
-from wuwaterm_client.ui import main_window as main_window_module  # noqa: E402
-from wuwaterm_client.ui.first_run_dialog import (  # noqa: E402
+from wuwaterm_client.ui import main_window as main_window_module
+from wuwaterm_client.ui.first_run_dialog import (
     FirstRunDialog,
     LlmTestOutcome,
     describe_dictionary_snapshot,
 )
-from wuwaterm_client.ui.main_window import MainWindow  # noqa: E402
-from wuwaterm_client.ui.settings_dialog import SettingsDialog  # noqa: E402
+from wuwaterm_client.ui.main_window import MainWindow
+from wuwaterm_client.ui.settings_dialog import SettingsDialog
 
 
 @pytest.fixture()
-def memory_vault(managed_core, monkeypatch: pytest.MonkeyPatch) -> dict[tuple[str, str], str]:
+def memory_vault(managed_core, tmp_path, monkeypatch: pytest.MonkeyPatch) -> dict[tuple[str, str], str]:
+    monkeypatch.setattr("wuwaterm_client.config.app_data_dir", lambda: tmp_path)
     vault: dict[tuple[str, str], str] = {}
     monkeypatch.setattr(
         credentials.keyring,
@@ -210,38 +212,17 @@ def test_cancelling_one_waiter_keeps_shared_update_alive(tmp_path, managed_core)
 def test_direct_onboarding_stores_key_in_isolated_slot_not_config_json(
     qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
 ) -> None:
-    from wuwaterm_client import config as config_module
 
-    monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
     bootstrap = _make_bootstrap(tmp_path)
     asyncio.run(bootstrap.update())
 
-    class _DirectWizardStub:
-        def __init__(self, *args, **kwargs) -> None:
-            pass
+    def configure(dialog):
+        dialog.model_toggle.click()
+        dialog.llm_api_key_edit.setText("sk-direct-isolated-secret")
+        dialog.continue_button.click()
+        return dialog.result()
 
-        def exec(self) -> int:
-            return int(QDialog.DialogCode.Accepted)
-
-        def selected_mode(self) -> str:
-            return MODE_DIRECT
-
-        def llm_provider_preset(self) -> str:
-            return "deepseek"
-
-        def llm_base_url(self) -> str:
-            return "https://api.deepseek.com/v1"
-
-        def llm_model(self) -> str:
-            return "deepseek-chat"
-
-        def llm_api_key(self) -> str:
-            return "sk-direct-isolated-secret"
-
-        def uses_existing_llm_api_key(self) -> bool:
-            return False
-
-    monkeypatch.setattr(main_window_module, "FirstRunDialog", _DirectWizardStub)
+    monkeypatch.setattr(FirstRunDialog, "exec", configure)
 
     window = MainWindow(ClientConfig(mode=MODE_DIRECT), dictionary_bootstrap=bootstrap)
     try:
@@ -261,6 +242,10 @@ def test_direct_onboarding_stores_key_in_isolated_slot_not_config_json(
         window.close()
 
 
+def accept_settings(dialog):
+    dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok).click()
+
+
 def test_settings_dialog_edits_direct_llm_and_imports_terms_db_readonly(
     qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
 ) -> None:
@@ -278,10 +263,8 @@ def test_settings_dialog_edits_direct_llm_and_imports_terms_db_readonly(
         ClientConfig(mode=MODE_DIRECT),
         dictionary_bootstrap=bootstrap,
     )
-    changed_keys: list[str] = []
-    dict_signals: list[bool] = []
-    dialog.llmCredentialChanged.connect(changed_keys.append)
-    dialog.dictionaryChanged.connect(lambda: dict_signals.append(True))
+    changed_keys = QSignalSpy(dialog.llmCredentialChanged)
+    dictionary_changed = QSignalSpy(dialog.dictionaryChanged)
 
     # Import external terms.db without modifying the source file.
     async def import_and_count():
@@ -290,7 +273,7 @@ def test_settings_dialog_edits_direct_llm_and_imports_terms_db_readonly(
         await dialog._term_count_task
 
     asyncio.run(import_and_count())
-    assert dict_signals == [True]
+    assert dictionary_changed.count() == 1
     assert external.read_bytes() == b"original-readonly-db"
     assert bootstrap.snapshot().revision == revision
     assert dialog.dictionary_revision_value.text() == revision[:16]
@@ -302,10 +285,10 @@ def test_settings_dialog_edits_direct_llm_and_imports_terms_db_readonly(
     assert dialog.result_config().llm_model is None
     assert dialog.llm_base_url_edit.isHidden()
     dialog.llm_api_key_edit.setText("sk-settings-key")
-    dialog._on_accepted()
+    accept_settings(dialog)
 
     assert dialog.result() == QDialog.DialogCode.Accepted
-    assert changed_keys == ["https://api.deepseek.com"]
+    assert changed_keys.count() == 1 and changed_keys.at(0) == ["https://api.deepseek.com"]
     assert memory_vault[(credentials.SERVICE_NAME, "llm-api-key@https://api.deepseek.com")] == "sk-settings-key"
     result = dialog.result_config()
     assert result.mode == MODE_DIRECT
@@ -324,7 +307,7 @@ def test_browsing_presets_reads_selected_key_without_activating_a_model(qapp, me
         assert dialog.forget_llm_key_button.isEnabled()
         dialog.llm_api_key_edit.setText("discarded")
         dialog.llm_api_key_edit.clear()
-        dialog._on_accepted()
+        accept_settings(dialog)
         result = dialog.result_config()
         assert result.llm_base_url is None and result.llm_model is None
         assert result.llm_provider_preset == ClientConfig().llm_provider_preset
@@ -342,11 +325,11 @@ def test_model_endpoint_override_uses_only_the_selected_provider_defaults(qapp, 
             dialog.address_toggle.click()
         dialog.llm_base_url_edit.setText("https://relay.example.invalid/v1")
         dialog.llm_api_key_edit.setText("fixture")
-        dialog._on_accepted()
+        accept_settings(dialog)
         if provider == "custom":
             assert dialog.llm_model_error.is_showing() and not memory_vault
             dialog.llm_model_edit.setText(model)
-            dialog._on_accepted()
+            accept_settings(dialog)
         assert dialog.result() == QDialog.DialogCode.Accepted
         result = dialog.result_config()
         assert result.llm_model == model and result.llm_base_url == "https://relay.example.invalid/v1"
@@ -358,23 +341,11 @@ def test_model_endpoint_override_uses_only_the_selected_provider_defaults(qapp, 
 def test_hot_switch_between_direct_and_remote_closes_old_client_and_clears_all_four_views(
     qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
 ) -> None:
-    from wuwaterm_client import config as config_module
 
-    monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
     bootstrap = _make_bootstrap(tmp_path)
     asyncio.run(bootstrap.update())
     credentials.store_token("wtd1.remote.secret", origin="https://core.example.invalid")
     credentials.store_llm_api_key("sk-direct-secret", origin="https://api.deepseek.com")
-
-    class _PendingTask:
-        def __init__(self) -> None:
-            self.cancelled = False
-
-        def done(self) -> bool:
-            return False
-
-        def cancel(self) -> None:
-            self.cancelled = True
 
     async def scenario() -> None:
         initial = ClientConfig(
@@ -397,7 +368,7 @@ def test_hot_switch_between_direct_and_remote_closes_old_client_and_clears_all_f
             old_remote.aclose = track_remote_close  # type: ignore[method-assign]
 
             # Populate stale remote state and pending tasks across views.
-            tasks = [_PendingTask() for _ in range(3)]
+            tasks = [Mock(done=Mock(return_value=False)) for _ in range(3)]
             window.manuscript_view._controller.translator.translate_task, window.terms_view._task, window.status_view._task = tasks
             window.manuscript_view.target_edit.insertPlainText("Remote Answer")
             window.manuscript_view._controller.edits.mark_saved()
@@ -423,6 +394,8 @@ def test_hot_switch_between_direct_and_remote_closes_old_client_and_clears_all_f
                     request_id="req-remote-1",
                 )
             )
+            assert window.terms_view.table.model().rowCount() == 2
+            assert "0.22.0" in window.status_view.service_version_value.text()
             window.manuscript_view.set_capabilities(frozenset({"semantic-review-v1"}))
             assert window._meta is not None
 
@@ -430,7 +403,8 @@ def test_hot_switch_between_direct_and_remote_closes_old_client_and_clears_all_f
             assert window.switch_mode(MODE_DIRECT) is True
             await window.drain_closing_clients()
 
-            assert [t.cancelled for t in tasks] == [True, True, True]
+            for task in tasks:
+                task.cancel.assert_called_once()
             assert closed_clients == [old_remote]
             assert isinstance(window.api_client, ManagedClient)
             new_local = window.api_client
@@ -517,7 +491,6 @@ def test_dictionary_guidance_only_attributes_explicit_network_errors_to_connecti
 
 
 def test_cancelled_update_keeps_the_active_dictionary_status(qapp, tmp_path, memory_vault):
-    from dataclasses import replace
 
     feed = _make_bootstrap(tmp_path)
     feed.publish(_READY)
@@ -538,8 +511,8 @@ def test_cancelled_update_keeps_the_active_dictionary_status(qapp, tmp_path, mem
 
 
 def test_dictionary_feedback_visible_next_to_actions(qapp, tmp_path, managed_core, memory_vault, preserve_theme, monkeypatch):
-    from dataclasses import replace
     from PySide6.QtWidgets import QFileDialog
+
     from wuwaterm_client import theme
     from wuwaterm_client.core_manager import CoreManagerError
 
@@ -547,7 +520,7 @@ def test_dictionary_feedback_visible_next_to_actions(qapp, tmp_path, managed_cor
     feed = _make_bootstrap(tmp_path)
     dialog = SettingsDialog(ClientConfig(), dictionary_bootstrap=feed)
     try:
-        dialog._select_category(3)
+        dialog.category_buttons[3].click()
         dialog.show()
         qapp.processEvents()
         dialog.resize(600, 420)
@@ -633,7 +606,7 @@ def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_updat
     qapp, tmp_path, monkeypatch, managed_core, memory_vault, preserve_theme
 ):
     from PySide6.QtCore import QPoint, Qt
-    from PySide6.QtWidgets import QPushButton
+
     from wuwaterm_client import core_updates, theme
 
     theme.apply_theme(qapp, "light")
@@ -642,7 +615,6 @@ def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_updat
     monkeypatch.setattr(core_updates, "session_runtime", lambda: runtime)
     feed = ManagedDictionary(data_dir=tmp_path)
     window = MainWindow(ClientConfig(), dictionary_bootstrap=feed)
-    from dataclasses import replace
 
     busy = CoreDataStatus(STATE_ERROR, "old", True, True, False,
                           source_game_version="3.8.0", pinned_commit="b" * 40,
@@ -659,12 +631,13 @@ def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_updat
     dialog = window._new_settings_dialog()
     try:
         assert window._dictionary_facts()[0] == strings.STATUS_BAR_LOCAL_DICT_READY
-        dialog._select_category(3)
+        dialog.category_buttons[3].click()
         dialog.show()
         qapp.processEvents()
         dialog.resize(600, 420)
         for index in (3, 0, 1, 2, 3):
-            dialog._select_category(index)
+            dialog.category_buttons[index].click()
+            assert dialog.category_stack.currentIndex() == index
             qapp.processEvents()
             area = dialog.scroll_area
             assert area.horizontalScrollBar().maximum() == 0, (
@@ -690,6 +663,7 @@ def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_updat
         # Disabling a focused action must not tab into the mirror field
         # and scroll the retry controls out of the viewport.
         from PySide6.QtWidgets import QFileDialog
+
         from wuwaterm_client.services.dictionary_bootstrap import DictionaryImportError
 
         monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: ("", ""))
@@ -717,9 +691,8 @@ def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_updat
         dialog.mirror_prefix_edit.clear()
 
         async def resume():
-            from wuwaterm.constants import get_source_profile
-
             import httpx
+            from wuwaterm.constants import get_source_profile
 
             def activate():
                 qapp.applicationStateChanged.emit(Qt.ApplicationState.ApplicationActive)
@@ -857,6 +830,7 @@ def test_cross_origin_url_or_provider_change_clears_pending_api_key_in_both_dial
 def test_default_llm_connection_tester_validates_models_list_honestly(monkeypatch) -> None:
     """GET /models must distinguish confirmed model, missing model, and non-standard schema."""
     import httpx
+
     from wuwaterm_client.ui.error_presentation import SEVERITY_INFO, SEVERITY_WARN
     from wuwaterm_client.ui.first_run_dialog import _default_test_llm_connection
 
@@ -935,64 +909,78 @@ def test_default_llm_connection_tester_validates_models_list_honestly(monkeypatc
     asyncio.run(probe_proxy())
 
 
+def banner_button(banner, text):
+    button, = [button for button in banner.findChildren(QPushButton) if button.text() == text]
+    return button
+
+
+@pytest.mark.parametrize("supplementary", [False, True], ids=["new-pin", "same-pin"])
 def test_active_dictionary_update_uses_running_core_pin_and_one_click(
-    qapp, tmp_path, monkeypatch, managed_core, memory_vault
+    qapp, tmp_path, monkeypatch, managed_core, memory_vault, supplementary
 ):
-    from dataclasses import replace
-
-    from PySide6.QtWidgets import QPushButton
-
     from wuwaterm_client import core_updates
 
+    commit = "a" * 40
     runtime = core_updates.RuntimeChoice(tmp_path / "wuwaterm-core.exe", "1.0.0", "selected")
     (tmp_path / "core-manifest.json").write_text(json.dumps({
         "version": runtime.version, "platform": "windows-x64", "entrypoint": runtime.executable.name,
-        "api_protocol": {}, "data_contract": {"game_version": "4.0.0", "data_commit": "a" * 40},
+        "api_protocol": {}, "data_contract": {"game_version": "4.0.0", "data_commit": commit},
     }), encoding="utf-8")
     monkeypatch.setattr(core_updates, "session_runtime", lambda: runtime)
     feed = ManagedDictionary(data_dir=tmp_path)
     window = MainWindow(ClientConfig(), dictionary_bootstrap=feed)
-    old = replace(_READY, source_game_version="3.8.0", pinned_commit="b" * 40)
-    managed_core.data_status = old
+    banner = window.global_banner
+    current = replace(_READY, source_game_version="4.0.0", pinned_commit=commit)
     try:
-        feed.publish(old)
-        assert "4.0.0" in window.global_banner.message_text
+        if supplementary:
+            # Older Core versions omit data_current at the same commit.
+            feed.publish(replace(current, data_current=None))
+            assert not banner.is_showing()
+            stale = replace(current, data_current=False)
+            managed_core.data_status = stale
+            feed.publish(stale)
+            assert "官方词库有补充内容" in banner.message_text
+            assert "更新期间仍可查词" in banner.message_text
+            current = replace(current, data_current=True)
+        else:
+            stale = replace(_READY, source_game_version="3.8.0", pinned_commit="b" * 40)
+            managed_core.data_status = stale
+            feed.publish(stale)
+            assert "4.0.0" in banner.message_text
+            banner.show_message("其他消息", "info")
+            banner_button(banner, strings.ACTION_DISMISS).click()
+            feed.publish(stale)
+            assert "4.0.0" in banner.message_text
+            banner_button(banner, strings.ACTION_DISMISS).click()
+            feed.publish(stale)
+            assert not banner.is_showing()
+            feed.publish(replace(stale, state=STATE_ERROR))
+            assert "更新失败" in banner.message_text
+            assert banner.message_text == describe_dictionary_snapshot(feed.snapshot())
         managed_core.request_dictionary_update.assert_not_called()
-        banner = window.global_banner
-        banner.show_message("其他消息", "info")
-        banner._close_button.click()
-        feed.publish(old)
-        assert "4.0.0" in banner.message_text
-        banner._close_button.click()
-        feed.publish(old)
-        assert not banner.is_showing()
-        feed.publish(replace(old, state=STATE_ERROR))
-        assert "更新失败" in banner.message_text
-        assert banner.message_text == describe_dictionary_snapshot(feed.snapshot())
 
         async def settle(*, on_status):
-            downloading = replace(old, state="downloading", updating=True)
-            on_status(downloading)
-            assert "正在更新" in banner.message_text
+            on_status(replace(stale, state="downloading", updating=True))
+            assert ("正在补充官方词库内容" if supplementary else "正在更新") in banner.message_text
             assert window.terms_view.search_button.isEnabled()
-            on_status(replace(old, source_game_version="4.0.0", pinned_commit="a" * 40))
+            on_status(current)
 
         async def update():
-            managed_core.wait_until_data_settles = settle
-            button = next(b for b in window.global_banner.findChildren(QPushButton)
-                          if b.text() == strings.SETTINGS_DICTIONARY_UPDATE_BUTTON)
-            button.click()
+            managed_core.wait_until_data_settles = AsyncMock(side_effect=settle)
+            banner_button(banner, strings.SETTINGS_DICTIONARY_UPDATE_BUTTON).click()
             await window._bootstrap_task
+            managed_core.wait_until_data_settles.assert_awaited_once()
 
         asyncio.run(update())
         managed_core.request_dictionary_update.assert_awaited_once_with(
             force=False, base_url_prefix=None, protected_revisions=None
         )
-        assert not window.global_banner.is_showing()
-        feed.publish(replace(old, source_game_version="4.0.0"))
-        assert "4.0.0" in window.global_banner.message_text
-        feed.publish(replace(old, source_game_version="4.1.0"))
-        assert not window.global_banner.is_showing()
+        assert not banner.is_showing()
+        if not supplementary:
+            feed.publish(replace(stale, source_game_version="4.0.0"))
+            assert "4.0.0" in banner.message_text
+            feed.publish(replace(stale, source_game_version="4.1.0"))
+            assert not banner.is_showing()
     finally:
         window.close()
 
@@ -1010,63 +998,8 @@ def test_an_automatic_core_fallback_is_announced_until_dismissed(
     try:
         feed.publish(_READY)
         assert window.global_banner.message_text == "1.2.3 启动失败，已自动回退到内置 Core。"
-        window.global_banner._close_button.click()
+        banner_button(window.global_banner, strings.ACTION_DISMISS).click()
         feed.publish(replace(_READY, revision="c" * 64))
-        assert not window.global_banner.is_showing()
-    finally:
-        window.close()
-
-
-def test_same_commit_supplementary_data_update_banner_requires_click_and_keeps_lookup(
-    managed_core, qapp, tmp_path: Path, monkeypatch, memory_vault
-) -> None:
-    """Core 0.41.0 reporting data_current=False at the same pinned_commit prompts
-    with a click-to-update banner; older Cores omitting data_current do not prompt."""
-    from PySide6.QtWidgets import QPushButton
-
-    from wuwaterm_client import core_updates
-
-    commit = "a" * 40
-    runtime = core_updates.RuntimeChoice(tmp_path / "wuwaterm-core.exe", "1.0.0", "selected")
-    (tmp_path / "core-manifest.json").write_text(json.dumps({
-        "version": runtime.version, "platform": "windows-x64", "entrypoint": runtime.executable.name,
-        "api_protocol": {}, "data_contract": {"game_version": "4.0.0", "data_commit": commit},
-    }), encoding="utf-8")
-    monkeypatch.setattr(core_updates, "session_runtime", lambda: runtime)
-    feed = ManagedDictionary(data_dir=tmp_path)
-    window = MainWindow(ClientConfig(), dictionary_bootstrap=feed)
-    same_commit_old_core = replace(_READY, source_game_version="4.0.0", pinned_commit=commit, data_current=None)
-    stale = replace(same_commit_old_core, data_current=False)
-    managed_core.data_status = stale
-    try:
-        # Older Core omitting data_current: no banner at the same pinned_commit.
-        feed.publish(same_commit_old_core)
-        assert not window.global_banner.is_showing()
-
-        # Core 0.41.0 reporting data_current=False: prompt without silent download.
-        feed.publish(stale)
-        assert "官方词库有补充内容" in window.global_banner.message_text
-        assert "更新期间仍可查词" in window.global_banner.message_text
-        managed_core.request_dictionary_update.assert_not_called()
-
-        async def settle(*, on_status):
-            downloading = replace(stale, state="downloading", updating=True)
-            on_status(downloading)
-            assert "正在补充官方词库内容" in window.global_banner.message_text
-            assert window.terms_view.search_button.isEnabled()
-            on_status(replace(stale, data_current=True))
-
-        async def update():
-            managed_core.wait_until_data_settles = settle
-            button = next(b for b in window.global_banner.findChildren(QPushButton)
-                          if b.text() == strings.SETTINGS_DICTIONARY_UPDATE_BUTTON)
-            button.click()
-            await window._bootstrap_task
-
-        asyncio.run(update())
-        managed_core.request_dictionary_update.assert_awaited_once_with(
-            force=False, base_url_prefix=None, protected_revisions=None
-        )
         assert not window.global_banner.is_showing()
     finally:
         window.close()
@@ -1077,7 +1010,6 @@ def test_direct_mode_missing_dictionary_guides_to_local_dictionary_and_refreshes
     qapp, tmp_path: Path, memory_vault
 ) -> None:
     """Missing local dictionary in direct mode must guide to local dictionary, not server URL."""
-    from PySide6.QtWidgets import QPushButton
 
     bootstrap = _make_bootstrap(tmp_path)
     window = MainWindow(ClientConfig(mode=MODE_DIRECT), dictionary_bootstrap=bootstrap)
@@ -1180,9 +1112,7 @@ def test_first_run_dialog_allows_local_only_entry_mirror_prefix_and_offline_impo
     qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
 ) -> None:
     """Direct onboarding allows entering without API key, importing DB, and setting a mirror."""
-    from wuwaterm_client import config as config_module
 
-    monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
     bootstrap = ManagedDictionary(data_dir=tmp_path)
     dialog = FirstRunDialog(dictionary_bootstrap=bootstrap)
     try:
@@ -1230,33 +1160,20 @@ def test_local_only_onboarding_persists_mirror_and_guides_gentle_settings_on_llm
     qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
 ) -> None:
     """Entering local-only persists config/mirror and surfaces gentle Settings hints on LLM calls."""
-    from PySide6.QtWidgets import QPushButton
 
-    from wuwaterm_client import config as config_module
     from wuwaterm_client.errors import ERROR_LLM_UNAVAILABLE, ClientError
     from wuwaterm_client.ui.error_presentation import SEVERITY_WARN
 
-    monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
     bootstrap = _make_bootstrap(tmp_path)
     asyncio.run(bootstrap.update())
 
-    class _LocalOnlyWizardStub:
-        def __init__(self, *args, **kwargs) -> None:
-            pass
+    def configure(dialog):
+        dialog.mirror_toggle_button.click()
+        dialog.mirror_prefix_edit.setText("https://mirror.example.invalid/WutheringData")
+        dialog.local_only_button.click()
+        return dialog.result()
 
-        def exec(self) -> int:
-            return int(QDialog.DialogCode.Accepted)
-
-        def selected_mode(self) -> str:
-            return MODE_DIRECT
-
-        def accepted_without_llm(self) -> bool:
-            return True
-
-        def dictionary_mirror_prefix(self) -> str | None:
-            return "https://mirror.example.invalid/WutheringData"
-
-    monkeypatch.setattr(main_window_module, "FirstRunDialog", _LocalOnlyWizardStub)
+    monkeypatch.setattr(FirstRunDialog, "exec", configure)
 
     window = MainWindow(ClientConfig(mode=MODE_DIRECT), dictionary_bootstrap=bootstrap)
     try:
@@ -1301,6 +1218,7 @@ def test_local_only_onboarding_persists_mirror_and_guides_gentle_settings_on_llm
         assert window.manuscript_view._payload["source"] == "这是一段需要模型翻译的句子。"
         runner = window.manuscript_view._controller.translator
         from wuwaterm.segmentation import segment_text
+
         from wuwaterm_client.services.translation_runner import Translation
 
         pieces = segment_text("这是一段需要模型翻译的句子。")
@@ -1335,9 +1253,7 @@ def test_settings_dialog_views_edits_validates_and_clears_dictionary_mirror_pref
     qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
 ) -> None:
     """Settings mirror trial never leaks into service state; MainWindow syncs confirmed config."""
-    from wuwaterm_client import config as config_module
 
-    monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
     seen_prefixes: list[str | None] = []
 
     def record(**kwargs):
@@ -1353,12 +1269,12 @@ def test_settings_dialog_views_edits_validates_and_clears_dictionary_mirror_pref
     trial_dialog = SettingsDialog(empty_cfg, dictionary_bootstrap=bootstrap)
     try:
         trial_dialog.mirror_prefix_edit.setText("https://trial.example.invalid/WutheringData/")
-        trial_dialog._on_update_dictionary_clicked(force=False)
+        trial_dialog.update_dictionary_button.click()
         assert seen_prefixes == ["https://trial.example.invalid/WutheringData"]
         assert bootstrap.base_url_prefix is None
 
         trial_dialog.mirror_prefix_edit.clear()
-        trial_dialog._on_accepted()
+        accept_settings(trial_dialog)
         assert trial_dialog.result() == QDialog.DialogCode.Accepted
         saved_cfg = trial_dialog.result_config()
         assert saved_cfg.dictionary_mirror_prefix is None
@@ -1390,7 +1306,7 @@ def test_settings_dialog_views_edits_validates_and_clears_dictionary_mirror_pref
 
         # Invalid mirror prefix is refused on accept and focuses page 3.
         dialog.mirror_prefix_edit.setText("http://bad.example.invalid/data")
-        dialog._on_accepted()
+        accept_settings(dialog)
         assert dialog.result() != QDialog.DialogCode.Accepted
         assert dialog.category_stack.currentIndex() == 3
         assert dialog.mirror_prefix_error.is_showing() is True
@@ -1398,13 +1314,13 @@ def test_settings_dialog_views_edits_validates_and_clears_dictionary_mirror_pref
         # Updating dictionary uses the newly edited valid mirror prefix for that run
         # without mutating bootstrap's confirmed default.
         dialog.mirror_prefix_edit.setText("https://custom.example.invalid/WutheringData/")
-        dialog._on_update_dictionary_clicked(force=True)
+        dialog.rebuild_dictionary_button.click()
         assert seen_prefixes[-1] == "https://custom.example.invalid/WutheringData"
         assert bootstrap.base_url_prefix == "https://initial.example.invalid/data"
 
         # Clearing the field persists None in result_config().
         dialog.mirror_prefix_edit.clear()
-        dialog._on_accepted()
+        accept_settings(dialog)
         assert dialog.result() == QDialog.DialogCode.Accepted
         assert dialog.result_config().dictionary_mirror_prefix is None
     finally:
@@ -1425,7 +1341,9 @@ def test_first_run_dialog_disables_both_continue_actions_during_async_offline_im
         import_entered.set()
         release_import.wait(timeout=5.0)
         if should_fail:
-            from wuwaterm_client.services.dictionary_bootstrap import DictionaryImportError
+            from wuwaterm_client.services.dictionary_bootstrap import (
+                DictionaryImportError,
+            )
 
             raise DictionaryImportError("corrupt offline db")
         return SimpleNamespace(revision=revision, source_game_version="3.9.0")
@@ -1502,9 +1420,7 @@ def test_workbench_memory_toggle_is_the_persisted_authorization(
     qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
 ) -> None:
     """One authority: workbench toggle writes config; Settings starts from it."""
-    from wuwaterm_client import config as config_module
 
-    monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
     bootstrap = _make_bootstrap(tmp_path)
     window = MainWindow(
         ClientConfig(mode=MODE_DIRECT, send_user_memory_references=True),
@@ -1519,20 +1435,27 @@ def test_workbench_memory_toggle_is_the_persisted_authorization(
     assert ClientConfig.load(tmp_path).send_user_memory_references is False
 
     # A later Settings visit (saving unrelated fields) must not resurrect it.
-    dialog = SettingsDialog(window.config, window)
-    assert dialog.memory_send_check.isChecked() is False
-    window._apply_settings(dialog.result_config())
+    def save(dialog):
+        assert not dialog.memory_send_check.isChecked()
+        accept_settings(dialog)
+        return dialog.result()
+
+    accepted = Mock(side_effect=save)
+    monkeypatch.setattr(SettingsDialog, "exec", lambda dialog: accepted(dialog))
+    window.settings_button.click()
+    accepted.assert_called_once()
+    assert accepted.call_args.args[0].result() == QDialog.DialogCode.Accepted
     assert window.config.send_user_memory_references is False
     assert bar.send_user_memory_references() is False
+    assert ClientConfig.load(tmp_path).send_user_memory_references is False
+    window.close()
 
 
 def test_managed_model_save_refreshes_status_only_after_core_settles(qapp, tmp_path, monkeypatch):
-    from dataclasses import replace
     from unittest.mock import AsyncMock, Mock
 
     from wuwaterm_client.core_manager import CoreDataStatus
     from wuwaterm_client.errors import ERROR_LLM_UNAVAILABLE, ClientError
-    from wuwaterm_client.managed_client import ManagedDictionary
 
     bootstrap = ManagedDictionary(data_dir=tmp_path)
     window = MainWindow(ClientConfig(mode=MODE_DIRECT), dictionary_bootstrap=bootstrap)
@@ -1741,7 +1664,6 @@ def test_core_install_survives_settings_close_without_switching_the_running_core
     from PySide6.QtWidgets import QWidget
 
     from wuwaterm_client import core_updates
-    from wuwaterm_client.managed_client import ManagedDictionary
 
     choice = core_updates.RuntimeChoice(None, "1.1.0", "selected")
     monkeypatch.setattr(core_updates, "session_runtime", lambda: choice)
@@ -1818,7 +1740,6 @@ def test_core_restore_is_offered_for_a_pending_only_choice(
     from PySide6.QtWidgets import QWidget
 
     from wuwaterm_client import core_updates
-    from wuwaterm_client.managed_client import ManagedDictionary
 
     install = tmp_path / "install"
     runtime = tmp_path / "core-versions" / "1.2.0"
@@ -1985,7 +1906,6 @@ def test_a_user_request_restarts_an_exited_core_once_and_background_reads_do_not
 
 
 def test_status_refresh_is_not_offered_while_the_core_is_down(qapp, tmp_path, managed_core):
-    from PySide6.QtWidgets import QPushButton
 
     feed = _make_bootstrap(tmp_path)
     window = MainWindow(ClientConfig(), dictionary_bootstrap=feed)

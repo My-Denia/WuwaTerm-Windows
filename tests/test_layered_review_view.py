@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import httpx
 import pytest
+from manuscript_ui import save_manuscript_as, wait_for_review
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QApplication
 from test_manuscript_semantic import issue, semantic_report, visible_issues
@@ -23,7 +24,7 @@ from test_manuscript_semantic import issue, semantic_report, visible_issues
 from wuwaterm_client import markdown_report as mdr
 from wuwaterm_client import segmentation, strings, theme
 from wuwaterm_client.api import ApiClient
-from wuwaterm_client.manuscript import empty_workfile
+from wuwaterm_client.manuscript import empty_workfile, load_workfile
 from wuwaterm_client.ui import review_states
 from wuwaterm_client.ui.manuscript_view import TRACK_SEMANTIC, ManuscriptView
 
@@ -106,16 +107,17 @@ def make_view(server: Server, source: str, target: str) -> ManuscriptView:
     return view
 
 
-async def settle(view: ManuscriptView) -> None:
-    controller = view._controller
-    for _ in range(200):
-        tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task, view._controller.translator.translate_task, controller.reviews.structure_task)
-                 if t is not None and not t.done()]
-        if not tasks:
-            await asyncio.sleep(0)
-            return
-        await asyncio.wait(tasks)
-    raise AssertionError("tasks did not settle")
+async def review(view):
+    view.review_button.click()
+    await wait_for_review(view)
+
+
+async def check_structure(view):
+    view.layers_card.l1_run_button.click()
+    task = view._controller.reviews.structure_task
+    if task is not None:
+        await asyncio.wait_for(task, timeout=5)
+    await asyncio.sleep(0)
 
 
 NUMBER_SOURCE = "价格是 100 元，她不会出发。"
@@ -131,13 +133,11 @@ def test_layer_one_runs_when_pressed_locates_and_is_never_written(qapp, tmp_path
         assert view.layers_card.l1_run_button.text() == strings.MANUSCRIPT_L1_RUN.format(count=1)
         assert view.layers_card.l1_run_button.isEnabled() and view.layers_card.l1_list.isHidden()
         path = tmp_path / "draft.wuwaterm"
-        view._path = path
-        assert view.save_document()
+        assert save_manuscript_as(view, path)
         before = path.read_text(encoding="utf-8")
         in_memory = copy.deepcopy(view._payload)
         report_before = view.report_markdown()
-        view.layers_card.l1_run_button.click()
-        await settle(view)
+        await check_structure(view)
         assert server.paths() == []
         assert view.layers_card.l1_list.count() == 2
         row = view.layers_card.l1_list.model().index(0, 0)
@@ -148,7 +148,7 @@ def test_layer_one_runs_when_pressed_locates_and_is_never_written(qapp, tmp_path
         view.layers_card.l1_list.setCurrentRow(0)
         assert view.source_edit.textCursor().selectedText() == "100"
         # Never written: not dirty, nothing to undo, the same export, the same bytes on save.
-        assert not view.document_dirty and not view._controller.edits.can_undo()
+        assert not view.document_dirty and not view.undo_button.isEnabled()
         assert view.report_markdown() == report_before
         assert view._payload == in_memory
         assert view.save_document()
@@ -163,7 +163,7 @@ def test_layer_one_runs_when_pressed_locates_and_is_never_written(qapp, tmp_path
         assert view.layers_card.l1_list.count() == 0
         assert strings.MANUSCRIPT_L1_NOT_RUN in view.layers_card.l1_status.text()
         # Undo brings the text back, and the result made for it.
-        view._undo_replace()
+        view.undo_button.click()
         view._refresh_derived()
         assert view.layers_card.l1_list.count() == 2
     asyncio.run(scenario())
@@ -175,8 +175,7 @@ def test_layer_one_reports_missing_local_kernel(qapp, monkeypatch: pytest.Monkey
     async def scenario():
         server = Server(capabilities=())
         view = make_view(server, NUMBER_SOURCE, NUMBER_TARGET)
-        view.layers_card.l1_run_button.click()
-        await settle(view)
+        await check_structure(view)
         assert server.paths() == []
         assert strings.MANUSCRIPT_L1_UNAVAILABLE in view.layers_card.l1_status.text()
         assert not view.layers_card.l1_run_button.isEnabled() and view.layers_card.l1_run_button.isHidden()
@@ -199,9 +198,8 @@ def test_layer_two_folds_low_confidence_and_leaves_out_what_layer_one_shows(qapp
     async def scenario():
         server = Server(capabilities=("semantic-review-v1", STRUCTURE), issues=layered_issues)
         view = make_view(server, NUMBER_SOURCE, NUMBER_TARGET)
-        view._start_review()
-        await settle(view)
-        view._show_track(TRACK_SEMANTIC)
+        await review(view)
+        view.semantic_track_button.click()
         # Before Layer 1: high and medium listed, low folded.
         assert view.semantic_page.semantic_list.count() == 2
         assert view.semantic_page.low_toggle.isVisibleTo(view) and not view.semantic_page.low_toggle.isChecked()
@@ -209,8 +207,7 @@ def test_layer_two_folds_low_confidence_and_leaves_out_what_layer_one_shows(qapp
         assert view.semantic_page.l2_covered.isHidden()
         assert view.semantic_page.l2_note.isVisibleTo(view)
         # Layer 1 finds the missing/unexpected numbers: the quantity issue on it is not raised twice.
-        view.layers_card.l1_run_button.click()
-        await settle(view)
+        await check_structure(view)
         assert view.layers_card.l1_list.count() == 2
         assert [i.issue["confidence"] for i in visible_issues(view)] == ["medium"]
         assert view.semantic_page.l2_covered.text() == strings.MANUSCRIPT_L2_COVERED.format(count=1)
@@ -239,10 +236,8 @@ def test_new_document_clears_hidden_review_counts(qapp, monkeypatch) -> None:
     async def scenario():
         server = Server(capabilities=("semantic-review-v1", STRUCTURE), issues=layered_issues)
         view = make_view(server, NUMBER_SOURCE, NUMBER_TARGET)
-        view._start_review()
-        await settle(view)
-        view.layers_card.l1_run_button.click()
-        await settle(view)
+        await review(view)
+        await check_structure(view)
         assert view.layers_card.l1_list.count() and view.layers_card.l2_overview.text()
         assert view.semantic_track_button.accessibleName() == strings.MANUSCRIPT_TRACK_SEMANTIC.format(count=2)
         monkeypatch.setattr(view, "confirm_discard", lambda: True)
@@ -273,11 +268,9 @@ def test_one_edit_renders_the_layer_two_rows_once(qapp) -> None:
     async def scenario():
         server = Server(capabilities=("semantic-review-v1", STRUCTURE), issues=layered_issues)
         view = make_view(server, source, target)
-        view._start_review()
-        await settle(view)
-        view.layers_card.l1_run_button.click()
-        await settle(view)
-        view._show_track(TRACK_SEMANTIC)
+        await review(view)
+        await check_structure(view)
+        view.semantic_track_button.click()
         # Layer 1 holds a result and Layer 2 a list: the state where the card
         # refreshes the issue rows itself.
         assert view._controller.reviews.structure.results and view._session.issues()
@@ -311,14 +304,15 @@ def test_layer_one_leaves_out_a_low_confidence_issue_while_every_issue_is_folded
     async def scenario():
         server = Server(capabilities=("semantic-review-v1", STRUCTURE), issues=all_low)
         view = make_view(server, NUMBER_SOURCE, NUMBER_TARGET)
-        view._start_review()
-        await settle(view)
-        view._show_track(TRACK_SEMANTIC)
-        assert visible_issues(view) == [] and len(view._session.issues()) == 1
+        await review(view)
+        view.semantic_track_button.click()
+        assert visible_issues(view) == []
+        view.semantic_page.low_toggle.click()
+        assert [ref.issue["confidence"] for ref in visible_issues(view)] == ["low"]
+        view.semantic_page.low_toggle.click()
         assert view.semantic_page.low_toggle.text() == strings.MANUSCRIPT_L2_LOW_SHOW.format(count=1)
         assert view.semantic_track_button.text() == strings.MANUSCRIPT_TRACK_SEMANTIC.format(count=1)
-        view.layers_card.l1_run_button.click()
-        await settle(view)
+        await check_structure(view)
         # The missing number is Layer 1's: the folded issue on it is left out and counted as such.
         assert view.semantic_page.l2_covered.text() == strings.MANUSCRIPT_L2_COVERED.format(count=1)
         assert view.semantic_page.low_toggle.isHidden()
@@ -331,18 +325,24 @@ def test_layer_one_leaves_out_a_low_confidence_issue_while_every_issue_is_folded
     asyncio.run(scenario())
 
 
-def test_new_document_clears_folded_summary_even_when_no_rows_were_listed(qapp):
-    view = make_view(Server(), NUMBER_SOURCE, NUMBER_TARGET)
-    item = issue(NUMBER_SOURCE, NUMBER_TARGET, confidence="low", target_quote="10")
-    pair = view._controller.edits.current_pairs()[0]
-    view._controller.reviews.store_semantic(pair, semantic_report(NUMBER_SOURCE, NUMBER_TARGET, [item]))
-    page = view.semantic_page
-    assert page.semantic_list.count() == 0
-    assert not page.low_toggle.isHidden() and not page.l2_note.isHidden()
-    view._replace_document(empty_workfile())
-    assert page.low_toggle.isHidden() and page.l2_note.isHidden()
-    assert page.handled_toggle.isHidden() and page.l2_covered.isHidden()
-    assert not page.issue_title.text()
+def test_new_document_clears_folded_summary_even_when_no_rows_were_listed(qapp, monkeypatch):
+    def low(source, target):
+        return [issue(source, target, confidence="low", target_quote="10")]
+
+    async def scenario():
+        view = make_view(Server(("semantic-review-v1", STRUCTURE), low), NUMBER_SOURCE, NUMBER_TARGET)
+        await review(view)
+        page = view.semantic_page
+        assert page.semantic_list.count() == 0
+        assert not page.low_toggle.isHidden() and not page.l2_note.isHidden()
+        monkeypatch.setattr(view, "confirm_discard", lambda: True)
+        assert view.new_document()
+        assert page.low_toggle.isHidden() and page.l2_note.isHidden()
+        assert page.handled_toggle.isHidden() and page.l2_covered.isHidden()
+        assert not page.issue_title.text()
+        view.close()
+
+    asyncio.run(scenario())
 
 
 def test_closing_the_window_cancels_a_structure_check_in_flight(
@@ -350,13 +350,7 @@ def test_closing_the_window_cancels_a_structure_check_in_flight(
 ) -> None:
     async def scenario():
         started, gate = hold_native_check()
-        client = ApiClient("https://example.invalid")
-        view = ManuscriptView(client)
-        value = empty_workfile()
-        value.update(source=NUMBER_SOURCE, target=NUMBER_TARGET)
-        view._replace_document(value)
-        view.set_inspector_visible(True)
-        view._refresh_derived()
+        view = make_view(Server(), NUMBER_SOURCE, NUMBER_TARGET)
         controller = view._controller
         view.layers_card.l1_run_button.click()
         await asyncio.wait_for(started.wait(), timeout=2)
@@ -379,13 +373,12 @@ AMBIGUOUS_SOURCE = "椿和今汐在城楼上。椿看着远方。"
 AMBIGUOUS_TARGET = "Camellya and Jinhsi stood on the tower. She looked afar."
 
 
-def test_ambiguous_names_are_folded_after_the_judged_findings_and_not_counted(qapp) -> None:
+def test_ambiguous_names_are_folded_after_the_judged_findings_and_not_counted(qapp, tmp_path) -> None:
     async def scenario():
         server = Server(capabilities=(AMB,))
         view = make_view(server, AMBIGUOUS_SOURCE, AMBIGUOUS_TARGET)
-        view._start_review()
-        await settle(view)
-        _, body, headers = [r for r in server.requests if r[0] == "/v1/reviews"][0]
+        await review(view)
+        (_, body, headers), = [r for r in server.requests if r[0] == "/v1/reviews"]
         assert headers["x-wuwaterm-review-features"] == "dense-128,reason-v1,ambiguous-mention-v1"
         assert body.get("resolutions") is None
         # One judged finding is listed and counted; the ambiguous one is apart.
@@ -414,9 +407,10 @@ def test_ambiguous_names_are_folded_after_the_judged_findings_and_not_counted(qa
         assert adopt.isEnabled() and view.terms_page.ambiguous_ignore_button.isEnabled()
         # Adopt: staged in the manuscript, the report stays listed.
         adopt.click()
-        [choice] = view._payload["choices"]
-        assert (choice["choice"], choice["candidate"]["en"]) == ("official_pair", "Camellya")
         assert view.status_label.text() == strings.MANUSCRIPT_AMBIGUOUS_ADOPTED.format(zh="椿", en="Camellya")
+        assert save_manuscript_as(view, tmp_path / "choices.json")
+        [choice] = load_workfile(view.document_path)["choices"]
+        assert (choice["choice"], choice["candidate"]["en"]) == ("official_pair", "Camellya")
         assert view.terms_page.findings.count() == 1 and view.terms_page.ambiguous_list.count() == 1
         assert strings.MANUSCRIPT_AMBIGUOUS_STAGED in view.terms_page.ambiguous_list.model().index(0, 0).data()
         # The exported report says the choice goes out, not that a desktop never sends it.
@@ -424,9 +418,8 @@ def test_ambiguous_names_are_folded_after_the_judged_findings_and_not_counted(qa
         assert mdr.CHOICE_REASONS["position_basis_match"] in exported
         assert mdr.CHOICE_REASONS["desktop_not_submitted"] not in exported
         # The next check sends it; Core then judges the name.
-        view._start_review()
-        await settle(view)
-        sent = server.sent("/v1/reviews")[-1]
+        await review(view)
+        _, sent = server.sent("/v1/reviews")
         assert sent["resolutions"] == [{"mention_id": f"{second}:{second + 1}:椿", "choice": "official_pair",
                                         "candidate_id": CANDIDATE["candidate_id"]}]
         assert set(sent["resolution_context"]) == {"source_revision", "rule_version", "dictionary_revision",
@@ -436,23 +429,24 @@ def test_ambiguous_names_are_folded_after_the_judged_findings_and_not_counted(qa
     asyncio.run(scenario())
 
 
-def test_an_ambiguous_name_can_be_marked_an_ordinary_word(qapp) -> None:
+def test_an_ambiguous_name_can_be_marked_an_ordinary_word(qapp, tmp_path) -> None:
     async def scenario():
         server = Server(capabilities=(AMB,))
         view = make_view(server, AMBIGUOUS_SOURCE, AMBIGUOUS_TARGET)
-        view._start_review()
-        await settle(view)
+        await review(view)
         view.terms_page.ambiguous_toggle.click()
         view.terms_page.ambiguous_ignore_button.click()
-        [choice] = view._payload["choices"]
+        assert save_manuscript_as(view, tmp_path / "choices.json")
+        [choice] = load_workfile(view.document_path)["choices"]
         assert (choice["choice"], choice["candidate"]) == ("not_a_term", None)
         exported = view.report_markdown()
         assert mdr.CHOICE_REASONS["user_not_a_term"] in exported
         assert mdr.CHOICE_REASONS["imported_not_a_term"] not in exported
-        view._start_review()
-        await settle(view)
+        await review(view)
         second = AMBIGUOUS_SOURCE.index("椿", 1)
-        assert server.sent("/v1/reviews")[-1]["resolutions"] == [
+        initial, next_review = server.sent("/v1/reviews")
+        assert not initial.get("resolutions")
+        assert next_review["resolutions"] == [
             {"mention_id": f"{second}:{second + 1}:椿", "choice": "not_a_term"}]
     asyncio.run(scenario())
 
@@ -467,14 +461,13 @@ def test_long_manuscripts_resolve_an_ambiguous_name_as_a_segment_choice(qapp) ->
     async def scenario():
         server = Server(capabilities=(AMB,))
         view = make_view(server, LONG_SOURCE, LONG_TARGET)
-        view._start_review()
-        await settle(view)
+        await review(view)
         # Every later 椿 of the second segment is ambiguous; none is a term group.
         assert view._terms.ambiguous and all(ref is not None and ref[0] == 1 for _, ref in view._terms.ambiguous)
         assert all("椿" != g["surface"] or g["count"] == 1 for g in view._terms.groups)
         view.terms_page.ambiguous_toggle.click()
         view.terms_page.ambiguous_list.setCurrentRow(0)
-        finding, ref = view._terms.ambiguous[0]
+        _, ref = view._terms.ambiguous[0]
         assert view.terms_page.ambiguous_list.model().index(0, 0).data().startswith(
             strings.MANUSCRIPT_AMBIGUOUS_ITEM.format(text="椿", number=2))
         view.terms_page.ambiguous_ignore_button.click()
@@ -484,8 +477,7 @@ def test_long_manuscripts_resolve_an_ambiguous_name_as_a_segment_choice(qapp) ->
         assert choice["choice"] == "not_a_term" and choice["confirmed"]
         assert record["status"] == "stale"
         before = len(server.sent("/v1/reviews"))
-        view._start_review()
-        await settle(view)
+        await review(view)
         resent = server.sent("/v1/reviews")[before:]
         assert any(r.get("resolutions") and any(item["choice"] == "not_a_term" for item in r["resolutions"])
                    for r in resent)
@@ -536,16 +528,14 @@ def test_every_layer_open_never_widens_the_inspector(qapp, scheme, font_scale) -
         view = make_view(server, source, target)
         view.resize(1100, 700)
         view.show()
-        view._start_review()
-        await settle(view)
-        view.layers_card.l1_run_button.click()
-        await settle(view)
+        await review(view)
+        await check_structure(view)
         view.terms_page.ambiguous_toggle.setChecked(True)
         view.terms_page.ambiguous_list.setCurrentRow(0)
         view.semantic_page.low_toggle.setChecked(True)
         scroll = view.inspector_scroll
         for track in (0, TRACK_SEMANTIC, 2):
-            view._show_track(track)
+            view.track_group.button(track).click()
             for _ in range(3):
                 QApplication.processEvents()
             assert view.layers_card.l1_list.count() and view.terms_page.ambiguous_list.count() and visible_issues(view)
@@ -557,7 +547,6 @@ def test_every_layer_open_never_widens_the_inspector(qapp, scheme, font_scale) -
         assert view.layers_card.l1_list.maximumHeight() == max(view.layers_card.l1_list.minimumHeight(), rows + 2 * view.layers_card.l1_list.frameWidth())
         # A button short of room keeps its whole text for readers.
         assert view.terms_track_button.accessibleName() == view.terms_track_button.text()
-        view._controller.edits.mark_saved()
         view.close()
 
     previous_sheet, previous_font = qapp.styleSheet(), qapp.font()
@@ -602,9 +591,8 @@ def test_layer_two_handled_low_confidence_only_keeps_handled_toggle_reachable(qa
         view.resize(1100, 700)
         view.show()
         try:
-            view._start_review()
-            await settle(view)
-            view._show_track(TRACK_SEMANTIC)
+            await review(view)
+            view.semantic_track_button.click()
             assert view.semantic_page.semantic_list.count() == 0
             assert view.semantic_page.low_toggle.isVisibleTo(view)
             assert not view.semantic_page.handled_toggle.isVisibleTo(view)
@@ -614,7 +602,7 @@ def test_layer_two_handled_low_confidence_only_keeps_handled_toggle_reachable(qa
             assert view.semantic_page.semantic_list.count() == 1
             view.semantic_page.semantic_list.setCurrentRow(0)
             view.semantic_page.ignore_button.click()
-            assert view._issue_state(only_rows := view._session.issues()[0]) == "ignored"
+            assert view.semantic_page.semantic_list.count() == 0
             assert not view.semantic_page.low_toggle.isVisibleTo(view)
             assert view.semantic_page.handled_toggle.isVisibleTo(view)
             assert view.semantic_page.handled_toggle.text() == strings.MANUSCRIPT_L2_HANDLED_SHOW.format(count=1)
@@ -632,7 +620,8 @@ def test_layer_two_handled_low_confidence_only_keeps_handled_toggle_reachable(qa
             assert view.semantic_page.semantic_list.count() == 0
             view.semantic_page.low_toggle.click()
             assert view.semantic_page.semantic_list.count() == 1
-            assert view._issue_state(visible_issues(view)[0]) == "ignored"
+            assert view.semantic_page.semantic_list.model().index(0, 0).data().startswith(
+                strings.MANUSCRIPT_ISSUE_STATE["ignored"] + " · ")
             view.semantic_page.handled_toggle.click()
             assert view.semantic_page.issue_title.text() == strings.MANUSCRIPT_ALL_HANDLED
             view.direction_combo.setCurrentIndex(view.direction_combo.findData("zh"))
