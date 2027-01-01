@@ -140,7 +140,7 @@ class DocumentRunController:
             translation_memory=translation_memory,
             tm_provenance=self.provenance.tm_provenance,
             refresh_identity=self.refresh_live_dictionary_identity,
-            set_capabilities=self._set_capabilities,
+            set_capabilities=self.reviews.set_capabilities,
             structure_known_unavailable=self.reviews.structure_known_unavailable,
             start_structure_check=self.reviews.start_structure_check,
             note_structure_progress=self.reviews.note_structure_progress,
@@ -158,18 +158,12 @@ class DocumentRunController:
             return True
         return False
 
-    def _set_capabilities(self, capabilities: frozenset[str] | None) -> None:
-        self.reviews.capabilities = capabilities
-        notifier = getattr(self.host, "on_capabilities_updated", None)
-        if callable(notifier):
-            notifier(capabilities)
-
     async def refresh_live_dictionary_identity(self) -> DictionaryIdentity | None:
         if not self.translator.client_configured():
             return None
         client, generation = self.api_client, self.translator.translate_generation
         identity = await self.provenance.refresh_live_dictionary_identity(
-            client, on_capabilities=self._set_capabilities,
+            client, on_capabilities=self.reviews.set_capabilities,
             current=lambda: self.api_client is client and generation == self.translator.translate_generation,
         )
         if self.api_client is client and generation == self.translator.translate_generation and getattr(client, "core_down", False):

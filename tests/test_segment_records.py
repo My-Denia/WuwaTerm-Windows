@@ -1032,9 +1032,27 @@ def test_parts_for_file_keeps_at_most_512_stateful_records_and_roundtrips() -> N
     assert over.segments[510]["choices"] == all_done[518]["choices"]
     # When >512 records carry choices, dropped records' choices move to history.
     all_chosen = [{**r, "choices": all_done[518]["choices"]} for r in all_done]
-    trimmed, left_out = sr.parts_for_file(sr.Parts(all_chosen, [], {"current": 519, "completed": []}))
+    store = DocumentEditStore(sessions.Session(), editor_state_provider=dict, on_direction_changed=lambda: False)
+    store.open_document(base)
+    store.current_pairs()
+    store.put_parts(sr.Parts(all_chosen, [], {"current": 519, "completed": []}))
+    store.edit_text("target", "X" + tgt, edit=(0, 0, 1))
+    assert not store.ownership.step["review"]["window_structural_change"]
+    trimmed, left_out = sr.parts_for_file(sr.parts_of(store.payload))
     assert left_out and len(trimmed.segments) == 512 and trimmed.progress["current"] == 511
     assert [e["source_hash"] for e in trimmed.history] == [r["source_hash"] for r in all_chosen[511:519]]
+
+
+def test_duplicate_choices_are_detected_in_shifted_records():
+    payload, _ = _duplicate_pairs()
+    payload["segments"][1]["choices"].insert(0, payload["segments"][0]["choices"][0])
+    store = DocumentEditStore(sessions.Session(), editor_state_provider=dict, on_direction_changed=lambda: False)
+    store.open_document(payload)
+    store.edit_text("target", "X" + payload["target"], edit=(0, 0, 1))
+    cleaned, dropped = manuscript.sanitize_duplicate_choices(store.payload)
+    assert dropped == 1
+    assert cleaned["segments"][1]["choices"] == payload["segments"][1]["choices"][1:]
+    assert len(store.payload["segments"][1]["choices"]) == 2
 
 
 def test_choice_in_unread_window_moves_once_after_an_edit_in_an_earlier_window():

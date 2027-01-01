@@ -152,6 +152,12 @@ class ReviewCoordinator:
 
     # -- state queries ------------------------------------------------------
 
+    def set_capabilities(self, capabilities: frozenset[str] | None) -> None:
+        self.capabilities = capabilities
+        notifier = getattr(self.host, "on_capabilities_updated", None)
+        if callable(notifier):
+            notifier(capabilities)
+
     def semantic_available(self) -> bool:
         return self.capabilities is not None and semantic.CAPABILITY_SEMANTIC_REVIEW in self.capabilities
 
@@ -524,7 +530,7 @@ class ReviewCoordinator:
             return
         if generation != self.generation:
             return
-        self.capabilities = capabilities
+        self.set_capabilities(capabilities)
         document = not self._edits.long_now()
         pairs = self._edits.current_pairs()
         scoped_document_subset = (

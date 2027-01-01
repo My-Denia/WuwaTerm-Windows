@@ -601,8 +601,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     @_capabilities.setter
     def _capabilities(self, value: frozenset[str] | None) -> None:
-        self._controller.reviews.capabilities = value
-        self._on_capabilities_updated(value)
+        self._controller.reviews.set_capabilities(value)
 
     @property
     def _review_state(self) -> str:
