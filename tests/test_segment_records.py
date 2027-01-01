@@ -1117,21 +1117,20 @@ def test_term_review_english_grouping_changes_with_direction() -> None:
     assert len(en_review.groups) == 2
 
 
-def test_rebuild_relocates_shifted_choice_into_segment_zero() -> None:
-    old_src = "前文 鸣潮" + "甲" * 1000 + "\n\n" + "乙" * 1000
-    old_tgt = "Lead WW" + "a" * 1000 + "\n\n" + "b" * 1000
-    base = {**manuscript.empty_workfile(), "source": old_src, "target": old_tgt, "direction": "en"}
-    parts = sr.rebuild(base, pairs_of(base), check_limits=False)
-    choice = {
-        "source_span": {"start": 3, "end": 5, "text": "鸣潮"},
-        "choice": sr.NOT_A_TERM, "candidate": None, "offered": [], "confirmed": True,
-    }
-    segs = list(parts.segments)
-    segs[0] = {**segs[0], "choices": [choice]}
-    with_choice = sr.with_parts(base, sr.Parts(segs, parts.history, parts.progress))
-    updated = {**with_choice, "source": "新增 " + old_src}
-    rebuilt = sr.rebuild(updated, pairs_of(updated), check_limits=False, reopening=False, batches={"source": [(0, 0, 3)]})
-    assert len(rebuilt.segments[0]["choices"]) == 1
-    assert rebuilt.segments[0]["choices"][0]["source_span"] == {"start": 6, "end": 8, "text": "鸣潮"}
-    assert rebuilt.segments[0]["choices"][0]["confirmed"] is False
+@pytest.mark.parametrize("index", [0, 1])
+def test_rebuild_relocates_shifted_choice_in_source_coordinates(index: int) -> None:
+    raw = manuscript_of([1100, 1100], {index: "甲术"})
+    # The second paragraph starts at 1102 in the source but 1402 in the translation.
+    raw["target"] = "x" * 1400 + "\n\n" + "y" * 1400
+    payload, basis = review_all(raw, B1)
+    payload = choose_all(payload, index, [(4, sr.NOT_A_TERM, None)])
+    source = payload["source"]
+    at = source.index("甲术") - 2
+    updated = {**payload, "source": source[:at] + "增" + source[at:]}
+    rebuilt = sr.rebuild(updated, pairs_of(updated), basis, reopening=False, batches={"source": [(at, at, 1)]})
+
     assert rebuilt.history == []
+    choice, = rebuilt.segments[index]["choices"]
+    assert choice["choice"] == sr.NOT_A_TERM
+    assert choice["source_span"] == {"start": 5, "end": 7, "text": "甲术"}
+    assert choice["confirmed"] is False
