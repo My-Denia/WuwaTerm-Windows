@@ -14,6 +14,7 @@ shown next to it rather than folded into it.
 
 from __future__ import annotations
 
+from array import array
 from pathlib import Path
 
 from PySide6.QtCore import QAbstractTableModel, QSize, Qt, Signal
@@ -91,12 +92,14 @@ class _MemoryTable(QAbstractTableModel):
         strings.TM_TABLE_USE, strings.TM_TABLE_NOTE,
     )
 
-    def __init__(self, parent: QWidget) -> None:
+    def __init__(self, memory: tm.TranslationMemory, parent: QWidget) -> None:
         super().__init__(parent)
-        self.rows: list[tm.TmEntry] = []
+        self.memory = memory
+        self.ids = array("q")
+        self.page = {}
 
     def rowCount(self, parent=None):
-        return 0 if parent is not None and parent.isValid() else len(self.rows)
+        return 0 if parent is not None and parent.isValid() else len(self.ids)
 
     def columnCount(self, parent=None):
         return 0 if parent is not None and parent.isValid() else len(self.headers)
@@ -109,13 +112,23 @@ class _MemoryTable(QAbstractTableModel):
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid() or role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
             return None
-        entry = self.rows[index.row()]
-        return (entry.source_text, entry.target_text, direction_label(entry.direction),
-                str(entry.use_count), entry.note)[index.column()]
+        row = index.row()
+        entry_id = self.ids[row]
+        if entry_id not in self.page:
+            start = max(0, row - 32)
+            window = self.ids[start:start + 96]
+            fetched = self.memory.manager_page(window)
+            self.page = {eid: fetched.get(eid) for eid in window}
+        entry = self.page[entry_id]
+        if entry is None:  # Deleted by another writer since the last filter change.
+            return None
+        return (entry["source_text"], entry["target_text"], direction_label(entry["direction"]),
+                str(entry["use_count"]), entry["note"])[index.column()]
 
-    def set_rows(self, rows: list[tm.TmEntry]) -> None:
+    def set_rows(self, ids: array) -> None:
         self.beginResetModel()
-        self.rows = rows
+        self.ids = ids
+        self.page.clear()
         self.endResetModel()
 
 
@@ -155,9 +168,8 @@ class TranslationMemoryDialog(QDialog):
         filters.addWidget(self._labelled(strings.TM_FIELD_DIRECTION, self.direction_filter), 1)
 
         self.table = QTableView(self)
-        self._model = _MemoryTable(self.table)
+        self._model = _MemoryTable(memory, self.table)
         self.table.setModel(self._model)
-        self._revision = None
         self.table.setAccessibleName(strings.TM_LIST_TITLE)
         self.table.verticalHeader().hide()
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -335,39 +347,23 @@ class TranslationMemoryDialog(QDialog):
 
     def _reload_rows(self, select_id: int | None = None) -> None:
         direction = self.direction_filter.currentData()
-        search = self.search_edit.text().strip().casefold()
-        revision = self._memory.reference_revision()
-        if self._revision != revision:
-            self._index = [
-                (entry, entry.source_text.casefold(), entry.target_text.casefold())
-                for entry in self._memory.entries()
-            ]
-            self._revision = revision
-        total = len(self._index)
-        entries = [
-            entry for entry, source, target in self._index
-            if (direction is None or entry.direction == direction)
-            and (search in source or search in target)
-        ]
-        self._model.set_rows(entries)
-        self.empty_label.setVisible(not entries)
-        filtered = bool(search) or direction is not None
+        search = self.search_edit.text().strip()
+        ids, total = self._memory.manager_ids(search, direction)
+        self._model.set_rows(ids)
+        self.empty_label.setVisible(not ids)
         self.count_label.setText(
-            strings.TM_FILTERED_COUNT.format(n=len(entries), total=total) if filtered
+            strings.TM_FILTERED_COUNT.format(n=len(ids), total=total) if search or direction
             else strings.TM_ENTRY_COUNT.format(n=total)
         )
-        if select_id is not None:
-            for row, entry in enumerate(entries):
-                if entry.id == select_id:
-                    self.table.selectRow(row)
-                    break
+        if select_id is not None and select_id in ids:
+            self.table.selectRow(ids.index(select_id))
         self._on_selection_changed()
 
     def _selected_id(self) -> int | None:
         rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
         if not rows:
             return None
-        return self._model.rows[rows[0].row()].id
+        return self._model.ids[rows[0].row()]
 
     def _on_selection_changed(self) -> None:
         entry_id = self._selected_id()

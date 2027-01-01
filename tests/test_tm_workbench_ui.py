@@ -22,15 +22,24 @@ import asyncio
 import hashlib
 import json
 import sqlite3
+from unittest.mock import patch
 
-import httpx
 import document_stream as ds
+import httpx
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QDialog, QFileDialog, QFrame, QLabel, QPlainTextEdit, QPushButton
-
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QLabel,
+    QPlainTextEdit,
+    QPushButton,
+)
 from segment_fixture import alignment_rows
+
 from wuwaterm_client import strings
 from wuwaterm_client import translation_memory as tm
 from wuwaterm_client.api import ApiClient, DictionaryIdentityResult, MetaResult
@@ -302,7 +311,9 @@ def test_confirm_button_stores_and_protects_only_caret_paragraph_in_short_and_al
     only paragraph 3, protects only paragraph 3 with undo/redo/recovery/save
     round-trip, skips it in unify, and prompts only when retranslating it.
     In a 1-to-2 alignment, confirming follows the aligned pair."""
-    from wuwaterm_client import consistency_lqa as clqa, manuscript as ms, recovery as rc
+    from wuwaterm_client import consistency_lqa as clqa
+    from wuwaterm_client import manuscript as ms
+    from wuwaterm_client import recovery as rc
     from wuwaterm_client.document.ownership import Document
     from wuwaterm_client.document.state import encode
 
@@ -314,7 +325,7 @@ def test_confirm_button_stores_and_protects_only_caret_paragraph_in_short_and_al
     source, target = "\n\n".join(s_paras), "\n\n".join(t_paras)
     units, a, x = [], 0, 0
     for sp, tp in zip(s_paras, t_paras):
-        units.append(dict(start=a, end=a + len(sp), left=x, right=x + len(tp), drafted=True))
+        units.append({"start": a, "end": a + len(sp), "left": x, "right": x + len(tp), "drafted": True})
         a += len(sp) + 2
         x += len(tp) + 2
     path = tmp_path / "short.v8.json"
@@ -430,7 +441,8 @@ def test_confirm_button_protects_single_paragraph_in_long_draft_and_hits_tm_reus
     """Long draft crossing the 1,800-char review boundary: confirming paragraph 21
     stores and protects only paragraph 21, and another unaligned draft hits it
     in both the TM panel and batch reuse check."""
-    from wuwaterm_client import consistency_lqa as clqa, manuscript as ms
+    from wuwaterm_client import consistency_lqa as clqa
+    from wuwaterm_client import manuscript as ms
     from wuwaterm_client.document.ownership import Document
     from wuwaterm_client.document.state import encode
 
@@ -442,7 +454,7 @@ def test_confirm_button_protects_single_paragraph_in_long_draft_and_hits_tm_reus
     source, target = "\n\n".join(s40), "\n\n".join(t40)
     units, a, x = [], 0, 0
     for sp, tp in zip(s40, t40):
-        units.append(dict(start=a, end=a + len(sp), left=x, right=x + len(tp), drafted=True))
+        units.append({"start": a, "end": a + len(sp), "left": x, "right": x + len(tp), "drafted": True})
         a += len(sp) + 2
         x += len(tp) + 2
     path = tmp_path / "long.v8.json"
@@ -648,7 +660,7 @@ def test_only_visible_candidates_follow_the_exact_occurrence(qapp, memory, monke
     source = "\n\n".join(["甲"] * 4)
     target = "\n\n".join(["A"] * 4)
     doc = Document.seed(source, target, [
-        dict(start=i, end=i + 1, left=i, right=i + 1) for i in (0, 3, 6, 9)
+        {"start": i, "end": i + 1, "left": i, "right": i + 1} for i in (0, 3, 6, 9)
     ])
     memory.add("甲", "New", "en", origin="human_confirmed")
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
@@ -884,29 +896,72 @@ def test_the_edit_menu_opens_the_translation_memory_dialog(qapp, monkeypatch) ->
         window.close()
 
 
-def test_manager_filters_without_reloading_and_edits_the_matching_row(qapp, memory, monkeypatch):
+def test_manager_queries_sqlite_and_keeps_the_edited_row_selected(qapp, memory, monkeypatch):
     match = memory.add("Straße", "街道", "zh")
     memory.add("甲", "First", "en")
+    payload = json.loads(memory.export_tm_json().data)
+    seed = next(e for e in payload["entries"] if e["direction"] == "en")
+    payload["entries"] = [dict(seed, source_text=f"今汐{i}") for i in range(120)]
+    memory.import_tm_json_bytes(json.dumps(payload).encode())
+    sql = []
+    connect = sqlite3.connect
+
+    def traced(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(sql.append)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
     dialog = TranslationMemoryDialog(memory)
     try:
-        with monkeypatch.context() as patch:
-            patch.setattr(memory, "entries", lambda **kwargs: pytest.fail("reloaded during filtering"))
-            dialog.search_edit.setText("str")
-            dialog.search_edit.setText(" STRASSE ")
-            model = dialog.table.model()
-            assert model.rowCount() == 1
-            assert model.index(0, 1).data() == "街道"
-            dialog.direction_filter.setCurrentIndex(dialog.direction_filter.findData("en"))
-            assert model.rowCount() == 0
-            dialog.direction_filter.setCurrentIndex(0)
-            dialog.table.selectRow(0)
-            dialog.edit_button.click()
-            assert dialog.target_edit.text() == "街道"
+        model = dialog.table.model()
+        assert model.rowCount() == 122 and model.index(0, 0).data() == "今汐119"
+        assert model.index(121, 1).data() == "街道"
+        dialog.search_edit.setText("今汐")
+        assert model.rowCount() == 120 and model.index(119, 0).data() == "今汐0"
+        dialog.search_edit.setText(" STRASSE ")
+        assert any("tm_fts MATCH" in statement for statement in sql)
+        assert model.rowCount() == 1 and model.index(0, 1).data() == "街道"
+        assert dialog.count_label.text() == strings.TM_FILTERED_COUNT.format(n=1, total=122)
+        dialog.direction_filter.setCurrentIndex(dialog.direction_filter.findData("en"))
+        assert model.rowCount() == 0
+        dialog.direction_filter.setCurrentIndex(0)
+        dialog.search_edit.clear()
+        assert dialog.count_label.text() == strings.TM_ENTRY_COUNT.format(n=122)
+        dialog.table.selectRow(121)
+        dialog.edit_button.click()
+        assert dialog.target_edit.text() == "街道"
         dialog.target_edit.setText("街")
-        dialog._submit()
-        assert dialog._selected_id() == match.id
-        assert model.index(0, 1).data() == "街"
+        dialog.submit_button.click()
+        assert dialog.table.selectionModel().selectedRows(1)[0].data() == "街"
         assert memory.entry(match.id).target_text == "街"
+        def confirm():
+            next(b for b in QApplication.activeModalWidget().buttons() if b.text() == strings.TM_REMOVE).click()
+
+        QTimer.singleShot(0, confirm)
+        dialog.remove_button.click()
+        assert memory.entry(match.id) is None and model.rowCount() == 121
+        assert not dialog.edit_button.isEnabled()
+    finally:
+        dialog.close()
+
+
+def test_manager_reads_a_page_only_once_after_external_deletions(qapp, memory):
+    for i in range(5):
+        memory.add(f"今汐{i}", f"Jinhsi {i}", "en")
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        with sqlite3.connect(memory.path) as writer:
+            writer.execute("DELETE FROM tm_entries")
+        model = dialog.table.model()
+        assert model.rowCount() == 5
+        with patch.object(memory, "manager_page", wraps=memory.manager_page) as fetch:
+            for row in range(5):
+                for column in range(model.columnCount()):
+                    assert model.index(row, column).data() is None
+            fetch.assert_called_once()
+        dialog.search_edit.setText("今汐")
+        assert model.rowCount() == 0
     finally:
         dialog.close()
 
@@ -964,7 +1019,7 @@ def test_the_manager_dialog_writes_the_file_the_panel_reads(qapp, memory) -> Non
     try:
         dialog.source_edit.setText("First line.")
         dialog.target_edit.setText("首句。")
-        dialog._submit()
+        dialog.submit_button.click()
         assert len(memory) == 1 and memory.entries()[0].target_text == "首句。"
     finally:
         dialog.close()
@@ -1600,7 +1655,8 @@ def test_startup_silent_meta_and_live_review_end_to_end_tm_confirm_and_reuse(
     /v1/reviews with matching fingerprint, confirming writes both terms_db_revision and game_version
     and enables verified_fresh batch fill and incremental translation skip."""
     from wuwaterm_client import config as config_module
-    from wuwaterm_client.ui import main_window as main_window_module, status_view as status_view_module
+    from wuwaterm_client.ui import main_window as main_window_module
+    from wuwaterm_client.ui import status_view as status_view_module
 
     async def scenario() -> None:
         monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
@@ -1723,7 +1779,8 @@ def test_endpoint_change_clears_live_provenance_and_blocks_late_old_meta_reply(
     drops a slow in-flight /v1/meta from the old endpoint via generation guard, and clearing
     the endpoint or credential leaves live provenance empty."""
     from wuwaterm_client import config as config_module
-    from wuwaterm_client.ui import main_window as main_window_module, status_view as status_view_module
+    from wuwaterm_client.ui import main_window as main_window_module
+    from wuwaterm_client.ui import status_view as status_view_module
 
     async def scenario() -> None:
         monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
@@ -1863,7 +1920,8 @@ def test_late_old_review_after_newer_meta_and_503_refetch_preserves_meta_and_blo
     and the triggered silent refetch fails with 503. Must retain 3.7.0 _service_meta,
     refuse the stale review dictionary, keep TM known_stale, and never batch-fill."""
     from wuwaterm_client import config as config_module
-    from wuwaterm_client.ui import main_window as main_window_module, status_view as status_view_module
+    from wuwaterm_client.ui import main_window as main_window_module
+    from wuwaterm_client.ui import status_view as status_view_module
 
     async def scenario() -> None:
         monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
@@ -1958,8 +2016,10 @@ def test_same_origin_token_replacement_advances_review_generations_and_blocks_in
     advances both review generations so in-flight document/segment reviews cannot write back,
     and refreshes /v1/meta under the new token."""
     from PySide6.QtWidgets import QDialog
+
     from wuwaterm_client import config as config_module
-    from wuwaterm_client.ui import main_window as main_window_module, status_view as status_view_module
+    from wuwaterm_client.ui import main_window as main_window_module
+    from wuwaterm_client.ui import status_view as status_view_module
 
     async def scenario() -> None:
         current_token = "tok-A"
@@ -2182,12 +2242,11 @@ def test_settings_dialog_credential_change_is_origin_scoped_and_immediate(
     unrelated origins on Cancel must NOT interrupt active reviews/provenance, while
     changing the active origin invalidates provenance & cancels reviews immediately."""
     from PySide6.QtWidgets import QDialog, QMessageBox
+
     from wuwaterm_client import config as config_module
-    from wuwaterm_client.ui import (
-        main_window as main_window_module,
-        settings_dialog as settings_dialog_module,
-        status_view as status_view_module,
-    )
+    from wuwaterm_client.ui import main_window as main_window_module
+    from wuwaterm_client.ui import settings_dialog as settings_dialog_module
+    from wuwaterm_client.ui import status_view as status_view_module
 
     async def scenario() -> None:
         monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
@@ -2404,7 +2463,6 @@ def test_the_served_dictionary_identity_is_live_provenance_without_a_review(qapp
             if path == "/v1/dictionary":
                 return httpx.Response(200, json=_dictionary_payload())
             if path == "/v1/documents/translations":
-                body = json.loads(request.content)
                 return ds.answer(request, lambda text: f"[MT:{text}]")
             raise AssertionError(f"unexpected path: {path}")
 
@@ -2482,7 +2540,6 @@ def test_a_dictionary_edit_with_the_same_meta_tuple_still_makes_entries_stale(qa
                 # Same tuple, different content: an entry changed and nothing else did.
                 return httpx.Response(200, json=_dictionary_payload(OTHER_REVISION))
             if path == "/v1/documents/translations":
-                body = json.loads(request.content)
                 return ds.answer(request, lambda text: f"[MT:{text}]")
             raise AssertionError(f"unexpected path: {path}")
 
@@ -2715,7 +2772,6 @@ def test_the_identity_wait_shows_cancel_and_cancelling_leaves_the_text_alone(qap
                 await release.wait()
                 return httpx.Response(200, json=_dictionary_payload())
             if path == "/v1/documents/translations":
-                body = json.loads(request.content)
                 return ds.answer(request, lambda text: f"[MT:{text}]")
             raise AssertionError(f"unexpected path: {path}")
 
@@ -2913,7 +2969,6 @@ def test_the_same_workbench_notices_a_dictionary_swap_between_two_presses(qapp, 
             if path == "/v1/dictionary":
                 return httpx.Response(200, json=_dictionary_payload(served["revision"]))
             if path == "/v1/documents/translations":
-                body = json.loads(request.content)
                 return ds.answer(request, lambda text: f"[MT:{text}]")
             raise AssertionError(f"unexpected path: {path}")
 
@@ -2966,7 +3021,6 @@ def test_a_failed_dictionary_answer_does_not_reuse_the_cached_review_basis(qapp,
             if path == "/v1/dictionary":
                 return httpx.Response(503, json={"error": {"code": "llm_unavailable"}, "request_id": "req-d"})
             if path == "/v1/documents/translations":
-                body = json.loads(request.content)
                 return ds.answer(request, lambda text: f"[MT:{text}]")
             raise AssertionError(f"unexpected path: {path}")
 
@@ -3896,7 +3950,7 @@ def test_large_document_adopt_lands_in_place_and_context_matches_before_and_afte
         tgt2 = "\n\n".join(u[2] for u in units2)
         pos, seed_units = 0, []
         for a, b, t in units2:
-            seed_units.append(dict(start=a, end=b, left=pos, right=pos + len(t), human=False))
+            seed_units.append({"start": a, "end": b, "left": pos, "right": pos + len(t), "human": False})
             pos += len(t) + 2
         doc2 = ow.Document.seed(src2, tgt2, seed_units)
         wf2 = manuscript.empty_workfile()
@@ -3918,7 +3972,8 @@ def test_large_document_adopt_lands_in_place_and_context_matches_before_and_afte
 def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qapp, memory) -> None:
     """Live-ownership grouping, READY criteria, positional locate, and window parity."""
     from wuwaterm_client import manuscript
-    from wuwaterm_client.document import edit_store as es, ownership as ow
+    from wuwaterm_client.document import edit_store as es
+    from wuwaterm_client.document import ownership as ow
 
     def store_for(doc: ow.Document) -> es.DocumentEditStore:
         wf = manuscript.empty_workfile()
@@ -3949,7 +4004,7 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
     elif case == "1b":
         src = "\n\n".join(f"P{i}" for i in range(9))
         sp = _test_paragraphs(src)
-        tgt = "\n\n".join(["T0", "T1", "T2a\nT2b", "T34", "T7", "T8"])
+        tgt = "T0\n\nT1\n\nT2a\nT2b\n\nT34\n\nT7\n\nT8"
         tspan = lambda s: (tgt.index(s), tgt.index(s) + len(s))
         doc = ow.Document.seed(src, tgt, [
             {"start": sp[0][0], "end": sp[0][1], "left": tspan("T0")[0], "right": tspan("T0")[1]},
