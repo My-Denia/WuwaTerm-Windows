@@ -1448,14 +1448,16 @@ def test_concordance_fts5_cross_join_unicode_short_queries_and_false_positive_fi
 
 
 def test_concordance_special_unicode_casefold_expansions_and_limit_ordering(tmp_path):
-    """Unicode full casefold expansions (ß->ss, ﬁ->fi, K->k) must match in both
-    long and short queries, and LIMIT 1 must return the newest matching row."""
-    moments = [STAMP, STAMP, STAMP, STAMP, LATER, THIRD]
+    """Unicode full casefold expansions (ß->ss, ﬁ->fi, K->k) and non-ASCII cased
+    scripts (e.g. Georgian Ა/ა) must match in both long and short queries, and
+    LIMIT 1 must return the newest matching row."""
+    moments = [STAMP, STAMP, STAMP, STAMP, STAMP, LATER, THIRD]
     store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: moments.pop(0))
     strasse = store.add("Straße", "street", "en")
     upper_strasse = store.add("STRASSE", "upper ascii strasse", "en")
     store.add("ﬁle", "ligature file", "en")
     store.add("Kelvin", "kelvin unit", "en")
+    store.add("Აbc", "georgian capital", "en")
     older_ss = store.add("pass", "older ascii ss", "en")
     newer_ss = store.add("weiß", "newer eszett ss", "en")
 
@@ -1463,6 +1465,8 @@ def test_concordance_special_unicode_casefold_expansions_and_limit_ordering(tmp_
     assert {e.source_text for e in store.entries(query="Straße")} == {"Straße", "STRASSE"}
     assert [e.source_text for e in store.entries(query="fi")] == ["ﬁle"]
     assert [e.source_text for e in store.entries(query="k")] == ["Kelvin"]
+    assert [e.source_text for e in store.entries(query="აbc")] == ["Აbc"]
+    assert [e.source_text for e in store.entries(query="Აbc")] == ["Აbc"]
     assert {e.id for e in store.entries(query="ss")} == {
         strasse.id,
         upper_strasse.id,
@@ -1481,17 +1485,43 @@ def test_few_shot_isolation_source_column_df_bigrams_and_special_casefold(store)
     assert single[0] == [{"source": "好好", "target": "Good good", "match_kind": "similar"}]
     assert batched_res[1] == single[0]
 
-    # 2. target_text rare trigrams must never crowd out source_text matches in fts5vocab.
-    store.add("星声共鸣核心协议甲乙丙丁戊己庚辛", "Target matched source", "en", terms_db_revision="r1")
-    # Put 8+ query trigrams exclusively in target_text of unrelated rows (with doc=1 each).
-    for idx, tok in enumerate(("星声共", "声共鸣", "共鸣核", "鸣核心", "核心协", "心协议", "协议甲", "议甲乙", "甲乙丙")):
-        store.add(f"完全无关原文条目编号{idx}", f"distractor {tok} target", "en", terms_db_revision="r1")
-    refs = store.select_tm_few_shot_references(
-        "星声共鸣核心协议甲乙丙丁戊己庚辛！", "en", current_terms_db_revision="r1",
-    )
-    assert refs and refs[0]["source"] == "星声共鸣核心协议甲乙丙丁戊己庚辛"
+    # 2. target_text-only rare trigrams (never appearing in source_text) must not
+    # crowd out source_text matches in fts5vocab(col). Each 10-char block of the
+    # 80-char query has 2 edited chars generating 4 target_text-only trigrams
+    # (doc=1 in target_text, doc=0 in source_text), while the 3 matching source
+    # rows share every remaining trigram with doc=3. Under row-mode vocab every
+    # stratum would pick only target_text-only trigrams and return empty.
+    store.clear()
+    base_blocks = [
+        "星声共鸣协议甲乙丙丁",
+        "黑海岸终端核验频谱一",
+        "今州城哨塔巡逻记录二",
+        "残象潮汐监测报告三四",
+        "鸣式能量衰减曲线五六",
+        "声骸调谐稳定参数七八",
+        "共鸣解放倍率统计九零",
+        "变奏延奏循环测试甲乙",
+    ]
+    base_text = "".join(base_blocks)
+    for suffix in ("。", "！", "？"):
+        store.add(base_text + suffix, f"Matched target {suffix}", "en", terms_db_revision="r1")
+    # Build query with 2 edited chars per block (indices 4..5), creating 4
+    # target-only trigrams per block while keeping Jaccard well above 0.35.
+    edits = ("倀倁", "倂倃", "倄倅", "倆倇", "倈倉", "倊個", "倌倍", "倎倏")
+    query_blocks = [blk[:4] + ed + blk[6:] for blk, ed in zip(base_blocks, edits, strict=True)]
+    query_text = "".join(query_blocks)
+    source_trigrams = set(tm._trigrams_unique(base_text + "。！?"))
+    target_only_trigrams = [t for t in tm._trigrams_unique(query_text) if t not in source_trigrams]
+    assert len(target_only_trigrams) >= 32
+    for idx, tok in enumerate(target_only_trigrams):
+        store.add(f"无关干扰原句编号{idx:03d}", f"target-only {tok} noise", "en", terms_db_revision="r1")
+    refs = store.select_tm_few_shot_references(query_text, "en", current_terms_db_revision="r1")
+    assert len(refs) == 3
+    assert {ref["source"] for ref in refs} == {base_text + "。", base_text + "！", base_text + "？"}
 
-    # 3. Special Unicode casefold in few_shot: ß <-> SS and Straße <-> STRASSE.
+    # 3. Special Unicode casefold & non-ASCII scripts in few_shot: ß <-> SS,
+    # Straße <-> STRASSE, and Georgian Აbc <-> აbc.
+    store.clear()
     store.add("SS", "upper ss", "en", terms_db_revision="r1")
     refs_eszett = store.select_tm_few_shot_references("ß", "en", current_terms_db_revision="r1")
     assert refs_eszett and refs_eszett[0]["source"] == "SS"
@@ -1504,6 +1534,89 @@ def test_few_shot_isolation_source_column_df_bigrams_and_special_casefold(store)
     store.add("Straße", "german street", "en", terms_db_revision="r1")
     refs_strasse = store.select_tm_few_shot_references("STRASSE", "en", current_terms_db_revision="r1")
     assert refs_strasse and refs_strasse[0]["source"] == "Straße"
+
+    store.add("Აbc", "georgian capital", "en", terms_db_revision="r1")
+    refs_geo = store.select_tm_few_shot_references("აbc", "en", current_terms_db_revision="r1")
+    assert refs_geo and refs_geo[0]["source"] == "Აbc"
+
+
+def test_few_shot_stratified_trigrams_prevent_rare_clause_starvation(tmp_path):
+    """A rare tail clause (doc=1) must not consume the entire trigram budget and
+    starve higher-overlap clauses (doc=2) in a long query."""
+    query = "请立即开启黑海岸地下终端并核验频谱之后请迅速返回今州城"
+    for tail_revision in ("r0", "r1"):
+        store = tm.TranslationMemory(tmp_path / f"tm_{tail_revision}.sqlite3", clock=lambda: STAMP)
+        store.add("请立即开启黑海岸地下终端并核验频谱。", "Open terminal A.", "en", terms_db_revision="r1")
+        store.add("请立即开启黑海岸地下终端并核验频谱！", "Open terminal B.", "en", terms_db_revision="r1")
+        store.add("之后请迅速返回今州城", "Then return to Jinzhou quickly.", "en", terms_db_revision=tail_revision)
+        refs = store.select_tm_few_shot_references(query, "en", current_terms_db_revision="r1")
+        assert [ref["source"] for ref in refs] == [
+            "请立即开启黑海岸地下终端并核验频谱。",
+            "请立即开启黑海岸地下终端并核验频谱！",
+        ]
+
+
+def test_few_shot_chunked_dispatch_preserves_stronger_provenance_across_10k_boundary():
+    """Chunking past MAX_TM_ENTRIES (10,000 -> 10,001) must keep a verified,
+    higher-use row from a later chunk instead of deduplicating it behind an
+    earlier unknown-provenance row with the same (source, target)."""
+    query = {
+        "source": "好",
+        "direction": "en",
+        "current_terms_db_revision": "r1",
+        "current_game_version": "4.0",
+        "limit": 3,
+    }
+    row_a_unknown = _entry(
+        0,
+        source_text="好",
+        target_text="A",
+        prev_source_hash=tm.source_hash("ctx-unknown"),
+        terms_db_revision=None,
+        game_version=None,
+        use_count=1,
+    )
+    row_b_verified = _entry(
+        1,
+        source_text="好",
+        target_text="B",
+        terms_db_revision="r1",
+        game_version="4.0",
+        use_count=2,
+    )
+    row_x3 = _entry(
+        2,
+        source_text="好",
+        target_text="x3",
+        terms_db_revision="r1",
+        game_version="4.0",
+        use_count=1,
+    )
+    row_a_verified = _entry(
+        3,
+        source_text="好",
+        target_text="A",
+        prev_source_hash=tm.source_hash("ctx-verified"),
+        terms_db_revision="r1",
+        game_version="4.0",
+        use_count=10,
+    )
+    # Build 9,996 filler rows so total is 10,000 (single dispatch) vs 10,001 (2 chunks,
+    # with row_a_verified pushed into chunk 2 while row_a_unknown sits in chunk 1).
+    fillers = [
+        _entry(i, source_text=f"填充无关句{i}", target_text=f"filler {i}", terms_db_revision="r1", game_version="4.0")
+        for i in range(9_996)
+    ]
+    entries_10k = [row_a_unknown, row_b_verified, row_x3, *fillers, row_a_verified]
+    assert len(entries_10k) == tm.MAX_TM_ENTRIES
+    extra = _entry(9_999, source_text="填充无关句extra", target_text="filler extra", terms_db_revision="r1", game_version="4.0")
+    entries_10k_plus_1 = [row_a_unknown, row_b_verified, row_x3, *fillers, extra, row_a_verified]
+    assert len(entries_10k_plus_1) == tm.MAX_TM_ENTRIES + 1
+
+    res_10k = tm.TranslationMemory._dispatch_few_shot_single(entries_10k, query)
+    res_10k_plus_1 = tm.TranslationMemory._dispatch_few_shot_single(entries_10k_plus_1, query)
+    assert [hit["target"] for hit in res_10k] == ["A", "B", "x3"]
+    assert res_10k_plus_1 == res_10k
 
 
 def test_few_shot_exact_matches_never_truncate_verified_entry_behind_ten_unknowns(tmp_path):

@@ -62,7 +62,9 @@ MAX_TM_ENTRIES: Final = 10_000
 MAX_TM_BYTES: Final = 8 * 1_048_576
 MAX_LOOKUP_LIMIT: Final = 50
 TM_FEW_SHOT_MAX_REFERENCES: Final = 3
-_FEW_SHOT_RARE_TRIGRAMS: Final = 8
+_FEW_SHOT_STRATA: Final = 8
+_FEW_SHOT_PER_STRATUM: Final = 2
+_FEW_SHOT_MAX_TRIGRAMS: Final = _FEW_SHOT_STRATA * _FEW_SHOT_PER_STRATUM
 _FEW_SHOT_CANDIDATE_LIMIT: Final = 50
 _FEW_SHOT_ELIGIBLE: Final = (
     "length(source_text) <= 400 AND length(target_text) <= 400"
@@ -501,12 +503,50 @@ def _is_caseless_non_ascii(text: str) -> bool:
 
 
 def _has_special_casefold(text: str) -> bool:
-    """True when ``text`` contains any Unicode scalar whose full casefold
-    differs from SQLite's ASCII LIKE / 1-to-1 FTS5 simple case folding
-    (e.g. ``ß``, ``ﬁ``, ``ſ``, ``İ``, ``K``)."""
+    """True when ``text`` contains any non-ASCII character with case or special
+    Unicode casefolding (e.g. ``ß``, ``ﬁ``, ``ſ``, ``İ``, ``K``, ``Ა``/``ა``),
+    since SQLite does not perform full Unicode case folding on all scripts."""
     if text.isascii():
         return False
-    return text.casefold() != text.lower() or "\u0130" in text or "\u212a" in text
+    return any(
+        ord(ch) > 127 and (ch.lower() != ch.upper() or ch.casefold() != ch.lower())
+        for ch in text
+    )
+
+
+def _select_stratified_trigrams(
+    present: Sequence[str],
+    df_cache: Mapping[str, int],
+    *,
+    strata: int = _FEW_SHOT_STRATA,
+    per_stratum: int = _FEW_SHOT_PER_STRATUM,
+) -> list[str]:
+    """Pick the rarest trigrams evenly across positional strata of the query.
+
+    Prevents a single rare clause from consuming the whole trigram budget and
+    starving other clauses of a long query.
+    """
+    n = len(present)
+    max_total = strata * per_stratum
+    if n <= max_total:
+        return list(present)
+    chosen: list[str] = []
+    seen: set[str] = set()
+    for idx in range(strata):
+        start = (idx * n) // strata
+        end = ((idx + 1) * n) // strata
+        bucket = sorted(present[start:end], key=lambda t: (df_cache[t], t))
+        for tok in bucket[:per_stratum]:
+            if tok not in seen:
+                seen.add(tok)
+                chosen.append(tok)
+    return chosen
+
+
+def _instant_key(value: str) -> str:
+    """Match Rust ``schema::instant`` for RFC 3339 UTC timestamp tie-breaking."""
+    utc = value.rstrip("Z")
+    return utc.rstrip("0").rstrip(".") if "." in utc else utc
 
 
 def _casefold_grams(text: str) -> set[str]:
@@ -1361,7 +1401,8 @@ class TranslationMemory:
 
         # 4. Long query (>=3 chars): look up source_text-only trigram document
         # frequencies via fts5vocab(tm_fts, col) so target_text never crowds out
-        # source_text, and recall Top-50 by BM25 using only the rarest 8 trigrams.
+        # source_text, and select rarest trigrams across positional strata so
+        # one rare clause cannot starve the rest of a long sentence.
         trigrams = _trigrams_unique(norm)
         seen_tri = set(trigrams)
         if norm_cf != norm.lower():
@@ -1388,20 +1429,39 @@ class TranslationMemory:
             )
             for t in chunk:
                 df_cache[t] = found_df.get(t, 0)
-        scored = sorted((df_cache[t], t) for t in trigrams if df_cache[t] > 0)
-        chosen = [t for _doc, t in scored[:_FEW_SHOT_RARE_TRIGRAMS]]
-        if not chosen:
+        present = [t for t in trigrams if df_cache[t] > 0]
+        if not present:
             return sorted(set(exact_ids + special_ids + bigram_ids))
+        chosen = _select_stratified_trigrams(present, df_cache)
+        fts_sql = (
+            f"SELECT f.rowid FROM tm_fts f CROSS JOIN tm_entries e ON e.id = f.rowid"
+            f" WHERE tm_fts MATCH ? AND e.direction = ? AND {_FEW_SHOT_ELIGIBLE_E}"
+            f" ORDER BY bm25(tm_fts) LIMIT ?"
+        )
         expr = "source_text : (" + " OR ".join(_fts_quote(t) for t in chosen) + ")"
         fts_ids = [
             row[0]
             for row in connection.execute(
-                f"SELECT f.rowid FROM tm_fts f CROSS JOIN tm_entries e ON e.id = f.rowid"
-                f" WHERE tm_fts MATCH ? AND e.direction = ? AND {_FEW_SHOT_ELIGIBLE_E}"
-                f" ORDER BY bm25(tm_fts) LIMIT ?",
+                fts_sql,
                 (expr, direction, sql_terms, sql_terms, sql_game, sql_game, _FEW_SHOT_CANDIDATE_LIMIT),
             )
         ]
+        # Bounded second pass if the first stratified batch yielded fewer than 3
+        # eligible hits (e.g. chosen rare trigrams mostly hit stale or other-direction
+        # rows) and additional present trigrams remain unqueried.
+        if len(fts_ids) < TM_FEW_SHOT_MAX_REFERENCES and len(chosen) < len(present):
+            chosen_set = set(chosen)
+            remaining = [t for t in present if t not in chosen_set]
+            second = _select_stratified_trigrams(remaining, df_cache)
+            if second:
+                expr2 = "source_text : (" + " OR ".join(_fts_quote(t) for t in second) + ")"
+                fts_ids.extend(
+                    row[0]
+                    for row in connection.execute(
+                        fts_sql,
+                        (expr2, direction, sql_terms, sql_terms, sql_game, sql_game, _FEW_SHOT_CANDIDATE_LIMIT),
+                    )
+                )
         return sorted(set(exact_ids + special_ids + bigram_ids + fts_ids))
 
     @staticmethod
@@ -1409,17 +1469,63 @@ class TranslationMemory:
         """Rank one query's candidate pool in Rust without hitting the 10k wire cap."""
         if len(entries) <= MAX_TM_ENTRIES:
             return _dispatch("few_shot", entries=entries, queries=[query])[0]
-        winners: set[tuple[str, str]] = set()
-        pool: list[dict[str, Any]] = []
+        cur_terms = query.get("current_terms_db_revision")
+        cur_game = query.get("current_game_version")
+
+        def is_known_stale(item: dict[str, Any]) -> bool:
+            e_terms = item.get("terms_db_revision")
+            e_game = item.get("game_version")
+            return (
+                (cur_terms is not None and e_terms is not None and cur_terms != e_terms)
+                or (cur_game is not None and e_game is not None and cur_game != e_game)
+            )
+
+        def is_verified_fresh(item: dict[str, Any]) -> bool:
+            e_terms = item.get("terms_db_revision")
+            e_game = item.get("game_version")
+            if cur_terms is None or e_terms is None or cur_terms != e_terms:
+                return False
+            return (cur_game is None and e_game is None) or (
+                cur_game is not None and e_game is not None and cur_game == e_game
+            )
+
+        def better_row(candidate: tuple[int, dict[str, Any]], current: tuple[int, dict[str, Any]]) -> bool:
+            c_idx, c_item = candidate
+            b_idx, b_item = current
+            c_fresh = 0 if is_verified_fresh(c_item) else 1
+            b_fresh = 0 if is_verified_fresh(b_item) else 1
+            if c_fresh != b_fresh:
+                return c_fresh < b_fresh
+            if c_item["use_count"] != b_item["use_count"]:
+                return c_item["use_count"] > b_item["use_count"]
+            c_inst = _instant_key(c_item["updated_at"])
+            b_inst = _instant_key(b_item["updated_at"])
+            if c_inst != b_inst:
+                return c_inst > b_inst
+            return c_idx < b_idx
+
+        # Keep each chunk's strongest row per winning (source, target) pair without
+        # dropping stronger provenance rows from later chunks, then let Rust rank
+        # all surviving chunk winners in original row order.
+        selected_by_index: dict[int, dict[str, Any]] = {}
+        offset = 0
         for chunk in batched(entries, MAX_TM_ENTRIES):
             chunk_list = list(chunk)
             hits = _dispatch("few_shot", entries=chunk_list, queries=[query])[0]
             hit_pairs = {(hit["source"], hit["target"]) for hit in hits}
-            for item in chunk_list:
+            best_in_chunk: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
+            for local_idx, item in enumerate(chunk_list):
                 pair = (item["source_text"], item["target_text"])
-                if pair in hit_pairs and pair not in winners:
-                    winners.add(pair)
-                    pool.append(item)
+                if pair not in hit_pairs or is_known_stale(item):
+                    continue
+                cand = (offset + local_idx, item)
+                prev = best_in_chunk.get(pair)
+                if prev is None or better_row(cand, prev):
+                    best_in_chunk[pair] = cand
+            for global_idx, item in best_in_chunk.values():
+                selected_by_index[global_idx] = item
+            offset += len(chunk_list)
+        pool = [selected_by_index[idx] for idx in sorted(selected_by_index)]
         return _dispatch("few_shot", entries=pool, queries=[query])[0]
 
     def few_shot_batch(self, sources: Sequence[str], direction: str, terms: str | None,
