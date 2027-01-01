@@ -108,21 +108,22 @@ class Checkpoint:
     def restore(self, current, *, undo):
         from .document.ownership import Document, splice_texts
         if self.replacement is not None:
-            return self.replacement, ()
+            return self.replacement, (), None
         native = current.native
         # Decision-only commands leave the text journal at the same position.
-        step = current.step if current.step_id == self.step_id else (native.undo() if undo else native.redo())
-        splices = () if step is current.step else tuple(step["splices"])
-        # Undo consecutive insertions with a single cut in both Python and Qt.
-        if len(splices) > 1:
-            side, _, end, _ = splices[0]
-            if all(row == (side, end - i - 1, end - i, "") for i, row in enumerate(splices)):
-                splices = ((side, end - len(splices), end, ""),)
+        if current.step_id == self.step_id:
+            step = current.step
+            splices = ()
+            review = None
+        else:
+            step = native.undo_to(self.step_id) if undo else native.redo_to(self.step_id)
+            splices = tuple(step["splices"])
+            review = step.get("review")
         doc = self.held()
         if doc is None or doc.session is not native:
             doc = Document(*splice_texts(current.source, current.target, splices), native, step,
                            self.request, self.revision, self.protection, current.journal)
-        return doc, splices
+        return doc, splices, review
 
 
 @dataclass(frozen=True)
@@ -134,6 +135,7 @@ class HistoryEntry:
     view: dict[str, Any] | None
     point: Checkpoint
     token: object = field(default_factory=object)
+    results_version: int = 0
 
 
 @dataclass(frozen=True)

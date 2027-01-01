@@ -87,7 +87,7 @@ REVIEW_FEATURE_AMBIGUOUS_MENTION = "ambiguous-mention-v1"
 REVIEW_FEATURE_VALUES = (REVIEW_FEATURE_AMBIGUOUS_MENTION,)
 MAX_REVIEW_FEATURES = 8
 SEGMENTATION_VERSION = "segmentation-v1"
-# segmentation-v1 with gap regions (``segmentation.pair_segments_with_gaps``);
+# segmentation-v1 with gap regions (native ``pair_segments_with_gaps``);
 # only v5 or v6 records may carry it, and one manuscript carries one label.
 GAP_SEGMENTATION_VERSION = "segmentation-v1-gaps"
 SEGMENTATION_VERSIONS_V5 = (SEGMENTATION_VERSION, GAP_SEGMENTATION_VERSION)

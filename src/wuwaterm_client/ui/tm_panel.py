@@ -80,6 +80,19 @@ class ActiveSegment:
     # Identical text and neighbours can belong to different units.
     occurrence: SegmentPair | None = None
 
+    def lookup_key(self) -> tuple[object, ...]:
+        """Fields that determine SQLite TM lookup results (excludes target/action state)."""
+        return (
+            self.source,
+            self.direction,
+            self.prev_source,
+            self.next_source,
+            self.prev_unhashable,
+            self.next_unhashable,
+            self.terms_db_revision,
+            self.game_version,
+        )
+
 
 @dataclass(frozen=True)
 class ReuseSummary:
@@ -118,6 +131,7 @@ class TranslationMemoryPanel(QFrame):
         self._active: ActiveSegment | None = None
         self._matches: list[tm.TmMatch] = []
         self._summary: ReuseSummary | None = None
+        self._loaded_lookup: tuple[tuple[object, ...], object] | None = None
 
         self.title_label = QLabel(strings.TM_PANEL_TITLE, self)
         self.title_label.setObjectName("sectionTitle")
@@ -220,7 +234,11 @@ class TranslationMemoryPanel(QFrame):
         self._body.setVisible(expanded)
         self.toggle_button.setIcon(icon("chevron-down" if expanded else "chevron-right"))
         self.toggle_button.setToolTip(strings.TM_PANEL_COLLAPSE if expanded else strings.TM_PANEL_EXPAND)
-        self._read_candidates()
+        if expanded:
+            if self._can_reuse_matches(self._active):
+                self._sync_active_controls()
+            else:
+                self._read_candidates()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -248,10 +266,40 @@ class TranslationMemoryPanel(QFrame):
     def summary(self) -> ReuseSummary | None:
         return self._summary
 
+    def _can_reuse_matches(self, active: ActiveSegment | None) -> bool:
+        memory = self._memory
+        if (
+            active is None
+            or memory is None
+            or not memory.usable
+            or self._loaded_lookup is None
+            or not self._body.isVisibleTo(self.window())
+            or not active.source.strip()
+            or len(active.source) > MAX_SOURCE
+        ):
+            return False
+        return self._loaded_lookup == (active.lookup_key(), memory.reference_revision())
+
+    def _sync_active_controls(self) -> None:
+        active = self._active
+        if active is None:
+            return
+        self._set_actions_enabled(active.confirmable and bool(active.target.strip()), True)
+        if not self._matches:
+            self._set_notice(
+                strings.TM_PANEL_CONFIRM_NOT_READY
+                if not active.confirmable and active.target.strip()
+                else strings.TM_PANEL_NO_MATCH
+            )
+
     def set_context(self, active: ActiveSegment | None) -> None:
         """The segment the matches are read for, or None when there is none."""
         self._active = active
-        self.refresh()
+        self.clear_reuse()
+        if self._can_reuse_matches(active):
+            self._sync_active_controls()
+            return
+        self._read_candidates()
 
     def refresh(self) -> None:
         """Re-read the memory for the current segment. Reads only.
@@ -261,27 +309,33 @@ class TranslationMemoryPanel(QFrame):
         workbench sets it again after a refresh when it still applies.
         """
         self.clear_reuse()
+        self._loaded_lookup = None
         self._read_candidates()
 
     def _read_candidates(self) -> None:
-        self._matches = []
-        self._clear_hits()
         if not self._body.isVisibleTo(self.window()):
+            if self._loaded_lookup is not None and (
+                self._active is None or self._active.lookup_key() != self._loaded_lookup[0]
+            ):
+                self._loaded_lookup = None
             return
+        self._matches = []
+        self._loaded_lookup = None
+        self._clear_hits()
         memory = self._memory
         if memory is None:
             self.count_label.setText("")
             self._set_notice(strings.TM_PANEL_NO_MEMORY)
             self._set_actions_enabled(False, False)
             return
-        total = strings.TM_PANEL_COUNT.format(n=len(memory) if memory.usable else 0)
-        self.count_label.setText(total)
         if not memory.usable:
+            self.count_label.setText(strings.TM_PANEL_COUNT.format(n=0))
             self._set_notice(strings.TM_PANEL_UNUSABLE.format(reason=refusal_text(memory.error)))
             self._set_actions_enabled(False, False)
             return
         active = self._active
         if active is None:
+            self.count_label.setText(strings.TM_PANEL_COUNT.format(n=len(memory)))
             self._set_notice(strings.TM_PANEL_NO_SEGMENT)
             self._set_actions_enabled(False, True)
             return
@@ -289,17 +343,20 @@ class TranslationMemoryPanel(QFrame):
             # A target-only gap (a pairing's unpaired target): nothing to look
             # up, and a lookup of blank text is a refused value, not a broken
             # file. Saying the file is broken here would be a false alarm.
+            self.count_label.setText(strings.TM_PANEL_COUNT.format(n=len(memory)))
             self._set_notice(strings.TM_PANEL_NO_SOURCE)
             self._set_actions_enabled(False, True)
             return
         if len(active.source) > MAX_SOURCE:
             # Longer than the store holds: skip memory lookup, but keep Confirm
             # enabled so a recognized long paragraph can still be protected.
+            self.count_label.setText(strings.TM_PANEL_COUNT.format(n=len(memory)))
             self._set_notice(strings.TM_PANEL_SOURCE_TOO_LONG.format(
                 length=len(active.source), max=MAX_SOURCE))
             self._set_actions_enabled(active.confirmable and bool(active.target.strip()), True)
             return
         self._set_actions_enabled(active.confirmable and bool(active.target.strip()), True)
+        count_out: list[int] = []
         try:
             self._matches = memory.lookup_segment(
                 active.source,
@@ -311,12 +368,18 @@ class TranslationMemoryPanel(QFrame):
                 current_terms_db_revision=active.terms_db_revision,
                 current_game_version=active.game_version,
                 limit=MAX_LISTED_MATCHES,
+                count_out=count_out,
             )
         except (tm.TmError, OSError) as error:
+            self.count_label.setText(strings.TM_PANEL_COUNT.format(n=0))
             self._set_notice(strings.TM_PANEL_UNUSABLE.format(reason=refusal_text(error)))
             self._set_actions_enabled(False, False)
             return
+        total_count = count_out[0] if count_out else len(memory)
+        total = strings.TM_PANEL_COUNT.format(n=total_count)
+        self._loaded_lookup = (active.lookup_key(), memory.reference_revision())
         if not self._matches:
+            self.count_label.setText(total)
             self._set_notice(
                 strings.TM_PANEL_CONFIRM_NOT_READY
                 if not active.confirmable and active.target.strip()

@@ -10,6 +10,7 @@ from dataclasses import asdict, replace
 
 import pytest
 
+from segment_fixture import pair_segments, pair_segments_with_gaps
 from wuwaterm_client import segmentation as seg
 
 
@@ -37,7 +38,7 @@ def pytest_generate_tests(metafunc):
 
 
 def _pairs(case):
-    return seg.pair_segments(case["source"], case["target"], seg.SEGMENT_LIMIT, case["alignments"])
+    return pair_segments(case["source"], case["target"], seg.SEGMENT_LIMIT, case["alignments"])
 
 
 def test_fixture_header_matches_module_constants(contract_source):
@@ -69,7 +70,7 @@ def test_pair_case_matches_fixture(contract_source, pair_name):
 
 
 def _ready_pair(source: str, target: str) -> seg.SegmentPair:
-    pairs = seg.pair_segments(source, target)
+    pairs = pair_segments(source, target)
     assert [p.status for p in pairs] == [seg.STATUS_READY]
     return pairs[0]
 
@@ -87,7 +88,7 @@ def test_pair_is_sendable_accepts_a_ready_pair():
     ],
 )
 def test_pair_is_sendable_rejects_non_ready_statuses(source, target, status):
-    pairs = seg.pair_segments(source, target)
+    pairs = pair_segments(source, target)
     assert [p.status for p in pairs] == [status]
     assert not seg.pair_is_sendable(pairs[0], source, target)
 
@@ -111,21 +112,12 @@ def test_pair_is_sendable_rejects_hand_built_violations():
 
 
 def test_utf16_helpers_with_astral_and_crlf():
+    kernel = seg._native_kernel
     text = "a😀b\r\nc"
-    assert [seg.utf16_index(text, i) for i in range(len(text) + 1)] == [0, 1, 3, 4, 5, 6, 7]
-    assert seg.scalar_index(text, 0) == 0
-    assert seg.scalar_index(text, 1) == 1
-    assert seg.scalar_index(text, 2) is None  # inside the surrogate pair
-    assert seg.scalar_index(text, 3) == 2
-    assert seg.scalar_index(text, 5) == 4  # LF after CR
-    assert seg.scalar_index(text, 7) == len(text)
-    assert seg.scalar_index(text, 8) is None
-    assert seg.scalar_index(text, 1 << 80) is None
-    assert seg.scalar_index(text, -1) is None
+    assert [int(kernel.scalar_to_utf16(text, i)) for i in range(len(text) + 1)] == [0, 1, 3, 4, 5, 6, 7]
     for i in range(len(text) + 1):
-        assert seg.scalar_index(text, seg.utf16_index(text, i)) == i
-    with pytest.raises(IndexError):
-        seg.utf16_index(text, len(text) + 1)
+        u16 = int(kernel.scalar_to_utf16(text, i))
+        assert int(kernel.utf16_to_scalar(text, u16)) == i
 
 
 def test_segmentation_uses_pinned_native_kernel(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -134,7 +126,7 @@ def test_segmentation_uses_pinned_native_kernel(monkeypatch: pytest.MonkeyPatch)
     assert seg.verify_native_kernel() == seg.KERNEL_SOURCE_COMMIT
     assert kernel.SOURCE_COMMIT == seg.KERNEL_SOURCE_COMMIT
     assert kernel.KERNEL_VERSION == seg.EXPECTED_KERNEL_VERSION
-    assert seg.pair_segments_with_gaps("你好。", "Hello.")[1] == seg.SEGMENTATION_VERSION
+    assert pair_segments_with_gaps("你好。", "Hello.")[1] == seg.SEGMENTATION_VERSION
 
     with pytest.raises(RuntimeError, match="SOURCE_COMMIT mismatch"):
         seg.verify_native_kernel("0" * 40)

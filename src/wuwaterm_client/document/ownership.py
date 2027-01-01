@@ -140,9 +140,9 @@ class Document:
                        restored_protection=detached)
 
 
-def edit(doc, side, start=None, end=None, text=None, *, texts=None):
+def edit(doc, side, start=None, end=None, text=None, *, texts=None, coalesce=False):
     if isinstance(side, str):
-        step = doc.native.edit_text(side, start, end, text)
+        step = doc.native.edit_text(side, start, end, text, coalesce=coalesce)
         edits = [(side, start, end, text)]
     elif not side:
         return doc

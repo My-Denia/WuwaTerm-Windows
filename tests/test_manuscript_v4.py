@@ -17,10 +17,10 @@ from pathlib import Path
 
 import pytest
 
+from segment_fixture import pair_segments
 from test_manuscript import assert_upgrade
 from wuwaterm_client import manuscript
 from wuwaterm_client import segment_records as sr
-from wuwaterm_client.segmentation import pair_segments
 
 
 def _sha(text: str) -> str:

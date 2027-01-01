@@ -28,7 +28,6 @@ import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Context, Decimal
-from functools import lru_cache
 from types import ModuleType
 from typing import Any
 
@@ -164,11 +163,6 @@ def valid_response(body: Any, request: Mapping[str, Any]) -> bool:
     return True
 
 
-# ``batches`` runs on every refresh to restate the Layer 1 card, and it measures a
-# segment by encoding it to JSON. A segment's bytes depend on its own three fields
-# only, so a bounded memo keeps an unchanged document from re-encoding 2000 cores
-# per keystroke; segments are at most ``SEGMENT_LIMIT`` scalars a side.
-@lru_cache(maxsize=8192)
 def _segment_bytes(segment_id: str, source: str, target: str) -> int:
     return len(encode({"segment_id": segment_id, "source": source, "target": target}))
 
@@ -258,14 +252,6 @@ def covers(category: str, source_span: Mapping | None, target_span: Mapping | No
 CHECKED_STATUSES = (STATUS_READY, STATUS_UNTRANSLATED)
 
 
-# The Layer 1 card and the segment list are restated on every refresh, and each
-# restatement hashes every segment's two cores to look up a stored result. A core's
-# hash is a pure function of that core text, so a bounded memo keeps an unchanged
-# document from hashing the same cores again on every keystroke; cores are at most
-# ``SEGMENT_LIMIT`` scalars, so the retention is small. The bound holds both cores of
-# a 2000-segment document (4000 hashes) twice over: a cache smaller than the working
-# set would evict on every pass and never hit.
-@lru_cache(maxsize=8192)
 def _hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -289,6 +275,26 @@ class Item:
 
 def checkable(pair: Any, source: str) -> bool:
     return pair.status in CHECKED_STATUSES and bool(source[pair.source.core_start:pair.source.core_end].strip())
+
+
+def pair_over_side_limit(pair: Any) -> bool:
+    return (
+        pair.source.core_end - pair.source.core_start > MAX_SIDE_SCALARS
+        or pair.target.core_end - pair.target.core_start > MAX_SIDE_SCALARS
+    )
+
+
+def count_checkable(pairs: Sequence[Any], source: str) -> tuple[int, int]:
+    """Count checkable segments and those exceeding the side limit, without hashing or JSON encoding."""
+    total = 0
+    skipped = 0
+    for pair in pairs:
+        if not checkable(pair, source):
+            continue
+        total += 1
+        if pair_over_side_limit(pair):
+            skipped += 1
+    return total, skipped
 
 
 def items(pairs: Sequence[Any], source: str, target: str) -> list[Item]:
@@ -370,14 +376,19 @@ class View:
 
 def views(pairs: Sequence[Any], source: str, target: str, state: State) -> list[View]:
     """The Layer 1 view of every segment of the current pairing, in order."""
+    fingerprints = getattr(pairs, "fingerprints", None) if state.results else None
     out = []
     for pair in pairs:
         ok = checkable(pair, source)
         result = None
         if ok and state.results:
-            s_core = source[pair.source.core_start:pair.source.core_end]
-            t_core = target[pair.target.core_start:pair.target.core_end]
-            stored = state.results.get(key_of(s_core, t_core))
+            if fingerprints is not None:
+                key = tuple(fingerprints(pair.index))
+            else:
+                s_core = source[pair.source.core_start:pair.source.core_end]
+                t_core = target[pair.target.core_start:pair.target.core_end]
+                key = key_of(s_core, t_core)
+            stored = state.results.get(key)
             if stored is not None:
                 result = {**stored, "findings": [
                     {"rule_id": f["rule_id"], "source_span": _shift(f["source_span"], pair.source.core_start),

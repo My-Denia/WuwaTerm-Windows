@@ -1,18 +1,13 @@
 """Client adapter for ``segmentation-v1`` / ``segmentation-v1-gaps`` backed by ``_wuwaterm_text_kernel``.
 
-Delegates segmentation, bilingual pairing, gap-tolerant pairing, text span
-primitives, and UTF-16 coordinate conversion to the shared Core Rust PyO3
-extension built from the commit pinned by KERNEL_SOURCE_COMMIT.
-The extension is loaded, and its frozen ``isdigit()`` table aligned with the
-running Python, by :mod:`wuwaterm.native_kernel`; this module
-only pins which build it must be. All offsets are Unicode scalar
-indices; convert UTF-16 code-unit offsets with ``utf16_index`` /
-``scalar_index``.
+Pins and verifies the shared Core Rust PyO3 extension built from the commit in
+``KERNEL_SOURCE_COMMIT``, aligns its frozen ``isdigit()`` table with the
+running Python via :mod:`wuwaterm.native_kernel`, and exposes the shared
+``Region`` / ``SegmentPair`` types and sendability check.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from wuwaterm.native_kernel import require_native_module
@@ -112,63 +107,6 @@ def _paragraph_ranges(text: str) -> list[tuple[int, int]]:
     return [(int(start), int(end)) for start, end in _native_kernel.paragraph_ranges(text)]
 
 
-def _check_limit(limit: int) -> None:
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
-        raise ValueError("limit must be positive")
-
-
-def _materialize_pairs(
-    rows: Sequence[tuple[int, str, bool, tuple[int, int, int, int], tuple[int, int, int, int]]],
-) -> list[SegmentPair]:
-    return [
-        SegmentPair(
-            index=idx,
-            status=status,
-            hard_cut=hard_cut,
-            source=Region(*src),
-            target=Region(*tgt),
-        )
-        for idx, status, hard_cut, src, tgt in rows
-    ]
-
-
-def pair_segments(
-    source: str,
-    target: str,
-    limit: int = SEGMENT_LIMIT,
-    alignments: Sequence[Mapping] | None = None,
-) -> list[SegmentPair]:
-    """Pair source and target text for semantic review."""
-    _check_limit(limit)
-    return _materialize_pairs(_native_kernel.pair_segments(source, target, limit, alignments))
-
-
-def alignments_leave_gaps(
-    source: str, target: str, alignments: Sequence[Mapping] | None
-) -> bool:
-    """Explicit alignments that leave a non-WS scalar outside every span on either side."""
-    if not alignments:
-        return False
-    _, version = _native_kernel.pair_segments_with_gaps(
-        source, target, SEGMENT_LIMIT, alignments
-    )
-    return version == GAP_SEGMENTATION_VERSION
-
-
-def pair_segments_with_gaps(
-    source: str,
-    target: str,
-    limit: int = SEGMENT_LIMIT,
-    alignments: Sequence[Mapping] | None = None,
-) -> tuple[list[SegmentPair], str]:
-    """Pairs of a draft under its pairing label, and that label."""
-    _check_limit(limit)
-    rows, version = _native_kernel.pair_segments_with_gaps(
-        source, target, limit, alignments
-    )
-    return _materialize_pairs(rows), str(version)
-
-
 def _region_ok(text: str, region: Region, limit: int) -> bool:
     return (
         0 <= region.start <= region.core_start < region.core_end <= region.end <= len(text)
@@ -185,18 +123,3 @@ def pair_is_sendable(
         and _region_ok(source, pair.source, limit)
         and _region_ok(target, pair.target, limit)
     )
-
-
-def utf16_index(text: str, scalar_index: int) -> int:
-    """UTF-16 code unit offset of a scalar offset (0..len(text))."""
-    if not 0 <= scalar_index <= len(text):
-        raise IndexError("scalar index out of range")
-    return int(_native_kernel.scalar_to_utf16(text, scalar_index))
-
-
-def scalar_index(text: str, utf16_index: int) -> int | None:
-    """Scalar offset of a UTF-16 offset; None inside a surrogate pair or out of range."""
-    if utf16_index < 0 or utf16_index > 2 * len(text):
-        return None
-    idx = int(_native_kernel.utf16_to_scalar(text, utf16_index))
-    return idx if _native_kernel.scalar_to_utf16(text, idx) == utf16_index else None

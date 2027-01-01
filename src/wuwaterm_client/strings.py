@@ -727,7 +727,7 @@ MANUSCRIPT_RECONFIRM_NEEDED = "当前译文与疑点记录的位置不一致，�
 MANUSCRIPT_DECISIONS_FULL = "处理记录已满或稿件超过大小上限，这条决定没有记录；请先保存并整理稿件。"
 MANUSCRIPT_ALL_HANDLED = "所有疑点都已处理。"
 MANUSCRIPT_SEGMENTS_NOTE = "长稿按段检查，原文和译文每段各限 1,800 字。"
-MANUSCRIPT_SEGMENT_ITEM = "第 {number} 段 · {status}（原文 {source} 字，译文 {target} 字）"
+MANUSCRIPT_SEGMENT_ITEM = "第 {number} 段 · {status}\n（原文 {source} 字，译文 {target} 字）"
 MANUSCRIPT_SEGMENT_STATUS = {
     "reviewed": "已检查",
     "screened": "已筛查",
@@ -980,6 +980,8 @@ MANUSCRIPT_CONSISTENCY_TITLE = "跨段一致性（{n} 项）"
 MANUSCRIPT_CONSISTENCY_NOTE = "点段号对照原译文。批量替换可一次撤销。"
 MANUSCRIPT_CONSISTENCY_TRUNCATED_NOTE = "稿件超出本地扫描上限，当前仅展示部分结果，自动统一已暂停。"
 MANUSCRIPT_CONSISTENCY_OVERVIEW_NONE = "跨段一致性：0 项"
+MANUSCRIPT_CONSISTENCY_OVERVIEW_CHECKING = "跨段一致性：检查中…"
+MANUSCRIPT_CONSISTENCY_OVERVIEW_FAILED = "跨段一致性：检查失败"
 MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT = "跨段一致性：{n} 项冲突"
 MANUSCRIPT_CONSISTENCY_PICK = "选词核对"
 MANUSCRIPT_CONSISTENCY_OCCURRENCE = "定位「{name}」出现的位置"
