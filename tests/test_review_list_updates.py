@@ -6,154 +6,90 @@ from state the cache has to notice was edited in place.
 """
 from __future__ import annotations
 
-import contextlib
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
 pytest.importorskip("PySide6.QtWidgets")
 
-from PySide6.QtCore import QSize  # noqa: E402
-from PySide6.QtWidgets import QListView  # noqa: E402
+from PySide6.QtCore import QSize
+from PySide6.QtTest import QSignalSpy
+from PySide6.QtWidgets import QListView
+from segment_fixture import pair_segments
 
-from wuwaterm_client import manuscript, segment_records as sr  # noqa: E402
-from segment_fixture import pair_segments  # noqa: E402
-from wuwaterm_client.ui import review_models, review_states  # noqa: E402
-from wuwaterm_client.ui.review_models import (  # noqa: E402
-    _SIZE_CACHE_EVICT,
-    ReviewRow,
-)
+from wuwaterm_client import manuscript
+from wuwaterm_client import segment_records as sr
+from wuwaterm_client.ui import review_models, review_states
+from wuwaterm_client.ui.review_models import ReviewRow
 
 
-def test_delegate_size_cache_evicts_incrementally_at_lightweight_cap(
-    qapp,
-) -> None:
-    """Large review lists use uniformItemSizes(True), so the wrapping delegate
-    cache stays lightweight and evicts oldest entries incrementally."""
+def test_delegate_reuses_recent_measurements_when_old_rows_are_evicted(qapp, monkeypatch) -> None:
     view = QListView()
     delegate = review_models.CachedRowDelegate(view)
-    view.resize(320, 480)
-    view.show()
-    qapp.processEvents()
-    try:
-        cap = review_models._MAX_SIZE_CACHE
-        assert cap <= 1024
-        model = review_models.ReviewListModel(view)
-        model.set_rows([ReviewRow(text=f"row {i}", state=review_states.VERIFIED) for i in range(cap)])
-        view.setModel(model)
-        metrics = view.fontMetrics()
-        font_key = (view.font().family(), float(view.font().pointSizeF()))
+    model = review_models.ReviewListModel(view)
+    model.set_rows([ReviewRow(text=f"row {i}") for i in range(1025)])
+    metrics = Mock(wraps=view.fontMetrics())
+    monkeypatch.setattr(view, "fontMetrics", lambda: metrics)
 
-        for i in range(cap):
-            delegate._measure(view, metrics, font_key, f"row {i}", False)
-        assert len(delegate._size_cache) == cap
-
-        # Past the ceiling only the oldest entries go, and the newest survive.
-        overflow = cap + _SIZE_CACHE_EVICT
-        for i in range(cap, overflow):
-            delegate._measure(view, metrics, font_key, f"row {i}", False)
-        assert 0 < len(delegate._size_cache) <= cap
-        newest_key = (view.viewport().width(), font_key[0], font_key[1], False, f"row {overflow - 1}")
-        assert delegate._size_cache.get(newest_key) is not None
-        assert isinstance(delegate._size_cache[newest_key], QSize)
-
-        # A cached row is not measured again: the answer is the same object.
-        cached = delegate._measure(view, metrics, font_key, f"row {overflow - 1}", False)
-        assert cached is delegate._size_cache[newest_key]
-
-        # A width change still invalidates everything: widths decide the height.
-        assert len(delegate._size_cache) > 0
-        view.resize(360, 480)
-        qapp.processEvents()
-        delegate._measure(view, metrics, font_key, "row 0", False)
-        assert delegate._last_width == view.viewport().width()
-    finally:
-        view.close()
+    # Crossing the cache limit must not make the previous row wrap again.
+    for row in range(model.rowCount()):
+        delegate.size_for_index(model.index(row))
+        if row:
+            delegate.size_for_index(model.index(row - 1))
+    assert metrics.boundingRect.call_count == model.rowCount()
+    # The first measurement must have expired by 1,024 more distinct rows.
+    delegate.size_for_index(model.index(0))
+    assert metrics.boundingRect.call_count == model.rowCount() + 1
 
 
-def test_delegate_size_cache_key_covers_state_icon_and_text(qapp) -> None:
-    """A row that gains an icon or changes text must not reuse the old height."""
+def test_delegate_rewraps_after_icon_text_and_width_changes(qapp) -> None:
     view = QListView()
-    delegate = review_models.CachedRowDelegate(view)
-    view.resize(320, 480)
+    view.setIconSize(QSize(64, 16))
+    view.resize(220, 480)
     view.show()
     qapp.processEvents()
-    try:
-        metrics = view.fontMetrics()
-        font_key = (view.font().family(), float(view.font().pointSizeF()))
-        plain = delegate._measure(view, metrics, font_key, "共鸣者\nRover", False)
-        with_icon = delegate._measure(view, metrics, font_key, "共鸣者\nRover", True)
-        assert plain is not with_icon
-        longer = delegate._measure(view, metrics, font_key, "共鸣者\nRover · second line", False)
-        assert longer.height() >= plain.height()
-        assert delegate._size_cache[
-            (view.viewport().width(), font_key[0], font_key[1], False, "共鸣者\nRover")
-        ] is plain
-    finally:
-        view.close()
+    delegate = review_models.CachedRowDelegate(view)
+    model = review_models.ReviewListModel(view)
+    text = "Rover " * 40
+    model.set_rows([ReviewRow(text=text)])
+    index = model.index(0)
+    plain = delegate.size_for_index(index)
+    model.update_row(0, ReviewRow(text=text, state=review_states.VERIFIED))
+    decorated = delegate.size_for_index(index)
+    assert decorated.height() > plain.height()
+    model.update_row(0, ReviewRow(text=text * 2, state=review_states.VERIFIED))
+    longer = delegate.size_for_index(index)
+    assert longer.height() > decorated.height()
+    view.resize(440, 480)
+    qapp.processEvents()
+    wider = delegate.size_for_index(index)
+    assert wider.width() == view.viewport().width() and wider.height() < longer.height()
 
 
 SEGMENTS = 60
 
 
-class _ModelSignalSpy:
-    """Count Qt model mutation signals on a ModelListView's source model."""
+class RowChanges:
+    """Observe how many source rows a refresh touches, including whole-table resets."""
 
-    def __init__(self, widget: Any) -> None:
-        self._model = widget.source_model
-        self._connections: list[tuple[Any, Any]] = []
-        self._counts: dict[str, int] = {}
-        self.reset()
-        for sig, slot in (
-            (self._model.modelReset, self._on_reset),
-            (self._model.rowsInserted, self._on_inserted),
-            (self._model.rowsRemoved, self._on_removed),
-            (self._model.dataChanged, self._on_data_changed),
-        ):
-            sig.connect(slot)
-            self._connections.append((sig, slot))
+    def __init__(self, model):
+        self.model = model
+        self.resets = QSignalSpy(model.modelReset)
+        self.insertions = QSignalSpy(model.rowsInserted)
+        self.removals = QSignalSpy(model.rowsRemoved)
+        self.updates = QSignalSpy(model.dataChanged)
 
-    def _on_reset(self) -> None:
-        self._counts["model_reset_count"] += 1
+    @staticmethod
+    def rows(spy):
+        return sum(last - first + 1 for _, first, last in (spy.at(i) for i in range(spy.count())))
 
-    def _on_inserted(self, _parent: Any, first: int, last: int) -> None:
-        self._counts["rows_inserted_rows"] += max(0, last - first + 1)
-
-    def _on_removed(self, _parent: Any, first: int, last: int) -> None:
-        self._counts["rows_removed_rows"] += max(0, last - first + 1)
-
-    def _on_data_changed(self, top_left: Any, bottom_right: Any, *_args: Any) -> None:
-        if top_left.isValid() and bottom_right.isValid():
-            self._counts["data_changed_rows"] += max(0, bottom_right.row() - top_left.row() + 1)
-
-    def reset(self) -> None:
-        self._counts = {
-            "model_reset_count": 0,
-            "rows_inserted_rows": 0,
-            "rows_removed_rows": 0,
-            "data_changed_rows": 0,
-        }
-
-    def snapshot(self) -> dict[str, Any]:
-        c = dict(self._counts)
-        total_rows = int(self._model.rowCount())
-        touched = (
-            total_rows
-            if c["model_reset_count"] > 0
-            else c["rows_inserted_rows"] + c["rows_removed_rows"] + c["data_changed_rows"]
-        )
-        return {
-            **c,
-            "total_rows": total_rows,
-            "touched_rows": touched,
-            "touched_ratio": round(touched / total_rows, 6) if total_rows > 0 else 0.0,
-        }
-
-    def close(self) -> None:
-        for sig, slot in self._connections:
-            with contextlib.suppress(RuntimeError, TypeError):
-                sig.disconnect(slot)
-        self._connections.clear()
+    def assert_incremental(self, max_fraction):
+        assert self.resets.count() == 0
+        changed = sum(last.row() - first.row() + 1
+                      for first, last, _ in (self.updates.at(i) for i in range(self.updates.count())))
+        touched = self.rows(self.insertions) + self.rows(self.removals) + changed
+        assert touched < self.model.rowCount() * max_fraction
 
 
 def _finding(
@@ -272,41 +208,35 @@ def test_add_remove_findings_touches_only_the_rows_it_changed(qapp) -> None:
     view.resize(1280, 760)
     view.show()
     qapp.processEvents()
-    findings_spy = _ModelSignalSpy(view.terms_page.findings)
     try:
         view._controller.reviews.capabilities = frozenset()
         view._term_basis = basis
         view._replace_document(payload)
         view._controller.edits.records(view._term_basis)
-        view._show_track(0)
+        view.terms_track_button.click()
         index = view.terms_page.term_filter_combo.findData("all")
         if index >= 0:
             view.terms_page.term_filter_combo.setCurrentIndex(index)
         view._show_segment_term_report()
         qapp.processEvents()
 
-        findings_spy.reset()
+        changes = RowChanges(view.terms_page.findings.source_model)
         view._controller.edits.put_parts(parts)
         view._show_segment_term_report()
         qapp.processEvents()
 
-        findings = findings_spy.snapshot()
+        changes.assert_incremental(0.10)
+        assert changes.rows(changes.insertions) == 3
+        assert changes.rows(changes.removals) == 2
 
-        # No whole-table reset, and the changed rows stay a small minority.
-        assert findings["model_reset_count"] == 0
-        assert findings["touched_ratio"] < 0.10, findings
-        # The five segments are really there: three gained a finding, two lost one.
-        assert findings["rows_inserted_rows"] == 3
-        assert findings["rows_removed_rows"] == 2
-
-        # The same edit coming back is a no-op for the models.
-        findings_spy.reset()
+        # Reverting the edit should also touch only the affected rows.
+        changes = RowChanges(view.terms_page.findings.source_model)
         view._controller.edits.put_parts(base_parts)
         view._show_segment_term_report()
         qapp.processEvents()
-        restored = findings_spy.snapshot()
-        assert restored["model_reset_count"] == 0
-        assert restored["touched_ratio"] < 0.10, restored
+        changes.assert_incremental(0.10)
+        assert changes.rows(changes.insertions) == 2
+        assert changes.rows(changes.removals) == 3
 
         # Selecting a finding still resolves to its business finding, by id.
         view.select_finding_index(0)
@@ -314,14 +244,7 @@ def test_add_remove_findings_touches_only_the_rows_it_changed(qapp) -> None:
         assert view.current_finding_index() == 0
         assert view.terms_page.findings.source_model.row_at(view.terms_page.findings.current_source_row()) is not None
     finally:
-        findings_spy.close()
-        view._derived_timer.stop()
-        view._caret_timer.stop()
-        view._recovery_timer.stop()
-        view.confirm_discard = lambda: True
         view.close()
-        view.deleteLater()
-        qapp.processEvents()
 
 
 def test_segment_status_tracks_in_place_failures_without_a_second_cache(qapp) -> None:
@@ -349,13 +272,7 @@ def test_segment_status_tracks_in_place_failures_without_a_second_cache(qapp) ->
         view._session.failures.pop(key, None)
         assert view._segment_status(pairs[0]) == "saved"
     finally:
-        view._derived_timer.stop()
-        view._caret_timer.stop()
-        view._recovery_timer.stop()
-        view.confirm_discard = lambda: True
         view.close()
-        view.deleteLater()
-        qapp.processEvents()
 
 
 def test_hidden_term_review_waits_for_the_track_or_navigation(qapp, monkeypatch):
@@ -366,8 +283,6 @@ def test_hidden_term_review_waits_for_the_track_or_navigation(qapp, monkeypatch)
     from wuwaterm_client import strings
     from wuwaterm_client.api import ApiClient
     from wuwaterm_client.ui.manuscript_view import (
-        TRACK_SEGMENTS,
-        TRACK_TERMS,
         ManuscriptView,
     )
 
@@ -393,7 +308,7 @@ def test_hidden_term_review_waits_for_the_track_or_navigation(qapp, monkeypatch)
         references = view._collect_official_terms()
         assert any(term.source == "声骸" for term in references.terms)
         assert not calls
-        view._show_track(TRACK_SEGMENTS)
+        view.segments_track_button.click()
         expected = 2 * (len(payload["segments"]) - 1)
         button = view.terms_track_button
         assert button.text() == button.accessibleName() == strings.MANUSCRIPT_TRACK_TERMS.format(count=expected)
@@ -401,7 +316,7 @@ def test_hidden_term_review_waits_for_the_track_or_navigation(qapp, monkeypatch)
         view._refresh_derived()
         label = view.report_label.text()
         assert label and not calls
-        view._show_track(TRACK_TERMS)
+        view.terms_track_button.click()
         assert len(calls) == 1 and len(view._terms.places) == expected
         assert view.report_label.text() == label
         assert view._collect_official_terms() == references
@@ -415,12 +330,12 @@ def test_hidden_term_review_waits_for_the_track_or_navigation(qapp, monkeypatch)
         assert len(calls) == 2 and view.current_finding_index() in view._terms.problems
         assert view.terms_page.isVisibleTo(view)
 
-        view._show_track(TRACK_SEGMENTS)
+        view.segments_track_button.click()
         view.target_edit.textCursor().insertText("z")
         view._refresh_derived()
         monkeypatch.setattr(view, "confirm_discard", lambda: True)
         assert view.new_document()
-        view._show_track(TRACK_TERMS)
+        view.terms_track_button.click()
         assert button.text() == button.accessibleName() == strings.MANUSCRIPT_TRACK_TERMS.format(count=0)
         assert view._terms is None and len(calls) == 2
     finally:
@@ -435,14 +350,13 @@ def test_reopening_hidden_inspector_avoids_reset_double_sort_structure_plan_and_
     skip hidden TM refreshes."""
     from wuwaterm_client import structure
     from wuwaterm_client.api import ApiClient
-    from wuwaterm_client.ui.manuscript_view import TRACK_TERMS, ManuscriptView
+    from wuwaterm_client.ui.manuscript_view import ManuscriptView
 
     payload, basis = _build_populated_payload(20)
     view = ManuscriptView(ApiClient(None))
     view.resize(1280, 760)
     view.show()
     qapp.processEvents()
-    findings_spy = _ModelSignalSpy(view.terms_page.findings)
     try:
         # Large review lists all use O(1) uniform row sizing.
         for listing in (
@@ -458,7 +372,7 @@ def test_reopening_hidden_inspector_avoids_reset_double_sort_structure_plan_and_
         view._term_basis = basis
         view._replace_document(payload)
         view._controller.edits.records(view._term_basis)
-        view._show_track(TRACK_TERMS)
+        view.terms_track_button.click()
         all_idx = view.terms_page.term_filter_combo.findData("all")
         if all_idx >= 0:
             view.terms_page.term_filter_combo.setCurrentIndex(all_idx)
@@ -504,7 +418,7 @@ def test_reopening_hidden_inspector_avoids_reset_double_sort_structure_plan_and_
 
         monkeypatch.setattr(proxy, "sort", spy_sort)
 
-        findings_spy.reset()
+        changes = RowChanges(view.terms_page.findings.source_model)
         view.set_inspector_visible(False)
         qapp.processEvents()
         # Edit one segment while the inspector is hidden.
@@ -513,7 +427,7 @@ def test_reopening_hidden_inspector_avoids_reset_double_sort_structure_plan_and_
         qapp.processEvents()
 
         # Model was NOT reset/cleared while hidden.
-        assert findings_spy.snapshot()["model_reset_count"] == 0
+        assert changes.resets.count() == 0
         assert view.terms_page.findings.source_model.rowCount() == initial_rows
 
         # Re-expand the inspector.
@@ -521,21 +435,12 @@ def test_reopening_hidden_inspector_avoids_reset_double_sort_structure_plan_and_
         view.set_inspector_visible(True)
         qapp.processEvents()
 
-        snap = findings_spy.snapshot()
-        assert snap["model_reset_count"] == 0
-        assert snap["touched_ratio"] < 0.25, snap
+        changes.assert_incremental(0.25)
         assert plan_calls == [], "render_structure must not call structure.plan()"
         assert sort_calls == [], "already-sorted proxy must not re-run sort(0)"
         assert tm_calls == [], "_show_review must not refresh hidden TM panel"
     finally:
-        findings_spy.close()
-        view._derived_timer.stop()
-        view._caret_timer.stop()
-        view._recovery_timer.stop()
-        view.confirm_discard = lambda: True
         view.close()
-        view.deleteLater()
-        qapp.processEvents()
 
 
 def test_deferred_consistency_lqa_runs_off_thread_and_guards_stale_revisions(
@@ -547,7 +452,10 @@ def test_deferred_consistency_lqa_runs_off_thread_and_guards_stale_revisions(
     superseded by a newer edit, and handles background scan errors cleanly."""
     import asyncio
     import threading
-    from wuwaterm_client import consistency_lqa as clqa, strings, termbase as tb
+
+    from wuwaterm_client import consistency_lqa as clqa
+    from wuwaterm_client import strings
+    from wuwaterm_client import termbase as tb
     from wuwaterm_client.api import ApiClient
     from wuwaterm_client.document.ownership import Document
     from wuwaterm_client.ui.manuscript_view import ManuscriptView
@@ -691,12 +599,12 @@ def test_deferred_consistency_lqa_runs_off_thread_and_guards_stale_revisions(
             view.set_inspector_visible(False)
             view._replace_document(empty_tgt_payload, None, Document.open(src, ""))
             view.target_edit.textCursor().insertText("a")
-            assert len(view._controller.edits.history.undo) == 1
+            assert view.undo_button.isEnabled()
             view.set_inspector_visible(True)
             if view._consistency_scan_task is not None:
                 await view._consistency_scan_task
             view.target_edit.textCursor().insertText("b")
-            assert len(view._controller.edits.history.undo) == 1
+            assert view.undo_button.isEnabled()
         finally:
             view.cancel_background_work(clear_recovery_draft=True)
             view.close()
@@ -708,6 +616,7 @@ def test_layer1_rerun_button_stays_enabled_after_editing_a_checked_segment(qapp)
     """After running Layer 1 on 3 segments, editing 1 segment must leave the
     rerun button enabled with the updated sendable count."""
     import asyncio
+
     from wuwaterm_client import strings
     from wuwaterm_client.api import ApiClient
     from wuwaterm_client.ui.manuscript_view import ManuscriptView

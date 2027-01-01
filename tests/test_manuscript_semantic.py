@@ -10,9 +10,10 @@ import asyncio
 import hashlib
 import json
 
-import httpx
 import document_stream as ds
+import httpx
 import pytest
+from manuscript_ui import save_manuscript_as
 from PySide6.QtCore import QMimeData, Qt
 from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
@@ -24,7 +25,9 @@ from wuwaterm_client.api import ApiClient
 from wuwaterm_client.manuscript import empty_workfile, load_workfile
 from wuwaterm_client.segmentation import SEGMENT_LIMIT
 from wuwaterm_client.services.workspace_io import build_report_input
-from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS, TRACK_SEMANTIC, ManuscriptView
+from wuwaterm_client.ui.manuscript_view import (
+    ManuscriptView,
+)
 
 HEX = "c" * 64
 
@@ -177,7 +180,7 @@ def test_single_review_and_edit_keep_the_other_windows_untouched(qapp, monkeypat
     reviews.capabilities = frozenset(server.capabilities)
     view._controller.edits.records(None)
     view._session.failures[1] = "failed"
-    view._show_track(TRACK_SEGMENTS)
+    view.segments_track_button.click()
     model = view.segments_page.segment_list.source_model
     before = list(model)
     assert len(before) == 4
@@ -211,7 +214,7 @@ def test_single_review_and_edit_keep_the_other_windows_untouched(qapp, monkeypat
     editor_widget.compute_minimal_splice.assert_not_called()
     assert view.target_edit.toPlainText() == changed_text
     assert view.target_edit.position_of_raw_offset(start + 1) == start + 2
-    view._undo_replace()
+    view.undo_button.click()
     assert view.target_edit.raw_text() == target
 
 
@@ -273,7 +276,7 @@ def test_empty_capabilities_keep_the_term_review_only(qapp) -> None:
     async def scenario():
         server = Server(capabilities=())
         view = make_view(server, SOURCE, TARGET)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert server.paths() == ["/v1/capabilities", "/v1/reviews"]
         assert view._review_state == "current"
@@ -295,7 +298,7 @@ def test_long_manuscript_without_semantic_shows_neutral_segment_progress(qapp, m
         server = Server(capabilities=("translation-context-v1",))
         view = make_view(server, source, target)
         assert view.precedents_check.isHidden()
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert not view.precedents_check.isHidden()
         assert "/v1/semantic-reviews" not in server.paths()
@@ -311,7 +314,7 @@ def test_long_manuscript_without_semantic_shows_neutral_segment_progress(qapp, m
         monkeypatch.setattr(view._controller.reviews, "segment_statuses", counted)
         view._update_controls()
         assert len(set(visited)) == len(visited) == total
-        view._show_track(TRACK_SEGMENTS)
+        view.segments_track_button.click()
         visited.clear()
         view._refresh_derived()
         assert len(set(visited)) == len(visited) == total
@@ -324,7 +327,7 @@ def test_semantic_track_appears_with_the_capability_and_says_it_is_experimental(
     async def scenario():
         view = make_view(Server(issues=two_issues), SOURCE, TARGET)
         assert view.semantic_track_button.isHidden()
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert not view.semantic_track_button.isHidden()
         assert view.semantic_page.semantic_badge.text() == strings.MANUSCRIPT_SEMANTIC_EXPERIMENTAL
@@ -335,7 +338,7 @@ def test_tracks_stay_apart_and_issues_express_uncertainty(qapp) -> None:
     async def scenario():
         server = Server(issues=two_issues)
         view = make_view(server, SOURCE, TARGET)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert server.paths() == ["/v1/capabilities", "/v1/reviews", "/v1/semantic-reviews"]
         request = server.sent("/v1/semantic-reviews")[0]
@@ -344,7 +347,7 @@ def test_tracks_stay_apart_and_issues_express_uncertainty(qapp) -> None:
         # Term constraints and model issues are counted and listed separately.
         assert view.terms_track_button.text() == strings.MANUSCRIPT_TRACK_TERMS.format(count=0)
         assert view.semantic_track_button.text() == strings.MANUSCRIPT_TRACK_SEMANTIC.format(count=2)
-        view._show_track(TRACK_SEMANTIC)
+        view.semantic_track_button.click()
         assert view.semantic_page.semantic_list.count() == 2
         view.semantic_page.semantic_list.setCurrentRow(0)
         assert view.semantic_page.issue_title.text() == strings.MANUSCRIPT_CATEGORY["quantity_change"]
@@ -362,16 +365,16 @@ def test_accept_advances_and_undo_redo_restore_text_and_decision(qapp) -> None:
     async def scenario():
         server = Server(issues=two_issues)
         view = make_view(server, SOURCE, TARGET)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
-        view._show_track(TRACK_SEMANTIC)
+        view.semantic_track_button.click()
         view.semantic_page.semantic_list.setCurrentRow(0)
         view.semantic_page.issue_alternative_button.setChecked(True)
         assert strings.MANUSCRIPT_TERM_EFFECT["alters_official_match"] == view.semantic_page.issue_term_effect.text()
         view.semantic_page.issue_alternative_button.setChecked(False)
         view.semantic_page.accept_button.click()
         accepted = TARGET.replace("second", "third")
-        assert view._payload["target"] == accepted
+        assert view.target_edit.raw_text() == accepted
         [decision] = view._payload["semantic_decisions"]
         assert (decision["decision"], decision["applied_text"]) == ("accepted", "third")
         assert decision["target_revision"] == digest(TARGET)
@@ -382,13 +385,13 @@ def test_accept_advances_and_undo_redo_restore_text_and_decision(qapp) -> None:
         view.semantic_page.ignore_button.click()
         assert [d["decision"] for d in view._payload["semantic_decisions"]] == ["accepted", "ignored"]
         assert view._review_state == review_state, "ignoring changes no text and leaves the term report alone"
-        view._undo_replace()
-        view._undo_replace()
-        assert view._payload["target"] == TARGET and view._controller.reviews.file_payload()["semantic_decisions"] == []
+        view.undo_button.click()
+        view.undo_button.click()
+        assert view.target_edit.raw_text() == TARGET and view._controller.reviews.file_payload()["semantic_decisions"] == []
         states = [view._issue_state(i) for i in visible_issues(view)]
         assert states == ["pending", "pending"]
-        view._redo_edit()
-        assert view._payload["target"] == accepted
+        view.redo_button.click()
+        assert view.target_edit.raw_text() == accepted
         assert [view._issue_state(i) for i in visible_issues(view)] == ["pending"]
         assert view.semantic_page.handled_toggle.isVisibleTo(view)
         view.semantic_page.handled_toggle.click()
@@ -406,9 +409,9 @@ def test_withheld_suggestion_offers_only_adjust_and_ignore(qapp) -> None:
 
     async def scenario():
         view = make_view(Server(issues=issues), source, target)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
-        view._show_track(TRACK_SEMANTIC)
+        view.semantic_track_button.click()
         view.semantic_page.semantic_list.setCurrentRow(0)
         assert view.semantic_page.accept_button.isHidden()
         assert strings.MANUSCRIPT_ISSUE_WITHHELD in view.semantic_page.issue_notice.text()
@@ -417,7 +420,7 @@ def test_withheld_suggestion_offers_only_adjust_and_ignore(qapp) -> None:
         assert view.semantic_page.adjust_edit.toPlainText() == "x" * 300
         view.semantic_page.adjust_edit.setPlainText("rewritten")
         view.semantic_page.adjust_apply_button.click()
-        assert view._payload["target"] == "Start rewritten end."
+        assert view.target_edit.raw_text() == "Start rewritten end."
         assert view._payload["semantic_decisions"][0]["decision"] == "adjusted"
     asyncio.run(scenario())
 
@@ -440,7 +443,7 @@ def test_a_truncated_span_is_never_executed(qapp) -> None:
             return [item]
         server = Server(issues=truncated)
         view = make_view(server, "原文三个字", target)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert view._session.issues() == []
         assert view._session.failures, "the malformed report is reported as a failed segment"
@@ -450,9 +453,9 @@ def test_a_truncated_span_is_never_executed(qapp) -> None:
             return [issue(s, t, source_quote=s[:3], target_quote=old[:200], replace=old[:200], replacement=replacement)]
         server = Server(issues=honest)
         view = make_view(server, "原文三个字", target)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
-        view._show_track(TRACK_SEMANTIC)
+        view.semantic_track_button.click()
         view.semantic_page.semantic_list.setCurrentRow(0)
         [live] = view._session.issues()
         live.result.local[live, "suggestion_span"] = {"start": len(head), "end": len(head) + 300, "text": old[:200]}
@@ -461,8 +464,7 @@ def test_a_truncated_span_is_never_executed(qapp) -> None:
         view.target_edit.setFocus()
         QTest.keyClick(view.target_edit, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
         view._accept_current()
-        assert view._payload["target"] == target
-        assert len(view._payload["target"]) != len(target) + 40
+        assert view.target_edit.raw_text() == target
         with pytest.raises(semantic.StaleSpan):
             semantic.apply_span(target, live.suggestion_span, replacement)
         assert view._controller.reviews.file_payload()["semantic_decisions"] == []
@@ -472,9 +474,9 @@ def test_a_truncated_span_is_never_executed(qapp) -> None:
 def test_editing_inside_an_issue_needs_reconfirmation_and_shifts_later_issues(qapp) -> None:
     async def scenario():
         view = make_view(Server(issues=two_issues), SOURCE, TARGET)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
-        view._show_track(TRACK_SEMANTIC)
+        view.semantic_track_button.click()
         cursor = view.target_edit.textCursor()
         cursor.setPosition(0)
         view.target_edit.setTextCursor(cursor)
@@ -482,7 +484,7 @@ def test_editing_inside_an_issue_needs_reconfirmation_and_shifts_later_issues(qa
         first, second = visible_issues(view)
         assert first.target_span["start"] == TARGET.index("second day") + 4
         assert view._issue_state(first) == "pending" and view._issue_state(second) == "pending"
-        start = view._payload["target"].index("will")
+        start = view.target_edit.raw_text().index("will")
         cursor.setPosition(start + 1)
         view.target_edit.setTextCursor(cursor)
         view.target_edit.insertPlainText("!")
@@ -509,7 +511,7 @@ def test_shortcuts_drive_the_issue_flow_without_editing_the_editor(qapp) -> None
             assert view.semantic_page.semantic_list.isVisible() and view.semantic_page.semantic_list.currentRow() == 0
             view.target_edit.setFocus()
             QTest.keyClick(view.target_edit, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
-            assert view._payload["target"] == TARGET.replace("second", "third"), "no newline, one replacement"
+            assert view.target_edit.raw_text() == TARGET.replace("second", "third"), "no newline, one replacement"
             QTest.keyClick(view.target_edit, Qt.Key.Key_I, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
             assert [d["decision"] for d in view._payload["semantic_decisions"]] == ["accepted", "ignored"]
             QTest.keyClick(view.target_edit, Qt.Key.Key_F8, Qt.KeyboardModifier.ShiftModifier)
@@ -527,20 +529,19 @@ def test_decisions_persist_in_the_file_and_re_review_applies_the_merge_rules(qap
         view = make_view(server, source, target)
         monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(path), ""))
         view.open_document()
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert "/v1/semantic-reviews" in server.paths()
         return view, server
 
     async def scenario():
         view = make_view(Server(issues=two_issues), SOURCE, TARGET)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
-        view._show_track(TRACK_SEMANTIC)
+        view.semantic_track_button.click()
         view.semantic_page.semantic_list.setCurrentRow(1)
         view.semantic_page.ignore_button.click()
-        view._path = path
-        assert view.save_document()
+        assert save_manuscript_as(view, path)
         assert load_workfile(path)["semantic_decisions"]
 
         # Same texts and spans, one issue with that fingerprint: the ignore carries over
@@ -590,7 +591,7 @@ def test_long_asymmetric_pairs_never_send_an_oversized_side(qapp, contract_sourc
     async def scenario():
         server = Server()
         view = make_view(server, case["source"], case["target"])
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         semantic_requests = server.sent("/v1/semantic-reviews")
         term_requests = server.sent("/v1/reviews")
@@ -600,7 +601,7 @@ def test_long_asymmetric_pairs_never_send_an_oversized_side(qapp, contract_sourc
         if ready:
             joined = "".join(b["source"] for b in semantic_requests)
             assert joined == case["source"].strip()
-        view._show_track(TRACK_SEGMENTS)
+        view.segments_track_button.click()
         statuses = [view._segment_status(p) for p in view._controller.edits.current_pairs()]
         if not ready:
             assert statuses == ["needs_manual_split"]
@@ -628,10 +629,10 @@ def test_later_segment_issue_is_located_through_utf16_and_crlf(qapp) -> None:
     async def scenario():
         server = Server(issues=issues)
         view = make_view(server, source, target)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert len(server.sent("/v1/semantic-reviews")) == 2
-        view._show_track(TRACK_SEMANTIC)
+        view.semantic_track_button.click()
         view.semantic_page.semantic_list.setCurrentRow(0)
         [live] = visible_issues(view)
         assert live.target_span["start"] == target.index("will leave")
@@ -639,8 +640,8 @@ def test_later_segment_issue_is_located_through_utf16_and_crlf(qapp) -> None:
         assert cursor.selectedText() == "will leave"
         assert cursor.selectionStart() == len(target[:target.index("will leave")].replace("\r\n", "\n").encode("utf-16-le")) // 2
         view.semantic_page.accept_button.click()
-        assert view._payload["target"].endswith("Part two will not leave.")
-        assert view._payload["target"].startswith(first_target)
+        assert view.target_edit.raw_text().endswith("Part two will not leave.")
+        assert view.target_edit.raw_text().startswith(first_target)
     asyncio.run(scenario())
 
 
@@ -654,17 +655,17 @@ def test_quota_pauses_with_progress_and_continue_skips_done_segments(qapp) -> No
         server.semantic_errors = [httpx.Response(429, json={"error": {"code": "rate_limited", "message": "x"},
                                                             "request_id": "q"})]
         view = make_view(server, source, target)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         done, total, _ = view._progress()
         assert view._semantic_state == "quota" and done == 0 and total >= 2
         assert view.semantic_page.semantic_progress.text() == strings.MANUSCRIPT_SEMANTIC_QUOTA.format(done=0, total=total)
         assert view.review_button.text() == strings.MANUSCRIPT_REVIEW_CONTINUE
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert view._progress()[:2] == (total, total)
         first_run = len(server.sent("/v1/semantic-reviews"))
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert len(server.sent("/v1/semantic-reviews")) == first_run, "unchanged segments are not sent again"
     asyncio.run(scenario())
@@ -690,7 +691,7 @@ def test_an_inflight_edit_waits_for_explicit_review_of_the_new_text(qapp) -> Non
         value.update(source=SOURCE, target=TARGET, direction="en")
         view._replace_document(value)
         view._update_controls()
-        view._start_review()
+        view.review_button.click()
         while not seen:
             await asyncio.sleep(0)
         cursor = view.target_edit.textCursor()
@@ -701,13 +702,13 @@ def test_an_inflight_edit_waits_for_explicit_review_of_the_new_text(qapp) -> Non
         gate.set()
         await settle(view)
         assert seen == [TARGET]
-        assert view._payload["target"] == TARGET + " Done"
+        assert view.target_edit.raw_text() == TARGET + " Done"
         assert not view._session.issues() and view._progress()[:2] == (0, 1)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert seen == [TARGET, TARGET + " Done"]
         assert view._session.issues()
-        assert all(i.target_span is None or view._payload["target"][i.target_span["start"]:i.target_span["end"]]
+        assert all(i.target_span is None or view.target_edit.raw_text()[i.target_span["start"]:i.target_span["end"]]
                    == i.target_span["text"] for i in view._session.issues())
     asyncio.run(scenario())
 
@@ -718,19 +719,19 @@ def test_translation_fills_only_a_blank_target_and_keeps_separators(qapp) -> Non
     async def scenario():
         server = Server(capabilities=("translation-context-v1",))
         view = make_view(server, source, "   ", direction="zh")
-        view._translate()
+        view.translate_button.click()
         await settle(view)
         # Both paragraphs fit one segment; the separators around it are copied.
-        assert view._payload["target"] == "  [First paragraph.\n\nSecond paragraph.]\n"
+        assert view.target_edit.raw_text() == "  [First paragraph.\n\nSecond paragraph.]\n"
         sent = server.sent("/v1/documents/translations")
         assert [b["source"] for b in sent] == [source]
-        view._undo_replace()
-        assert view._payload["target"] == "   "
+        view.undo_button.click()
+        assert view.target_edit.raw_text() == "   "
 
         # Existing text is never overwritten: only a paragraph without a translation is sent.
         server = Server()
         view = make_view(server, source, "已有译文\n\n第二段")
-        view._translate()
+        view.translate_button.click()
         await settle(view)
         assert server.sent("/v1/documents/translations") == []
         from wuwaterm_client.ui.pairing import PairingDialog
@@ -741,15 +742,15 @@ def test_translation_fills_only_a_blank_target_and_keeps_separators(qapp) -> Non
 
         server = Server()
         view = make_view(server, source, "已有译文")
-        view._translate()
+        view.translate_button.click()
         picker = view.findChild(PairingDialog)
         for lane in picker.lists:
             lane.setCurrentIndex(lane.model().index(0))
         picker.choose("align")
         picker.accept()
-        view._translate()
+        view.translate_button.click()
         await settle(view)
-        assert view._payload["target"] == "已有译文\n\n[Second paragraph.]\n"
+        assert view.target_edit.raw_text() == "已有译文\n\n[Second paragraph.]\n"
     asyncio.run(scenario())
 
 
@@ -767,13 +768,13 @@ def test_precedents_go_with_translation_and_review_by_default_and_can_be_turned_
             view = make_view(server, source, "", direction="en")
             assert view.precedents_check.isChecked()
             view.precedents_check.setChecked(checked)
-            view._translate()
+            view.translate_button.click()
             await settle(view)
             assert not view.precedents_check.isHidden()
             body, = server.sent("/v1/documents/translations")
             assert body["document_memory"] is checked
             assert bool(body.get("choices")) is checked
-            view._start_review()
+            view.review_button.click()
             await settle(view)
             reviewed = server.sent("/v1/semantic-reviews")
             assert reviewed and any(body["precedents"] for body in reviewed) is checked
@@ -788,12 +789,12 @@ def test_reviewing_an_unchanged_long_manuscript_again_keeps_its_term_results(qap
     async def scenario():
         server = Server(capabilities=())
         view = make_view(server, LONG_SOURCE, LONG_TARGET)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         sent = len(server.sent("/v1/reviews"))
         ready = [pair for pair in view._controller.edits.current_pairs() if pair.status == "ready"]
         assert sent == len(ready) > 1 and view._review_state == "current"
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert len(server.sent("/v1/reviews")) == sent, "unchanged segments are not sent again"
         assert view._review_state == "current" and view._report is not None
@@ -806,7 +807,7 @@ def test_the_same_service_failure_on_consecutive_segments_stops_the_run(qapp) ->
         failure = httpx.Response(500, json={"error": {"code": "internal", "message": "x"}, "request_id": "e"})
         server.semantic_errors = [failure, failure, failure]
         view = make_view(server, LONG_SOURCE, LONG_TARGET)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert len(server.sent("/v1/semantic-reviews")) == 2
         assert view._semantic_state == "error"
@@ -834,7 +835,7 @@ def test_identical_paragraphs_are_each_reviewed_once(qapp) -> None:
             server = Server(capabilities=capabilities, issues=repeated_issues)
             view = make_view(server, REPEATED_SOURCE, REPEATED_TARGET)
             assert len([p for p in view._controller.edits.current_pairs() if p.status == "ready"]) == 3
-            view._start_review()
+            view.review_button.click()
             await settle(view)
             assert view._progress()[:2] == (3, 3)
             path = "/v1/semantic-reviews" if capabilities else "/v1/reviews"
@@ -845,10 +846,10 @@ def test_identical_paragraphs_are_each_reviewed_once(qapp) -> None:
 def test_deciding_one_identical_occurrence_leaves_the_others_pending(qapp) -> None:
     async def scenario():
         view = make_view(Server(issues=repeated_issues), REPEATED_SOURCE, REPEATED_TARGET)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert len({i.id for i in view._session.issues()}) == 1, "same request-local id in every paragraph"
-        view._show_track(TRACK_SEMANTIC)
+        view.semantic_track_button.click()
         first, middle, last = visible_issues(view)
         view.semantic_page.semantic_list.setCurrentRow(1)
         view.semantic_page.ignore_button.click()
@@ -869,17 +870,16 @@ def test_an_ignore_on_one_identical_paragraph_never_carries_to_another(qapp, tmp
 
     async def scenario():
         view = make_view(Server(issues=repeated_issues), REPEATED_SOURCE, REPEATED_TARGET)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
-        view._show_track(TRACK_SEMANTIC)
+        view.semantic_track_button.click()
         view.semantic_page.semantic_list.setCurrentRow(1)
         view.semantic_page.ignore_button.click()
-        view._path = path
-        assert view.save_document()
+        assert save_manuscript_as(view, path)
         reopened = make_view(Server(issues=repeated_issues), "", "")
         monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(path), ""))
         reopened.open_document()
-        reopened._start_review()
+        reopened.review_button.click()
         await settle(reopened)
         # Three candidates for one decision: nothing carries over (Web rule).
         assert [reopened._issue_state(i) for i in visible_issues(reopened)] == ["needs_reconfirm"] * 3
@@ -892,27 +892,27 @@ def test_deleting_a_reviewed_line_does_not_retarget_its_twin(qapp) -> None:
         view = make_view(Server(issues=lambda s, t: [issue(
             s, t, source_quote="不会", target_quote="will leave", replace="will leave", replacement="will not leave")]),
             "甲不会出发。乙会出发。", target)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         cursor = view.target_edit.textCursor()
         cursor.setPosition(0)
         cursor.setPosition(len("will leave\n"), QTextCursor.MoveMode.KeepAnchor)
         view.target_edit.setTextCursor(cursor)
         cursor.removeSelectedText()
-        assert view._payload["target"] == "will leave"
-        view._show_track(TRACK_SEMANTIC)
+        assert view.target_edit.raw_text() == "will leave"
+        view.semantic_track_button.click()
         view.semantic_page.semantic_list.setCurrentRow(0)
         assert view._issue_state(visible_issues(view)[0]) == "stale"
         assert not view.semantic_page.accept_button.isEnabled()
         view._accept_current()
-        assert view._payload["target"] == "will leave"
+        assert view.target_edit.raw_text() == "will leave"
     asyncio.run(scenario())
 
 
 def test_rewriting_an_issue_with_identical_text_still_needs_reconfirmation(qapp) -> None:
     async def scenario():
         view = make_view(Server(issues=two_issues), SOURCE, TARGET)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         start = TARGET.index("will leave")
         cursor = view.target_edit.textCursor()
@@ -922,7 +922,7 @@ def test_rewriting_an_issue_with_identical_text_still_needs_reconfirmation(qapp)
         mime = QMimeData()
         mime.setText("will leave")
         view.target_edit.insertFromMimeData(mime)
-        assert view._payload["target"] == TARGET
+        assert view.target_edit.raw_text() == TARGET
         assert [view._issue_state(i) for i in visible_issues(view)] == ["pending", "stale"]
     asyncio.run(scenario())
 
@@ -930,9 +930,9 @@ def test_rewriting_an_issue_with_identical_text_still_needs_reconfirmation(qapp)
 def test_editing_inside_an_ignored_issue_needs_reconfirmation_and_undo_restores_it(qapp) -> None:
     async def scenario():
         view = make_view(Server(issues=two_issues), SOURCE, TARGET)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
-        view._show_track(TRACK_SEMANTIC)
+        view.semantic_track_button.click()
         view.semantic_page.semantic_list.setCurrentRow(1)
         view.semantic_page.ignore_button.click()
         cursor = view.target_edit.textCursor()
@@ -944,8 +944,8 @@ def test_editing_inside_an_ignored_issue_needs_reconfirmation_and_undo_restores_
         assert [d["decision"] for d in view._decisions()] == ["ignored"], "the decision stays as history"
         view.semantic_page.semantic_list.setCurrentRow(1)
         assert not view.semantic_page.ignore_button.isEnabled() and not view.semantic_page.accept_button.isEnabled()
-        view._undo_replace()
-        assert view._payload["target"] == TARGET
+        view.undo_button.click()
+        assert view.target_edit.raw_text() == TARGET
         assert view._issue_state(second) == "ignored"
     asyncio.run(scenario())
 
@@ -955,12 +955,11 @@ def test_saving_a_long_manuscript_over_1_mib_keeps_memory_and_file_in_step(qapp,
         source = "\n\n".join(["甲。" * 550] * 125)
         target = "\n\n".join(["One. " * 220] * 125)
         view = make_view(Server(), source, target)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert view._controller.reviews.file_payload()["semantic_history"][0]["segments"]
-        view._path = tmp_path / "trimmed.json"
-        assert view.save_document()
-        written = load_workfile(view._path)
+        assert save_manuscript_as(view, tmp_path / "trimmed.json")
+        written = load_workfile(view.document_path)
         # A saved manuscript drops semantic history only over 44 MiB, not at the
         # v1/v2 1 MiB cap.
         assert written["format"] == "wuwaterm-manuscript-v8" and written["semantic_history"]
@@ -968,7 +967,7 @@ def test_saving_a_long_manuscript_over_1_mib_keeps_memory_and_file_in_step(qapp,
         assert written["segments"] == view._payload["segments"]
         assert not view.document_dirty
         assert view.save_document()
-        assert load_workfile(view._path)["source"] == source
+        assert load_workfile(view.document_path)["source"] == source
     asyncio.run(scenario())
 
 
@@ -978,7 +977,7 @@ def test_a_failed_semantic_segment_keeps_its_term_results_and_retries_only_the_m
         server.semantic_errors = [httpx.Response(500, json={"error": {"code": "internal", "message": "x"},
                                                             "request_id": "e"})]
         view = make_view(server, LONG_SOURCE, LONG_TARGET)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         ready = [p for p in view._controller.edits.current_pairs() if p.status == "ready"]
         terms = len(server.sent("/v1/reviews"))
@@ -986,7 +985,7 @@ def test_a_failed_semantic_segment_keeps_its_term_results_and_retries_only_the_m
         assert view._review_state == "current"
         assert view._progress()[:2] == (len(ready) - 1, len(ready))
         semantic_before = len(server.sent("/v1/semantic-reviews"))
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert len(server.sent("/v1/reviews")) == terms, "the term track is not requested again"
         assert len(server.sent("/v1/semantic-reviews")) == semantic_before + 1
@@ -1000,7 +999,7 @@ def test_re_reviewing_an_edited_segment_replaces_its_old_issues(qapp) -> None:
 
     async def scenario():
         view = make_view(Server(issues=issues), LONG_SOURCE, LONG_TARGET)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         count = len(view._session.issues())
         cursor = view.source_edit.textCursor()
@@ -1008,7 +1007,7 @@ def test_re_reviewing_an_edited_segment_replaces_its_old_issues(qapp) -> None:
         view.source_edit.setTextCursor(cursor)
         view.source_edit.insertPlainText("加长" * 5)
         assert sum(view._issue_state(i) == "stale" for i in view._session.issues()) == 1
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert len(view._session.issues()) == count
         assert all(view._issue_state(i) == "pending" for i in view._session.issues())
@@ -1020,7 +1019,7 @@ def test_segmented_term_review_keeps_the_owners_alignment_choice(qapp) -> None:
         for alignments, expected in ((None, None), ([], [])):
             server = Server(capabilities=())
             view = make_view(server, LONG_SOURCE, LONG_TARGET, alignments=alignments)
-            view._start_review()
+            view.review_button.click()
             await settle(view)
             sent = server.sent("/v1/reviews")
             assert sent and all(body.get("alignments") == expected for body in sent)
@@ -1033,9 +1032,9 @@ def test_document_review_loses_coverage_on_both_windows_after_one_edit(qapp, len
     async def scenario():
         source = "甲" * length + "\n\n" + "乙" * 1000
         view = make_view(Server(capabilities=()), source, "a" * 940 + "\n\n" + "b" * 940)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
-        view._show_track(TRACK_SEGMENTS)
+        view.segments_track_button.click()
         model = view.segments_page.segment_list.source_model
         assert [r.state_label for r in model] == [strings.MANUSCRIPT_SEGMENT_STATUS["reviewed"]] * 2
         # The second case crosses the document-review limit without changing the partition.
@@ -1049,7 +1048,7 @@ def test_document_review_loses_coverage_on_both_windows_after_one_edit(qapp, len
 
 def test_segment_answer_during_debounce_updates_both_the_answer_and_the_edit(qapp):
     view = make_view(Server(), LONG_SOURCE, LONG_TARGET)
-    view._show_track(TRACK_SEGMENTS)
+    view.segments_track_button.click()
     model = view.segments_page.segment_list.source_model
     before = list(model)
     view.target_edit.set_raw_cursor_offset(1)
@@ -1068,7 +1067,7 @@ def test_growing_into_segmented_review_requests_every_missing_term_report(qapp) 
     async def scenario():
         server = Server()
         view = make_view(server, f"{first}\n\n{second}", f"{first_t}\n\n{second_t}")
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert view._controller.reviews.term_mode == "document" and len(server.sent("/v1/semantic-reviews")) == 2
         cursor = view.source_edit.textCursor()
@@ -1079,7 +1078,7 @@ def test_growing_into_segmented_review_requests_every_missing_term_report(qapp) 
         cursor.movePosition(QTextCursor.MoveOperation.End)
         view.target_edit.setTextCursor(cursor)
         view.target_edit.insertPlainText("\n\n" + "Three. " * 250)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         ready = [p for p in view._controller.edits.current_pairs() if p.status == "ready"]
         assert view._controller.reviews.term_mode == "segments"
@@ -1093,13 +1092,13 @@ def test_confirming_proposed_pairs_redoes_cached_segment_term_reviews(qapp) -> N
     async def scenario():
         server = Server()
         view = make_view(server, LONG_SOURCE, LONG_TARGET, alignments=[])
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         terms, models = len(server.sent("/v1/reviews")), len(server.sent("/v1/semantic-reviews"))
         assert all(body["alignments"] == [] for body in server.sent("/v1/reviews"))
         assert view._controller.edits.record_alignment(view._controller.edits.ownership, "confirm")
         assert view._payload["alignments"] is None
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         again = server.sent("/v1/reviews")[terms:]
         assert len(again) == terms and all(body["alignments"] for body in again)
@@ -1121,7 +1120,7 @@ def test_an_edit_that_merges_two_segments_leaves_no_duplicate_issues(qapp) -> No
     async def scenario():
         server = Server(issues=issues)
         view = make_view(server, source, target)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert len(view._controller.edits.current_pairs()) == 2 and len(view._session.issues()) == 2
         cursor = view.source_edit.textCursor()
@@ -1130,7 +1129,7 @@ def test_an_edit_that_merges_two_segments_leaves_no_duplicate_issues(qapp) -> No
         view.source_edit.setTextCursor(cursor)
         cursor.removeSelectedText()
         assert [p.status for p in view._controller.edits.current_pairs()] == ["ready"], "the edit merged the pairs"
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert len(view._session.results) == 1
         assert len(view._session.issues()) == 1
@@ -1142,13 +1141,13 @@ def test_term_only_segments_get_a_semantic_request_once_the_server_offers_it(qap
     async def scenario():
         server = Server(capabilities=())
         view = make_view(server, LONG_SOURCE, LONG_TARGET)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         terms = len(server.sent("/v1/reviews"))
         ready = [p for p in view._controller.edits.current_pairs() if p.status == "ready"]
         assert server.sent("/v1/semantic-reviews") == [] and view._progress()[:2] == (len(ready), len(ready))
         server.capabilities = ("semantic-review-v1",)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert len(server.sent("/v1/semantic-reviews")) == len(ready)
         assert len(server.sent("/v1/reviews")) == terms, "valid term reports are reused"
@@ -1161,13 +1160,12 @@ def test_an_ignore_survives_reopening_and_an_unrelated_edit_before_the_next_revi
 
     async def scenario():
         view = make_view(Server(issues=two_issues), SOURCE, TARGET)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
-        view._show_track(TRACK_SEMANTIC)
+        view.semantic_track_button.click()
         view.semantic_page.semantic_list.setCurrentRow(1)
         view.semantic_page.ignore_button.click()
-        view._path = path
-        assert view.save_document()
+        assert save_manuscript_as(view, path)
         assert load_workfile(path)["semantic_texts"] == [], "nothing old is needed at save time"
         reopened = make_view(Server(issues=two_issues), "", "")
         monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(path), ""))
@@ -1176,7 +1174,7 @@ def test_an_ignore_survives_reopening_and_an_unrelated_edit_before_the_next_revi
         cursor.setPosition(0)
         reopened.target_edit.setTextCursor(cursor)
         reopened.target_edit.insertPlainText("Intro.\n")
-        reopened._start_review()
+        reopened.review_button.click()
         await settle(reopened)
         assert [reopened._issue_state(i) for i in visible_issues(reopened)] == ["pending"]
         reopened.semantic_page.handled_toggle.click()
@@ -1204,17 +1202,17 @@ def _prepend(editor, text: str) -> None:
 def test_open_shows_saved_occurrences_without_requesting_or_crediting_a_new_check(qapp, tmp_path, monkeypatch):
     async def scenario():
         view = make_view(Server(issues=two_issues), SOURCE, TARGET)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
-        view._show_track(TRACK_SEMANTIC)
+        view.semantic_track_button.click()
         view.semantic_page.semantic_list.setCurrentRow(1)
         view.semantic_page.ignore_button.click()
-        path = view._path = tmp_path / "history.json"
-        assert view.save_document()
+        path = tmp_path / "history.json"
+        assert save_manuscript_as(view, path)
         saved = path.read_bytes()
         server = Server(issues=two_issues)
         opened = _reopen(path, server, monkeypatch)
-        opened._show_track(TRACK_SEMANTIC)
+        opened.semantic_track_button.click()
         opened.semantic_page.semantic_list.setCurrentRow(0)
         assert opened.semantic_page.issue_notice.text() == strings.MANUSCRIPT_HISTORY
         assert [opened._issue_state(i) for i in opened._session.issues()] == ["pending", "ignored"]
@@ -1222,7 +1220,7 @@ def test_open_shows_saved_occurrences_without_requesting_or_crediting_a_new_chec
         assert not opened.document_dirty and opened.save_document()
         assert path.read_bytes() == saved
         assert not server.sent("/v1/semantic-reviews")
-        opened._start_review()
+        opened.review_button.click()
         await settle(opened)
         assert len(server.sent("/v1/semantic-reviews")) == 1
         assert build_report_input(opened._controller)["semantic"]["segments"]["reviewed"] == 1
@@ -1237,7 +1235,7 @@ def test_open_shows_saved_occurrences_without_requesting_or_crediting_a_new_chec
         segment["report"]["issues"][0]["id"] = "f" * 32
         path.write_text(json.dumps(older), encoding="utf-8")
         invalid = _reopen(path, server, monkeypatch)
-        assert not invalid._session.issues() and invalid._payload["target"] == TARGET
+        assert not invalid._session.issues() and invalid.target_edit.raw_text() == TARGET
         assert len(invalid._decisions()) == 1 and len(server.sent("/v1/semantic-reviews")) == 1
     asyncio.run(scenario())
 
@@ -1252,22 +1250,21 @@ def test_a_carried_ignore_survives_an_earlier_edit_and_a_re_review(qapp, tmp_pat
 
     async def scenario():
         view = make_view(Server(issues=issues), source, target)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
-        view._show_track(TRACK_SEMANTIC)
+        view.semantic_track_button.click()
         view.semantic_page.semantic_list.setCurrentRow(0)
         view.semantic_page.ignore_button.click()
-        view._path = tmp_path / "ignore.json"
-        assert view.save_document()
+        assert save_manuscript_as(view, tmp_path / "ignore.json")
         server = Server(issues=issues)
-        reopened = _reopen(view._path, server, monkeypatch)
-        reopened._start_review()
+        reopened = _reopen(view.document_path, server, monkeypatch)
+        reopened.review_button.click()
         await settle(reopened)
         [live] = reopened._session.issues()
         assert reopened._issue_state(live) == "ignored_carried"
         sent = len(server.sent("/v1/semantic-reviews"))
         _prepend(reopened.source_edit, "新")
-        reopened._start_review()
+        reopened.review_button.click()
         await settle(reopened)
         assert len(server.sent("/v1/semantic-reviews")) == sent + 1, "only the edited segment"
         assert live.source_span["start"] == live.issue["source_span"]["start"] + 1
@@ -1288,17 +1285,16 @@ def test_an_ignore_never_carries_to_another_occurrence_through_original_coordina
 
     async def scenario():
         view = make_view(Server(issues=lambda s, t: issue_for(s, t) if s.startswith("甲") else []), source, target)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
-        view._show_track(TRACK_SEMANTIC)
+        view.semantic_track_button.click()
         view.semantic_page.semantic_list.setCurrentRow(0)
         view.semantic_page.ignore_button.click()  # A only
-        view._path = tmp_path / "ignore-A.json"
-        assert view.save_document()
+        assert save_manuscript_as(view, tmp_path / "ignore-A.json")
         # The next run reports only B.
         server = Server(issues=lambda s, t: issue_for(s, t) if s.startswith("乙") else [])
-        reopened = _reopen(view._path, server, monkeypatch)
-        reopened._start_review()
+        reopened = _reopen(view.document_path, server, monkeypatch)
+        reopened.review_button.click()
         await settle(reopened)
         [live] = reopened._session.issues()
         assert reopened._issue_state(live) == "needs_reconfirm"
@@ -1306,7 +1302,7 @@ def test_an_ignore_never_carries_to_another_occurrence_through_original_coordina
         # coordinates; comparing at current positions keeps B unhandled.
         _prepend(reopened.source_edit, "新" * 1200 + "\n\n")
         _prepend(reopened.target_edit, "C" * 1200 + "\n\n")
-        reopened._start_review()
+        reopened.review_button.click()
         await settle(reopened)
         assert len(reopened._controller.edits.current_pairs()) == 3 and len(server.sent("/v1/semantic-reviews")) == 3
         assert reopened._issue_state(live) == "needs_reconfirm"
@@ -1333,7 +1329,7 @@ def test_alignments_with_surrounding_whitespace_reach_the_segment_term_requests(
         server = Server(capabilities=())
         view = make_view(server, ALIGNED_SOURCE, ALIGNED_TARGET)
         view._replace_document({**view._payload, "alignments": alignments})
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         sent = server.sent("/v1/reviews")
         assert [p.status for p in view._controller.edits.current_pairs()] == ["ready", "ready"] and len(sent) == 2
@@ -1355,7 +1351,7 @@ def test_cannot_reuse_a_positional_check_after_confirming_the_same_text(qapp):
         assert list(edits.current_pairs()) == before
         assert len(edits.review_rows()) == 2
         assert edits.locations(where) == {}
-        view._undo_replace()
+        view.undo_button.click()
         assert edits.locations(where) == {0: 0}
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
@@ -1371,7 +1367,7 @@ def test_split_alignment_uses_each_request_local_core(qapp) -> None:
         view._replace_document({**view._payload, "alignments": [
             {"source": _span(source, 0, len(source)), "target": _span(target, 0, len(target))}
         ]})
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         sent = server.sent("/v1/reviews")
         assert len(sent) > 1
@@ -1397,7 +1393,7 @@ def test_a_workfile_with_float_alignment_offsets_reviews_in_segments(qapp, tmp_p
         server = Server(capabilities=())
         view = _reopen(path, server, monkeypatch)
         assert type(view._controller.edits.current_pairs().links(0)[0][1]) is int
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert view._semantic_state == "done"
         sent = server.sent("/v1/reviews")
@@ -1413,13 +1409,13 @@ def test_withdrawn_semantic_capability_leaves_old_issues_stale_on_a_short_manusc
     async def scenario():
         server = Server(issues=two_issues)
         view = make_view(server, SOURCE, TARGET)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
-        view._show_track(TRACK_SEMANTIC)
+        view.semantic_track_button.click()
         view.semantic_page.semantic_list.setCurrentRow(1)
         view.semantic_page.ignore_button.click()
         server.capabilities = ()
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert len(server.sent("/v1/semantic-reviews")) == 1
         assert [view._issue_state(i) for i in visible_issues(view)] == ["stale", "stale"]
@@ -1439,25 +1435,25 @@ def test_undo_never_revives_issues_whose_semantic_basis_was_withdrawn(qapp, long
     async def scenario():
         server = Server(issues=lambda s, t: two_issues(s, t) if "第三天" in s else [])
         view = make_view(server, source, target)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
-        view._show_track(TRACK_SEMANTIC)
+        view.semantic_track_button.click()
         view.semantic_page.semantic_list.setCurrentRow(1)
         view.semantic_page.ignore_button.click()
         server.capabilities = ()
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert [view._issue_state(i) for i in visible_issues(view)] == ["stale", "stale"]
-        view._undo_replace()  # takes back the ignore, not the lost basis
+        view.undo_button.click()  # takes back the ignore, not the lost basis
         assert view._decisions() == []
         assert [view._issue_state(i) for i in visible_issues(view)] == ["stale", "stale"]
         view.semantic_page.semantic_list.setCurrentRow(0)
         assert not view.semantic_page.accept_button.isEnabled() and not view.semantic_page.adjust_button.isEnabled()
         view.semantic_page.accept_button.setEnabled(True)  # even a stale enabled state cannot execute
         view._accept_current()
-        assert view._payload["target"] == target
+        assert view.target_edit.raw_text() == target
         assert view.status_label.text() == strings.MANUSCRIPT_RECONFIRM_NEEDED
-        view._redo_edit()
+        view.redo_button.click()
         assert [d["decision"] for d in view._decisions()] == ["ignored"]
     asyncio.run(scenario())
 
@@ -1465,30 +1461,30 @@ def test_undo_never_revives_issues_whose_semantic_basis_was_withdrawn(qapp, long
 def test_accepting_one_issue_leaves_the_other_issues_of_its_segment_executable(qapp) -> None:
     async def scenario():
         view = make_view(Server(issues=two_issues), SOURCE, TARGET)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
-        view._show_track(TRACK_SEMANTIC)
+        view.semantic_track_button.click()
         view.semantic_page.semantic_list.setCurrentRow(0)
         view.semantic_page.accept_button.click()
         assert view.semantic_page.semantic_list.currentRow() == 0
         assert view.semantic_page.accept_button.isEnabled() and view.semantic_page.adjust_button.isEnabled()
         view.semantic_page.accept_button.click()
         both = TARGET.replace("second", "third").replace("will leave", "will not leave")
-        assert view._payload["target"] == both
+        assert view.target_edit.raw_text() == both
         assert visible_issues(view) == []
         view.semantic_page.handled_toggle.click()
         assert [view._issue_state(i) for i in visible_issues(view)] == ["accepted", "accepted"]
-        view._undo_replace()
-        assert view._payload["target"] == TARGET.replace("second", "third")
+        view.undo_button.click()
+        assert view.target_edit.raw_text() == TARGET.replace("second", "third")
         assert [view._issue_state(i) for i in visible_issues(view)] == ["pending", "accepted"]
         view.semantic_page.semantic_list.setCurrentRow(0)
         assert view.semantic_page.accept_button.isEnabled()
-        view._undo_replace()
-        assert view._payload["target"] == TARGET
+        view.undo_button.click()
+        assert view.target_edit.raw_text() == TARGET
         assert [view._issue_state(i) for i in visible_issues(view)] == ["pending", "pending"]
-        view._redo_edit()
-        view._redo_edit()
-        assert view._payload["target"] == both
+        view.redo_button.click()
+        view.redo_button.click()
+        assert view.target_edit.raw_text() == both
         assert [view._issue_state(i) for i in visible_issues(view)] == ["accepted", "accepted"]
     asyncio.run(scenario())
 
@@ -1529,7 +1525,7 @@ def _many_issues_view(n_segments: int = 64, per_segment: int = 16, n_decisions: 
 def test_hidden_review_does_not_rebuild_or_act_on_an_old_selection_while_typing(qapp, monkeypatch) -> None:
     view = _many_issues_view(n_segments=2, per_segment=3, n_decisions=1)
     try:
-        view._show_track(TRACK_SEMANTIC)
+        view.semantic_track_button.click()
         view.semantic_page.low_toggle.setChecked(True)
         view.hide_handled = False
         view.semantic_page.semantic_list.setCurrentRow(0)
@@ -1559,9 +1555,9 @@ def test_hidden_review_does_not_rebuild_or_act_on_an_old_selection_while_typing(
         assert projected == [True] and view._current_issue() is first
         assert view._issue_state(first) == "stale" and not view.semantic_page.accept_button.isEnabled()
         assert view.semantic_track_button.text() == strings.MANUSCRIPT_TRACK_SEMANTIC.format(count=5)
-        view._undo_replace()
+        view.undo_button.click()
         assert view._issue_state(first) == "pending"
-        view._redo_edit()
+        view.redo_button.click()
         assert view._issue_state(first) == "stale"
     finally:
         view.close()
@@ -1578,7 +1574,7 @@ def test_status_queries_stay_fast_with_many_issues_and_decisions(qapp) -> None:
     # throughout setup and the measured edit, including this view's objects.
     gc.collect()
     view = _many_issues_view()
-    view._show_track(TRACK_SEMANTIC)
+    view.semantic_track_button.click()
     # Every issue here is low confidence, which Layer 2 folds by default; open
     # the fold and handled toggle so the rebuild still lists all 1,024.
     view.semantic_page.low_toggle.setChecked(True)
@@ -1607,7 +1603,7 @@ def test_reopening_restores_the_selected_occurrence_of_a_repeated_issue(qapp) ->
         source = "\n\n".join([SOURCE + "甲" * 1500] * 2)
         target = "\n\n".join([TARGET + "A" * 1500] * 2)
         view = make_view(Server(issues=two_issues), source, target)
-        view._start_review()
+        view.review_button.click()
         await settle(view)
         assert len(visible_issues(view)) == 4
         view.semantic_page.semantic_list.setCurrentRow(3)
@@ -1616,7 +1612,7 @@ def test_reopening_restores_the_selected_occurrence_of_a_repeated_issue(qapp) ->
         position = view.work_position()
         reopened = make_view(Server(issues=two_issues), source, target)
         reopened.restore_work_position(position)
-        reopened._start_review()
+        reopened.review_button.click()
         await settle(reopened)
         restored = reopened._current_issue()
         assert restored is not None and restored.segment_index == 1
