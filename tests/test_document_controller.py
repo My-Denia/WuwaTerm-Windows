@@ -2857,24 +2857,74 @@ def test_long_manuscript_end_of_unit_edit_refreshes_only_its_merged_window(monke
             return self.session.review_hashes(start, end)
 
     from dataclasses import replace
-    source = "\n".join(["甲" * 40] * 3200)
+    source = "\n".join(["甲" * 42] * 3200)
     controller, _, _ = make(payload=document_draft(source, source.replace("甲", "a")))
     store = controller.edits
     store.ownership = replace(store.ownership, session=CountedSession(store.ownership.native))
     store.records(None)
     calls.clear()
-    at = 41 * 50 + 40
+    at = 43 * 50 + 42
     with monkeypatch.context() as guard:
         guard.setattr(ownership, "_json", lambda **kw: pytest.fail("JSON on typing path"))
         store.edit_text("source", source[:at] + "字" + source[at:], edit=(at, at, 1))
-        assert store.current_pairs()[1].source.core_end == 41 * 86
+        assert store.current_pairs()[1].source.core_end == 43 * 82
     assert store.ownership.step["delta"]["changed_units"] == [50]
     assert store.ownership.step["review"]["changed_windows"] == [1]
     assert calls == [("slice", 1, 2), ("hash", 1, 2)]
     records = store.records(None)
-    assert records[1]["source_end"] == 41 * 86
-    assert records[2]["source_start"] == 41 * 86 + 1
-    assert calls[2:] == [("slice", 0, len(records))]
+    assert len(records) == 79
+    assert records[1]["source_end"] == 43 * 82
+    assert records[2]["source_start"] == 43 * 82 + 1
+    assert calls[2:] == []
+
+    # A status/title observer reads the live draft synchronously, including
+    # between edits in one undo group. A late check belongs to its occurrence.
+    from wuwaterm_client import manuscript as files
+    from wuwaterm_client.services.workspace_io import build_report_input
+
+    def changed(review):
+        assert store.dirty and store.payload["source"] == store.ownership.source
+        assert len(store.payload["segments"]) == len(records)
+
+    store.on_changed = changed
+    reviews = controller.reviews
+    client = controller.api_client
+    source = store.payload["source"]
+    last = records[-1]["source_start"]
+    store.edit_text("source", source[:last] + TERM + source[last + 1:], edit=(last, last + 1, 1))
+    for i in range(len(records)):
+        request = sr.plan_request(store.review_payload(), i, BASIS)
+        store.put_parts(sr.apply_response(store.review_payload(), request,
+                                         term_report(request.source, request.target), BASIS).parts)
+    assert all(row["status"] == "done" for row in store.payload["segments"])
+    reviews.term_basis = BASIS
+    updated = {**BASIS, "matcher_revision": "3" * 64}
+    client.term = lambda call: term_report(call["source"], call["target"], basis=updated)
+
+    async def scenario():
+        gate = asyncio.Event()
+        client.hold["review_pair"] = (1, gate)
+        check = asyncio.create_task(reviews.check_term(len(records) - 1, reviews.semantic_generation,
+                                                       store.dispatch_keys()))
+        await until(lambda: client.review_calls)
+        calls.clear()
+        for i in range(30):
+            text = store.payload["source"]
+            pos = at + 1 + i
+            store.edit_text("source", text[:pos] + "字" + text[pos:], edit=(pos, pos, 1))
+            assert store.records(BASIS)[-1]["source_start"] == last + i + 1
+        assert calls == [("slice", 1, 2), ("hash", 1, 2)] * 30
+        assert store.payload["segments"][1]["status"] == "pending"
+        gate.set()
+        assert await check is None
+
+    asyncio.run(scenario())
+    saved = files.parse_workfile(files.serialize_workfile(reviews.file_payload()))
+    assert saved["segments"][-1]["status"] == "done"
+    assert saved["segments"][-1]["basis"] == updated
+    assert [sr._cores(row) for row in saved["segments"]] == [sr.pair_core(pair) for pair in store.current_pairs()]
+    finding, = build_report_input(controller)["segment_terms"][-1]["findings"]
+    assert finding["source_span"]["start"] == last + 30
 
 
 def test_first_landing_over_whitespace_keeps_all_49_earlier_edits():

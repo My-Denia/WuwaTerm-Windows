@@ -127,11 +127,10 @@ class DocumentEditStore:
         self._on_direction_changed = on_direction_changed
         self.clock: Callable[[], float] = clock or (lambda: time.monotonic() * 1000.0)
 
-        self._projection_due = False
-        self._payload = _draft(empty_workfile())
+        self.payload = _draft(empty_workfile())
         self._review: sr.Windows | None = None
         self._memory: tuple[object, list[dict]] | None = None
-        self.ownership: Document = ownership_of(self._payload)
+        self.ownership: Document = ownership_of(self.payload)
         self.on_changed: Callable[[dict | None], None] | None = None
         self.mark_saved()
         self.history = EditHistory()
@@ -149,16 +148,6 @@ class DocumentEditStore:
 
     # -- payload & ownership ------------------------------------------------
 
-    @property
-    def payload(self) -> dict[str, Any]:
-        self._project_records()
-        return self._payload
-
-    def _project_records(self):
-        if self._projection_due:
-            self._payload["segments"] = self.current_pairs().project(self._payload["segments"])
-            self._projection_due = False
-
     def open_document(self, value: dict[str, Any], read: Document | None = None) -> bool:
         """Open files and drafts alike. Report unreadable links without losing either text."""
         payload = dict(value)
@@ -173,8 +162,7 @@ class DocumentEditStore:
         # offsets into the live draft, history, or the dirty baseline.
         payload["alignments"] = None
         payload.pop("paragraph_protection", None)
-        self._projection_due = False
-        self._payload = _draft(payload)
+        self.payload = _draft(payload)
         self.clear_history()
         self.saved_payload = None
         self._opened_parts = None
@@ -183,7 +171,7 @@ class DocumentEditStore:
         self._memory = self._review = None
         self._basis = None
         self._screening = None
-        if self._payload["segments"]:
+        if self.payload["segments"]:
             self.records(None, reopening=True)
         self.changed()
         return saved and read is None
@@ -368,7 +356,6 @@ class DocumentEditStore:
     def prepare_step(self, *, joining=False, stream=False):
         """Grouped landings can displace a native step before its UI entry expires."""
         doc = self.ownership
-        self._project_records()
         self._preserve_expiring(joining)
         if stream and not joining:
             self._stream_start = Checkpoint(doc)
@@ -499,7 +486,7 @@ class DocumentEditStore:
             batches[side] = changes or [(0, len(before[side]), len(merged[side]))]
 
         updated = landing or edit_ownership(self.ownership, rows, texts=(merged["source"], merged["target"]))
-        self._payload = merged
+        self.payload = merged
         cleared = False
         if before["direction"] != merged["direction"]:
             cleared = bool(self._on_direction_changed())
@@ -527,8 +514,6 @@ class DocumentEditStore:
             else:
                 parts = sr.update_windows(parts, windows, review, batches)
             self.put_parts(parts)
-            self._projection_due = not structural and bool(parts.segments) and any(
-                a + n != b for changes in batches.values() for a, b, n in changes)
         if self._session.targets or self._session.failures or self._screening:
             if self._screening is None:
                 self._screening = old.identities if old else {}
@@ -689,7 +674,7 @@ class DocumentEditStore:
         restore_draft_into(self.payload, entry.value)
         self.payload.update(source=self.ownership.source, target=self.ownership.target)
         if latest and self.long_now():
-            records = self.records(self._basis).copy()
+            records = list(self.records(self._basis))
             for i, key in self.current_pairs().keys().items():
                 row, result = records[i], latest.get(key)
                 if row["status"] == "pending" and result and all(

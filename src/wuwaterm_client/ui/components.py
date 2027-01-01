@@ -613,8 +613,10 @@ class ElidedLabel(QLabel):
         return self._full_text
 
     def set_full_text(self, text: str, tooltip: str | None = None) -> None:
-        self._full_text = text
         self.setToolTip(tooltip if tooltip is not None else text)
+        if text == self._full_text:
+            return
+        self._full_text = text
         self.setAccessibleName(text)
         self._elide()
 

@@ -50,7 +50,7 @@ class InspectorPanelMixin:
             self.set_inspector_visible(True)
         if card is not None:
             # Wait for Qt to lay out the newly visible card before scrolling.
-            QTimer.singleShot(0, card, lambda: page.verticalScrollBar().setValue(card.y() - 12))
+            QTimer.singleShot(0, card, lambda: page.ensureWidgetVisible(card, 0, 12))
 
     def _build_inspector(self) -> None:
         self.inspector = QTabWidget(self)
@@ -103,7 +103,9 @@ class InspectorPanelMixin:
             track.setVisible(button.isChecked())
             button.toggled.connect(track.setVisible)
         details.addWidget(self.layers_card)
-        details.addWidget(self.consistency_card)
+        self.terms_page.layout().addWidget(self.consistency_card)
+        self.terms_track_button.toggled.connect(self.layers_card.consistency_overview.setVisible)
+        self.terms_track_button.toggled.connect(self._refresh_consistency_lqa)
         details.addWidget(self.subtitle_qa_card)
         self.details_button = _ElidingButton(strings.MANUSCRIPT_DETAILS, inspector_body)
         self.details_button.setObjectName("commandButton")

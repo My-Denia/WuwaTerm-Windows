@@ -426,9 +426,21 @@ def test_typing_updates_only_the_edited_segment_and_keeps_the_caret_highlight(qa
         model.modelReset.connect(lambda: resets.append(True))
         model.dataChanged.connect(lambda first, last: changed.append((first.row(), last.row())))
         view.segments_page.segment_list.selectionModel().currentChanged.connect(lambda *_: selections.append(True))
+        windows = type(view._controller.edits.current_pairs())
+        read = windows._read
+
+        reads = []
+
+        def record_read(table, start, stop):
+            reads.append(stop - start)
+            read(table, start, stop)
+
         for key in "abc":
             previous = model.index(3, 0).data()
-            QTest.keyClick(editor, key)
+            with monkeypatch.context() as guard:
+                guard.setattr(windows, "_read", record_read)
+                QTest.keyClick(editor, key)
+            assert max(reads) < model.rowCount()
             view._refresh_derived()
             assert not resets and not selections
             assert model.index(3, 0).data() != previous

@@ -141,9 +141,10 @@ class ConsistencyDraftSnapshot:
         return replace(self, rules=rules, review=links, positions={row[0]: i for i, row in enumerate(links)})
 
     def inputs(self):
+        # Native manuscript strings already contain only Unicode scalars.
+        source, target = self.document.source, self.document.target
         return {**json.loads(self.rules[0]), "segments": [
-            {"source": clean_control_text(self.document.source[a:b]),
-             "target": clean_control_text(self.document.target[x:y]), "protected": protected}
+            {"source": source[a:b].replace("\0", ""), "target": target[x:y].replace("\0", ""), "protected": protected}
             for _, (a, b), (x, y), protected in self.review
         ]}
 

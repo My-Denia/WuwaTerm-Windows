@@ -982,9 +982,9 @@ class MainWindow(QMainWindow):
         page.setFocus()
 
     def _update_window_title(self) -> None:
-        title = self.manuscript_view.document_title
-        dirty = " *" if self.manuscript_view.document_dirty else ""
-        self.setWindowTitle(f"{title}{dirty} — {strings.APP_TITLE}")
+        title = f"{self.manuscript_view.document_label.full_text()} — {strings.APP_TITLE}"
+        if title != self.windowTitle():
+            self.setWindowTitle(title)
 
     def _on_lookup_requested(self, query: str) -> None:
         self.show_page(PAGE_TERMS)
