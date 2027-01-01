@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -313,6 +313,7 @@ def save_manuscript_file(
     path: Path,
     payload: dict[str, Any],
     original: sr.Parts | None = None,
+    *, write: Callable[[Path, bytes], None] = atomic_write_bytes,
 ) -> tuple[dict[str, Any], sr.Parts, tuple[str, ...], bool]:
     """Save ``payload`` to ``path`` and return normalized post-save metadata.
 
@@ -321,7 +322,7 @@ def save_manuscript_file(
     # Preserve file records on an untouched upgrade without adopting stale
     # results into the live review session.
     to_write, checks_left_out = sr.with_file_parts(sr.with_parts(payload, original) if original else payload)
-    written = save_workfile(path, to_write)
+    written = save_workfile(path, to_write, write)
     adopted_parts, features = sr.adopt_file_features(payload, written.get("review_features") or ())
     return written, adopted_parts, features, checks_left_out
 

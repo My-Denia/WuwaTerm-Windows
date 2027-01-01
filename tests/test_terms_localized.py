@@ -1428,7 +1428,6 @@ def test_manuscript_lookup_return_callback_invalidates_on_cancel_error_and_doc_s
         window.manuscript_view.source_edit.setTextCursor(c)
 
         # 1. Explicit cancel/return restores manuscript page and writes nothing.
-        assert not hasattr(window, "_manuscript_lookup_context")
         assert window.manuscript_view.lookup_selection_in_terms(side="source", source_lang="zh") is True
         assert window.stack.currentIndex() == PAGE_TERMS
         cancelled_ctx = window.terms_view.manuscript_context

@@ -12,8 +12,9 @@ import time
 from pathlib import Path
 
 import pytest
+from PySide6.QtCore import QLockFile
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from wuwaterm_client import gc_pause, manuscript, recovery, strings
 from wuwaterm_client.api import ApiClient
@@ -730,6 +731,82 @@ def test_work_written_to_that_file_afterwards_is_offered(tmp_path, monkeypatch, 
     later.cancel_background_work(clear_recovery_draft=True)
 
 
+def test_stale_window_can_save_its_own_copy_without_losing_either_edit(tmp_path, monkeypatch, qapp):
+    path, copy = tmp_path / "shared.wuwaterm", tmp_path / "copy.wuwaterm"
+    manuscript.save_workfile(path, manuscript.empty_workfile() | {"source": "甲。\n\n乙。", "direction": "en"})
+    first, second = _view(tmp_path / "draft-a.json"), _view(tmp_path / "draft-b.json")
+    assert first.open_path(path) and second.open_path(path)
+    first.source_edit.textCursor().insertText("一")
+    assert first.save_document()
+    cursor = second.source_edit.textCursor()
+    cursor.movePosition(cursor.MoveOperation.End)
+    cursor.insertText("二")
+    assert second._save_recovery_snapshot() and second._drafts.wait()
+    monkeypatch.setattr(QMessageBox, "exec", lambda _: QMessageBox.StandardButton.Cancel)
+    assert not second.save_document()
+    assert second.document_dirty and second.document_path == path
+    assert recovery.load_recovery(second._recovery_path).payload["source"] == "甲。\n\n乙。二"
+    monkeypatch.setattr(QMessageBox, "exec", lambda _: QMessageBox.StandardButton.Save)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(copy), ""))
+    assert second.save_document()
+    assert second.document_path == copy and not second.document_dirty
+    assert manuscript.load_workfile(copy)["source"] == "甲。\n\n乙。二"
+    assert manuscript.load_workfile(path)["source"] == "一甲。\n\n乙。"
+
+
+def test_save_checks_the_last_written_bytes_and_detects_deletion(tmp_path, monkeypatch, qapp):
+    path = tmp_path / "shared.wuwaterm"
+    view = _view(tmp_path / "draft-own.json")
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(path), ""))
+    monkeypatch.setattr(QMessageBox, "exec", lambda _: QMessageBox.StandardButton.Cancel)
+    view.source_edit.insertPlainText("甲")
+    assert view.save_document()
+    view.source_edit.insertPlainText("乙")
+    assert view.save_document()
+    saved = path.read_bytes()
+    external = saved.replace("甲乙".encode(), "丙丁".encode())
+    assert len(external) == len(saved) and external != saved
+    path.write_bytes(external)
+    view.source_edit.insertPlainText("戊")
+    assert not view.save_document()
+    assert path.read_bytes() == external and view.document_dirty
+    path.unlink()
+    assert not view.save_document()
+    assert not path.exists() and view.document_dirty
+    path.write_bytes(saved)
+    assert view.save_document()
+    assert manuscript.load_workfile(path)["source"] == "甲乙戊"
+
+
+def test_save_checks_under_lock_after_flushing_the_replacement(tmp_path, monkeypatch, qapp):
+    path = tmp_path / "shared.wuwaterm"
+    manuscript.save_workfile(path, manuscript.empty_workfile() | {"source": "原稿", "direction": "en"})
+    view = ManuscriptView(ApiClient(None))
+    assert view.open_path(path)
+    view.source_edit.insertPlainText("修改")
+    lock = QLockFile(str(path) + ".lock")
+    assert lock.tryLock(0)
+    try:
+        assert not view.save_document()
+        assert view.document_dirty and manuscript.load_workfile(path)["source"] == "原稿"
+    finally:
+        lock.unlock()
+
+    # A sync tool can publish a new version while the temporary file is flushing.
+    fsync = os.fsync
+
+    def sync_and_edit(fd):
+        fsync(fd)
+        path.write_bytes(b"external")
+
+    monkeypatch.setattr(os, "fsync", sync_and_edit)
+    monkeypatch.setattr(QMessageBox, "exec", lambda _: QMessageBox.StandardButton.Cancel)
+    assert not view.save_document()
+    assert view.document_dirty and path.read_bytes() == b"external"
+    assert not list(tmp_path.glob(f".{path.name}.tmp-*"))
+    assert not Path(lock.fileName()).exists()
+
+
 def test_a_killed_windows_draft_is_offered_though_its_manuscript_has_changed_since(
     tmp_path, monkeypatch, qapp
 ) -> None:
@@ -747,6 +824,12 @@ def test_a_killed_windows_draft_is_offered_though_its_manuscript_has_changed_sin
     assert later.recovery_banner.is_showing()
     _press(later, strings.RECOVERY_RESTORE_BUTTON)
     assert "没保存。" in later._payload["source"]
+    assert later._drafts.wait()
+    monkeypatch.setattr(QMessageBox, "exec", lambda _: QMessageBox.StandardButton.Cancel)
+    assert not later.save_document()
+    assert later.document_dirty and later.document_path == saved
+    assert manuscript.load_workfile(saved)["source"] == "别处改的。"
+    assert recovery.load_recovery(later._recovery_path).payload["source"] == later._payload["source"]
     later.cancel_background_work(clear_recovery_draft=True)
 
 

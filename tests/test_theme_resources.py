@@ -169,27 +169,8 @@ def test_the_spec_packages_every_resource_file() -> None:
     assert "RESOURCE_DATAS" in datas_argument.group(1)
 
 
-def test_both_stylesheets_declare_the_same_placeholders() -> None:
-    """Light and dark are two renderings of one template.
-
-    A token defined in only one of them is the defect the design named first:
-    the missing side falls back to whatever Qt would have drawn, and only one
-    of the two themes is visibly wrong - so a screenshot of the other proves
-    nothing.
-    """
-    placeholders = {
-        scheme: set(PLACEHOLDER.findall(path.read_text(encoding="utf-8")))
-        for scheme, path in _stylesheet_paths().items()
-    }
-
-    light = placeholders[theme.SCHEME_LIGHT]
-    dark = placeholders[theme.SCHEME_DARK]
-    assert light, "no placeholders found, which would pass vacuously"
-    assert light == dark
-
-
 def test_the_two_stylesheets_are_the_same_template() -> None:
-    """Stronger than the placeholder comparison, and for the same reason.
+    """Compare all rules as well as placeholders.
 
     Equal placeholder sets still permit one file to gain a rule the other
     never got. The two files are the same template by construction, so the
@@ -202,6 +183,7 @@ def test_the_two_stylesheets_are_the_same_template() -> None:
         for scheme, path in _stylesheet_paths().items()
     }
 
+    assert PLACEHOLDER.search(bodies[theme.SCHEME_LIGHT]), "no placeholders found"
     assert bodies[theme.SCHEME_LIGHT] == bodies[theme.SCHEME_DARK]
 
 
@@ -236,31 +218,25 @@ def test_a_rendered_stylesheet_has_no_placeholder_left(scheme: str) -> None:
     assert theme.TOKENS_BY_SCHEME[scheme]["bg-canvas"] in rendered
 
 
-@pytest.mark.parametrize("name", OBJECT_NAMES)
-def test_every_named_control_has_a_rule(name: str) -> None:
-    text = _stylesheet_paths()[theme.SCHEME_LIGHT].read_text(encoding="utf-8")
-
-    assert re.search(rf"#{name}\b", text), name
+@pytest.fixture(scope="module")
+def light_qss() -> str:
+    return _stylesheet_paths()[theme.SCHEME_LIGHT].read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize(("prop", "values"), PROPERTY_VALUES)
-def test_every_dynamic_property_value_has_a_rule(
-    prop: str, values: tuple[str, ...]
-) -> None:
-    """The views switch appearance by setting these properties. A value with
-    no rule behind it is a control that simply does not change."""
-    text = _stylesheet_paths()[theme.SCHEME_LIGHT].read_text(encoding="utf-8")
-
-    for value in values:
-        assert f'[{prop}="{value}"]' in text, f"{prop}={value}"
+def test_every_named_control_has_a_rule(light_qss: str) -> None:
+    missing = set(OBJECT_NAMES) - set(re.findall(r"#(\w+)", light_qss))
+    assert not missing, ", ".join(sorted(missing))
 
 
-@pytest.mark.parametrize("selector", WIDGET_SELECTORS)
-def test_every_widget_class_in_use_is_styled(selector: str) -> None:
-    """Otherwise it renders in the platform style, inside a themed window."""
-    text = _stylesheet_paths()[theme.SCHEME_LIGHT].read_text(encoding="utf-8")
+def test_every_dynamic_property_value_has_a_rule(light_qss: str) -> None:
+    expected = {f'[{prop}="{value}"]' for prop, values in PROPERTY_VALUES for value in values}
+    missing = {selector for selector in expected if selector not in light_qss}
+    assert not missing, ", ".join(sorted(missing))
 
-    assert selector in text, selector
+
+def test_every_widget_class_in_use_is_styled(light_qss: str) -> None:
+    missing = {selector for selector in WIDGET_SELECTORS if selector not in light_qss}
+    assert not missing, ", ".join(sorted(missing))
 
 
 def test_a_missing_resource_degrades_instead_of_raising(

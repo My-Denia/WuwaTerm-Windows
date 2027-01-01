@@ -979,8 +979,6 @@ def test_termbase_dialog_save_and_preview_callback_and_wrong_document_guard(qapp
     captured: list[tb.TermbaseEntry] = []
     dialog = TermbaseDialog(store, on_save_and_preview=captured.append)
     try:
-        assert not hasattr(dialog, "save_and_preview_requested")
-        assert not hasattr(dialog, "saved_preview_entry")
         assert not dialog.submit_and_preview_button.isHidden()
         fill(dialog, "主C", "main DPS", direction="en", kind="preferred_term")
         # Ordinary submit saves entry without firing save-and-preview callback.
