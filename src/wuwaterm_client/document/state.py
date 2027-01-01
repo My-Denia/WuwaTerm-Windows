@@ -33,10 +33,11 @@ def file_fields(doc: Document, *, draft: bool) -> dict:
     return freeze(doc, draft=draft).fields()
 
 
-def decode(state, source: str, target: str, entries=None, *, key=None) -> Document | None:
+def decode(state, source: str, target: str, entries=None, *, key=None, format_envelope=None) -> Document | None:
     if not isinstance(state, dict):
         return None
     try:
-        return Document.open(source, target, state=state, key=key).restore(entries, state.get("version"))
+        return Document.open(source, target, state=state, key=key, format_envelope=format_envelope).restore(
+            entries, state.get("version"))
     except (ValueError, TypeError, OverflowError, RecursionError):
         return None

@@ -202,3 +202,55 @@ def test_import_alone_arms_first_structured_draft(qapp, tmp_path, name, text):
         assert payload["format_envelope"] == view._payload["format_envelope"]
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
+
+
+@pytest.mark.parametrize("route", ["import", "cleared", "recovery", "reopen", "missing", "damaged"])
+def test_only_verified_table_slots_claim_a_new_translation(qapp, tmp_path, route):
+    from wuwaterm_client.document.state import file_fields
+    from wuwaterm_client.manuscript import parse_workfile, serialize_workfile
+    from wuwaterm_client.recovery import RecoveryState
+
+    view = _fresh()
+    edits = view._controller.edits
+    if route == "cleared":
+        # A complete column seeds units instead of supplying sparse alignments.
+        assert _import_text(view, tmp_path, "source", "source,target\n甲,Old\n乙,Two\n", "pairs.csv")
+        cursor = view.target_edit.textCursor()
+        cursor.setPosition(0)
+        cursor.setPosition(5, cursor.MoveMode.KeepAnchor)
+        cursor.removeSelectedText()
+    elif route == "import":
+        assert _import_text(view, tmp_path, "source", "source,target\n甲,\n乙,Two\n", "pairs.csv")
+    else:
+        assert _import_text(view, tmp_path, "source", "source\ttarget\n甲\t\n乙\tTwo\n", "pairs.tsv")
+        draft = route == "recovery"
+        value = dict(edits.payload, **file_fields(edits.ownership, draft=draft))
+        if draft:
+            view._restore_recovery_draft(RecoveryState("valid", payload=value))
+        else:
+            value = parse_workfile(serialize_workfile(value))
+            if route == "missing":
+                value["format_envelope"] = None
+            elif route == "damaged":
+                value["format_envelope"]["source_slots_sha256"] = "0" * 64
+            view._replace_document(value)
+
+    verified = route not in ("missing", "damaged")
+    assert (edits.payload["format_envelope"] is not None) == verified
+    neighbor = edits.ownership.query("memory")[1]["id"]
+    view.target_edit.insertPlainText("One\n\n")
+    assert view.target_edit.raw_text() == "One\n\nTwo"
+    view.undo_button.click()
+    assert view.target_edit.raw_text() == "Two"
+    view.redo_button.click()
+    assert view.target_edit.raw_text() == "One\n\nTwo"
+    first, second = edits.ownership.query("memory")
+    assert (second["id"], second["target"], second["origin"]) == (neighbor, [5, 8], "imported")
+    assert first["confirmed"] is None
+    assert first["trusted"] is verified
+    assert first["target"] == ([0, 3] if verified else None)
+    assert edits.ownership.query("plan")["unresolved"] == ([] if verified else [[0, 1]])
+    if verified:
+        content, _ = view_module.build_structured_export(edits.ownership, view._structured)
+        delimiter = "," if route in ("import", "cleared") else "\t"
+        assert content.decode() == "source,target\n甲,One\n乙,Two\n".replace(",", delimiter)

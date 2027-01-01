@@ -262,8 +262,8 @@ def test_memory_units_refreshes_after_target_edit_following_warmup() -> None:
     assert store.memory_units()[0]["confirmed"] == "zh-en"
 
 
-@pytest.mark.parametrize(("padding", "destination"), [(0, 1), (1700, 2)])
-def test_inflight_screening_survives_two_structural_edits_and_rebuilds_review_cache(padding, destination) -> None:
+@pytest.mark.parametrize("padding", [0, 1700])
+def test_inflight_screening_survives_two_structural_edits_and_rebuilds_review_cache(padding) -> None:
     long_src = "\n\n".join(f"第{i}段测试内容。" + "文" * 120 for i in range(15))
     long_tgt = "\n\n".join(f"Paragraph {i} content." + "w" * 120 for i in range(15))
     doc = Document.reopen(long_src, long_tgt).change("confirm_order")
@@ -273,16 +273,16 @@ def test_inflight_screening_survives_two_structural_edits_and_rebuilds_review_ca
     assert store.cached_pairs() is not None
     session.targets[1] = ("sig-1", 0, 10)
 
-    # The kernel now pairs the new paragraph. A short lead fits the
-    # first window, while a long lead still moves the pending result.
+    # Independent edits have no file slot. Even a short unpaired lead
+    # occupies its own window ahead of both existing windows.
     source = "新增首段。" + "文" * padding + "\n\n"
     target = "New lead." + "w" * padding + "\n\n"
     store.edit_text("source", source + long_src, edit=(0, 0, len(source)))
     assert store.cached_pairs() is None
     store.edit_text("target", target + long_tgt, edit=(0, 0, len(target)))
     assert store.cached_pairs() is None
-    assert len(store.current_pairs()) == destination + 1
-    assert session.targets == {destination: ("sig-1", 0, 10)}
+    assert len(store.current_pairs()) == 3
+    assert session.targets == {2: ("sig-1", 0, 10)}
 
 
 def test_unlocated_edit_distinguishes_delta_one_from_delta_two_on_duplicate_sentences() -> None:

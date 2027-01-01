@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from wuwaterm.native_kernel import require_native_module
 
-KERNEL_SOURCE_COMMIT = "0661025de3e740ba0eebfe816f75948262aaf4ce"
+KERNEL_SOURCE_COMMIT = "f1b79505a89b5b0d76c3fd9f558cb917d7725831"
 EXPECTED_KERNEL_VERSION = "0.4.0"
 
 SEGMENTATION_VERSION = "segmentation-v1"

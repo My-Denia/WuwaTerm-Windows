@@ -227,7 +227,8 @@ def request_links(payload, record):
         listed = payload.get("alignments")
         if not listed or (a == c == 0 and b == len(source) and d == len(target)):
             return listed
-        windows = Windows(Document.reopen(source, target, listed))
+        windows = Windows(Document.reopen(source, target, listed,
+                                          format_envelope=payload.get("format_envelope")))
     return request_rows(windows.links(record["index"]), source[a:b], target[c:d])
 
 
@@ -801,7 +802,8 @@ def rebuild(payload, pairs, basis=None, *, check_limits=True, version=SEGMENTATI
     if not pairs:
         return without_records(payload, check_limits=check_limits)
     if not isinstance(pairs, Windows):
-        pairs = Windows(Document.reopen(source, target, payload.get("alignments")))
+        pairs = Windows(Document.reopen(source, target, payload.get("alignments"),
+                                        format_envelope=payload.get("format_envelope")))
     cores = [pair_core(p) for p in pairs]
     hashes = pairs.doc.native.review_hashes(0, len(pairs))
     pairs.hashes.update(enumerate(hashes))
