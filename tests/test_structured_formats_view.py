@@ -37,7 +37,7 @@ def _fresh() -> ManuscriptView:
 
 def _import_text(view: ManuscriptView, tmp_path: Path, side: str, text: str, name: str) -> bool:
     path = tmp_path / name
-    path.write_text(text, encoding="utf-8")
+    path.write_bytes(text.encode("utf-8"))
     return view.import_files([str(path)], side)
 
 
