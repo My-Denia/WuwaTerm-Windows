@@ -12,7 +12,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton  # noqa: E402
+from PySide6.QtWidgets import QLabel, QPushButton  # noqa: E402
 
 from wuwaterm_client import knowledge, semantic, strings  # noqa: E402
 from wuwaterm_client.api import ApiClient  # noqa: E402
@@ -36,12 +36,6 @@ ALL_CAPS = frozenset(
         knowledge.CAPABILITY_PROMPT_REFERENCES,
     }
 )
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    app = QApplication.instance() or QApplication([])
-    yield app
 
 
 def _client(handler) -> ApiClient:

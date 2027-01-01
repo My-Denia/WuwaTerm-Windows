@@ -53,12 +53,6 @@ from wuwaterm_client.localized_terms import (  # noqa: E402
 from wuwaterm_client.ui.terms_view import TermsView  # noqa: E402
 
 
-@pytest.fixture(scope="session")
-def qapp():
-    app = QApplication.instance() or QApplication([])
-    yield app
-
-
 def _match(*, ja: str | None = "今汐", ko: str | None = "금석") -> dict:
     return {
         "zh": "今汐",

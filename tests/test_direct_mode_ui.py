@@ -16,7 +16,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QDialog, QLineEdit  # noqa: E402
+from PySide6.QtWidgets import QDialog, QLineEdit  # noqa: E402
 
 from wuwaterm_client import credentials, managed_client, strings  # noqa: E402
 from wuwaterm_client.api import ApiClient, MetaResult, TermMatch, TermsResult  # noqa: E402
@@ -46,12 +46,6 @@ from wuwaterm_client.ui.first_run_dialog import (  # noqa: E402
 )
 from wuwaterm_client.ui.main_window import MainWindow  # noqa: E402
 from wuwaterm_client.ui.settings_dialog import SettingsDialog  # noqa: E402
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    app = QApplication.instance() or QApplication([])
-    yield app
 
 
 @pytest.fixture()
@@ -1306,7 +1300,7 @@ def test_local_only_onboarding_persists_mirror_and_guides_gentle_settings_on_llm
         qapp.processEvents()
         assert window.manuscript_view._payload["source"] == "这是一段需要模型翻译的句子。"
         runner = window.manuscript_view._controller.translator
-        from segment_fixture import segment_text
+        from wuwaterm.segmentation import segment_text
         from wuwaterm_client.services.translation_runner import Translation
 
         pieces = segment_text("这是一段需要模型翻译的句子。")

@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 import pytest
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox
+from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox
 
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.manuscript import empty_workfile, save_workfile
@@ -14,11 +14,6 @@ from wuwaterm_client.ui import manuscript_view as view_module
 from wuwaterm_client.ui.manuscript_view import ManuscriptView
 
 SRT = "1\r\n00:00:01,000 --> 00:00:03,500\r\n今汐\r\n\r\n2\r\n00:00:04,000 --> 00:00:06,000\r\n天光已明\r\n"
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 @pytest.fixture(autouse=True)

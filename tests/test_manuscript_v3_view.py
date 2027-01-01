@@ -106,11 +106,6 @@ class Core:
             "findings": findings, "truncated": False})
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
-
-
 def make_view(core: Core, source: str = SOURCE, target: str = TARGET) -> ManuscriptView:
     view = ManuscriptView(ApiClient("https://example.invalid", token_provider=lambda: "test-token",
                                     _test_transport=httpx.MockTransport(core)))

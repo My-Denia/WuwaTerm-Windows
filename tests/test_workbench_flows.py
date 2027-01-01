@@ -10,7 +10,7 @@ import pytest
 from PySide6.QtCore import QCoreApplication, Qt
 from PySide6.QtGui import QInputMethodEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox
+from PySide6.QtWidgets import QDialog, QDialogButtonBox
 
 from wuwaterm_client import strings
 from wuwaterm_client.api import ApiClient, TermMatch, TermsResult
@@ -20,11 +20,6 @@ from wuwaterm_client.ui import settings_dialog, status_view
 from wuwaterm_client.ui.main_window import MainWindow
 from wuwaterm_client.ui.settings_dialog import SettingsDialog
 from wuwaterm_client.ui.terms_view import TermsView
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 def test_local_editor_starts_when_credential_store_is_unavailable(tmp_path):

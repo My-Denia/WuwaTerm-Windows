@@ -32,7 +32,6 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import wuwaterm_client  # noqa: E402
 
@@ -42,12 +41,6 @@ from wuwaterm_client.ui.error_presentation import SEVERITY_WARN  # noqa: E402
 from wuwaterm_client.ui.status_view import StatusView  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    app = QApplication.instance() or QApplication([])
-    yield app
 
 
 class _MetaService:

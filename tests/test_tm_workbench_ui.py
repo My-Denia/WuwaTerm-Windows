@@ -28,7 +28,7 @@ import document_stream as ds
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QFrame, QLabel, QPlainTextEdit, QPushButton
+from PySide6.QtWidgets import QDialog, QFileDialog, QFrame, QLabel, QPlainTextEdit, QPushButton
 
 from segment_fixture import alignment_rows
 from wuwaterm_client import strings
@@ -45,11 +45,6 @@ STAMP = "2026-11-30T00:00:00Z"
 # The dictionary revision a review names; the memory compares entries with it.
 REVISION = hashlib.sha256(b"dictionary").hexdigest()
 OTHER_REVISION = hashlib.sha256(b"other dictionary").hexdigest()
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 @pytest.fixture

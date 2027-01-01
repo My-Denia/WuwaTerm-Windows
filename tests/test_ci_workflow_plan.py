@@ -152,10 +152,13 @@ def test_shards_partition_every_test_file_once_and_balance_total_and_qt_weight()
     assert set(flat) == set((ROOT / "tests").rglob("test_*.py"))
     assert all(buckets)
 
-    totals, qt_totals = [], []
+    totals, qt_totals, slow_totals = [], [], []
     for bucket in buckets:
         totals.append(sum(weight for _, weight, _ in bucket))
         qt_totals.append(sum(weight for _, weight, is_qt in bucket if is_qt))
+        slow_totals.append(sum(shards.MIN_FILE_WEIGHT.get(path.name, 0) for path, _, _ in bucket))
+    assert sum(slow_totals) == sum(shards.MIN_FILE_WEIGHT.values())
+    assert max(slow_totals) - min(slow_totals) <= max(shards.MIN_FILE_WEIGHT.values())
     for pair in (totals, qt_totals):
         lighter, heavier = min(pair), max(pair)
         assert heavier <= lighter * 1.25, pair

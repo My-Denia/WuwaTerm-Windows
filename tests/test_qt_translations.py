@@ -17,15 +17,9 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QLineEdit, QPlainTextEdit  # noqa: E402
+from PySide6.QtWidgets import QLineEdit, QPlainTextEdit  # noqa: E402
 
 from wuwaterm_client import i18n  # noqa: E402
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    app = QApplication.instance() or QApplication([])
-    yield app
 
 CLIENT_ROOT = Path(__file__).resolve().parents[1]
 SPEC_PATH = CLIENT_ROOT / "WuwaTerm.spec"

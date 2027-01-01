@@ -109,7 +109,7 @@ def test_core_manager_launch_contract_and_failure_cleanup(tmp_path, monkeypatch)
             command=(sys.executable, str(script)),
             llm_config={"model": "verify-model"},
             provider_preset="deepseek",
-            startup_timeout=2.0,
+            startup_timeout=0.1 if mode == "silent" else 2.0,
             shutdown_timeout=10.0,
         )
         try:
@@ -127,6 +127,8 @@ def test_core_manager_launch_contract_and_failure_cleanup(tmp_path, monkeypatch)
     ):
         manager, error = asyncio.run(attempt(mode))
         assert isinstance(error, expected), (mode, error)
+        if mode == "silent":
+            assert "did not report a listening port" in str(error)
         if mode == "ok":
             # A venv launcher PID mismatch must not pass as the expected
             # connection refusal after a successful handshake.

@@ -32,11 +32,6 @@ STRUCTURE = "structure-check-v1"
 CANDIDATE = {"candidate_id": "c" * 64, "zh": "椿", "en": "Camellya", "category": "resonator"}
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
-
-
 def digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 

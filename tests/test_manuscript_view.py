@@ -41,11 +41,6 @@ def on_disk(path, draft: dict) -> dict:
     return {key: draft[key] if key == "format" else saved.get(key) for key in draft}
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
-
-
 def report(source: str, target: str) -> dict:
     term = "term"
     start = source.index(term)
@@ -1331,7 +1326,7 @@ def test_delayed_review_cannot_leave_busy_state_or_overwrite_new_state(qapp, ope
 
 def test_my377_double_enter_normalises_to_lf_and_creates_segmentation_paragraph_split(qapp) -> None:
     from wuwaterm_client.segmentation import pair_segments
-    from segment_fixture import segment_text
+    from wuwaterm.segmentation import segment_text
 
     editor = LosslessEditor()
     rejected = []

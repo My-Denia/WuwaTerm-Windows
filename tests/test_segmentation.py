@@ -6,12 +6,11 @@ Pure stdlib; must run without Qt, httpx or keyring.
 from __future__ import annotations
 
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 
 from wuwaterm_client import segmentation as seg
-from segment_fixture import segment_text
 
 
 def _load(contract_source):
@@ -32,18 +31,9 @@ def pytest_generate_tests(metafunc):
         path = Path(root) / "contracts" / "segmentation-v1.json"
         if path.is_file():
             data = json.loads(path.read_text(encoding="utf-8"))
-    for fixture, key in (("segment_name", "segment_cases"), ("pair_name", "pair_cases")):
-        if fixture in metafunc.fixturenames:
-            names = [c["name"] for c in data[key]] if data else ["<unconfigured>"]
-            metafunc.parametrize(fixture, names)
-
-
-def _case(contract_source, key, name):
-    data = _load(contract_source)
-    for case in data[key]:
-        if case["name"] == name:
-            return case
-    pytest.fail(f"fixture case {name} not found")
+    if "pair_name" in metafunc.fixturenames:
+        names = [case["name"] for case in data["pair_cases"]] if data else ["<unconfigured>"]
+        metafunc.parametrize("pair_name", names)
 
 
 def _pairs(case):
@@ -59,24 +49,10 @@ def test_fixture_header_matches_module_constants(contract_source):
     assert data["whitespace"] == sorted(ord(c) for c in seg.WHITESPACE)
 
 
-def test_segment_case_matches_fixture(contract_source, segment_name):
-    case = _case(contract_source, "segment_cases", segment_name)
-    segments = segment_text(case["text"], seg.SEGMENT_LIMIT)
-    assert [s.as_dict() for s in segments] == case["segments"]
-    # Partition: contiguous cover whose concatenation is the text.
-    text = case["text"]
-    pos = 0
-    for s in segments:
-        assert s.start == pos and s.end >= s.start
-        pos = s.end
-    assert pos == len(text)
-    assert "".join(text[s.start : s.end] for s in segments) == text
-
-
 def test_pair_case_matches_fixture(contract_source, pair_name):
-    case = _case(contract_source, "pair_cases", pair_name)
+    case = next(c for c in _load(contract_source)["pair_cases"] if c["name"] == pair_name)
     pairs = _pairs(case)
-    assert [p.as_dict() for p in pairs] == case["pairs"]
+    assert [asdict(p) for p in pairs] == case["pairs"]
     for side, text in (("source", case["source"]), ("target", case["target"])):
         pos = 0
         for p in pairs:

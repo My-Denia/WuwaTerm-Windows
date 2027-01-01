@@ -42,37 +42,11 @@ _DIGIT_PARITY_PROBES = ("\U00011f50", "\U0001e4f0", "\u00b2", "\u00bd", "\u0660"
 
 
 @dataclass(frozen=True)
-class Segment:
-    start: int
-    end: int
-    core_start: int
-    core_end: int
-    hard_cut: bool
-
-    def as_dict(self) -> dict[str, object]:
-        return {
-            "start": self.start,
-            "end": self.end,
-            "core_start": self.core_start,
-            "core_end": self.core_end,
-            "hard_cut": self.hard_cut,
-        }
-
-
-@dataclass(frozen=True)
 class Region:
     start: int
     end: int
     core_start: int
     core_end: int
-
-    def as_dict(self) -> dict[str, int]:
-        return {
-            "start": self.start,
-            "end": self.end,
-            "core_start": self.core_start,
-            "core_end": self.core_end,
-        }
 
 
 @dataclass(frozen=True)
@@ -82,15 +56,6 @@ class SegmentPair:
     hard_cut: bool
     source: Region
     target: Region
-
-    def as_dict(self) -> dict[str, object]:
-        return {
-            "index": self.index,
-            "status": self.status,
-            "hard_cut": self.hard_cut,
-            "source": self.source.as_dict(),
-            "target": self.target.as_dict(),
-        }
 
 
 def verify_native_kernel(expected_commit: str = KERNEL_SOURCE_COMMIT) -> str:
@@ -145,22 +110,6 @@ def _core(text: str, start: int, end: int) -> tuple[int, int]:
 def _paragraph_ranges(text: str) -> list[tuple[int, int]]:
     """Paragraph regions; empty when the text has no non-WS scalar."""
     return [(int(start), int(end)) for start, end in _native_kernel.paragraph_ranges(text)]
-
-
-def _sentence_pieces(text: str, start: int, end: int) -> list[tuple[int, int]]:
-    """Split [start, end) at the first non-WS scalar of each later sentence."""
-    cs, ce = _core(text, start, end)
-    if cs == ce:
-        return [(start, end)]
-    cuts: list[int] = []
-    for range_start, _range_end in _native_kernel.sentence_ranges_v2(text[cs:ce])[1:]:
-        p = cs + int(range_start)
-        while p < ce and text[p] in WHITESPACE:
-            p += 1
-        if p < ce and p > (cuts[-1] if cuts else cs):
-            cuts.append(p)
-    bounds = [start, *cuts, end]
-    return list(zip(bounds, bounds[1:], strict=False))
 
 
 def _check_limit(limit: int) -> None:

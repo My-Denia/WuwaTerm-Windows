@@ -27,12 +27,6 @@ from wuwaterm_client.document.ownership import Document
 from wuwaterm_client.ui.shortcut_sheet import SHORTCUTS, registered_sequences
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    app = QApplication.instance() or QApplication([])
-    yield app
-
-
 # Eight paragraphs of very different lengths on the two sides, so a ratio of
 # the scroll bars lands in the wrong paragraph and only the anchors land right.
 # Each is one segment: no sentence ends inside it, and every paragraph is long

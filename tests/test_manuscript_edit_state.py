@@ -8,16 +8,10 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QMimeData, Qt
 from PySide6.QtGui import QInputMethodEvent, QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
 
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.manuscript import empty_workfile
 from wuwaterm_client.ui.manuscript_view import ManuscriptView
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 @pytest.mark.parametrize("side", ["source", "target"])

@@ -12,7 +12,9 @@ only for a real ``PySide6`` import or ``pytest.importorskip("PySide6")``,
 and 40 units per ``subprocess`` call site (observed subprocess tests cost
 ~1s each, while an ordinary test costs hundredths of a second; the cap
 keeps call-site counting from exploding on import-check helpers).
-Recalibrate from the ``--durations=15`` line that every run prints.
+Use a floor for files whose repeated launches or UI workflows cost more
+than their call sites suggest. Recalibrate from the ``--durations=15``
+section that every run prints.
 
 Assignment is two-phase longest-processing-time: Qt files first, then
 the rest, each file going to the shard with the lowest (total weight,
@@ -34,6 +36,18 @@ QT_TEST_WEIGHT = 3
 SUBPROCESS_WEIGHT = 40
 SUBPROCESS_CAP = 6
 SIZE_TIEBREAK_DIVISOR = 32 * 1024
+
+# Windows run 53093109251 put all six on one shard (68s vs 50s).
+# Rounded cost floors in the same units as the AST estimate, after cutting
+# the silent startup and scan waits. Larger suites can outgrow these floors.
+MIN_FILE_WEIGHT = {
+    "test_tm_workbench_ui.py": 320,
+    "test_manuscript_translation.py": 200,
+    "test_file_continuity.py": 200,
+    "test_recovery.py": 200,
+    "test_core_manager.py": 120,
+    "test_qt_window_teardown.py": 80,
+}
 
 SUBPROCESS_MODULE = "subprocess"
 
@@ -93,8 +107,7 @@ def file_weight(path: Path) -> tuple[int, bool]:
     weight = tests * (QT_TEST_WEIGHT if uses_qt else 1)
     weight += min(subprocess_calls, SUBPROCESS_CAP) * SUBPROCESS_WEIGHT
     weight += path.stat().st_size // SIZE_TIEBREAK_DIVISOR
-    weight = max(weight, 1)
-    return weight, uses_qt
+    return max(weight, MIN_FILE_WEIGHT.get(path.name, 1)), uses_qt
 
 
 def shard_files(root: Path, total: int) -> list[list[tuple[Path, int, bool]]]:

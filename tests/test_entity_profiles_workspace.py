@@ -11,8 +11,7 @@ import hashlib
 import json
 from pathlib import Path
 
-import pytest
-from PySide6.QtWidgets import QApplication, QFileDialog
+from PySide6.QtWidgets import QFileDialog
 
 from wuwaterm_client import manuscript, strings
 from wuwaterm_client.api import ApiClient
@@ -26,11 +25,6 @@ from wuwaterm_client.ui.entity_profiles_dialog import EntityProfilesDialog
 from wuwaterm_client.ui.manuscript_view import ManuscriptView
 
 PROFILE = {"name": "今汐", "rendering": "Jinhsi", "pronoun": "she", "address": ""}
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 def install(view: ManuscriptView, source: str = "今汐", target: str = "Jinhsi", **extra) -> None:

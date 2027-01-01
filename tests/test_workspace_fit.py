@@ -9,7 +9,6 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import QMargins, QPoint, QRect, Qt  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
-    QApplication,
     QDialogButtonBox,
     QLabel,
     QPushButton,
@@ -41,12 +40,6 @@ WINDOW_SIZES = [
     (WINDOW_PREFERRED_MINIMUM, WINDOW_DEFAULT_SIZE, WINDOW_ABSOLUTE_MINIMUM),
     (SETTINGS_PREFERRED_MINIMUM, SETTINGS_DEFAULT_SIZE, SETTINGS_ABSOLUTE_MINIMUM),
 ]
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    app = QApplication.instance() or QApplication([])
-    yield app
 
 
 @pytest.mark.parametrize("preferred,default,floor", WINDOW_SIZES)

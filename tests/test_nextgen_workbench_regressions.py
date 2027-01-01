@@ -19,7 +19,6 @@ import pytest
 pytest.importorskip("PySide6")
 
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from wuwaterm_client import strings  # noqa: E402
 from wuwaterm_client import translation_memory as tm  # noqa: E402
@@ -31,11 +30,6 @@ from wuwaterm_client.ui.review_models import ModelListView, ReviewRow  # noqa: E
 
 REVISION = hashlib.sha256(b"live-review-dict").hexdigest()
 STAMP = "2026-11-30T00:00:00Z"
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 def test_switching_manuscript_preserves_live_review_dictionary_provenance(qapp, tmp_path: Path) -> None:
