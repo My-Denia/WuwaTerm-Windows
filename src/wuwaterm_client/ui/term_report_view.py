@@ -45,6 +45,7 @@ class TermReportMixin:
     def _clear_term_rows(self) -> None:
         self._review_position = self._finding_position()
         self._terms = None
+        self._term_summary = None
         self._render_ambiguous()
         self.terms_page.findings.clear()
         self.terms_page.findings.hide()
@@ -54,25 +55,64 @@ class TermReportMixin:
         self._show_review(sr.term_review(self._controller.edits.ownership, self._payload, document=report, state=state), state, quiet=False)
         self._update_controls()
 
-    def _show_segment_term_report(self) -> bool:
+    def _can_restore_segment_terms(self) -> bool:
+        return bool(self._payload.get("segments")) and self._review_state in (
+            "none", "history", "stale", "saved", "current",
+        )
+
+    def _reference_findings(self):
+        """Reference and memory need the matched spellings, even with the track closed."""
+        if self._terms is not None:
+            yield from self._report["findings"]
+        elif self._can_restore_segment_terms():
+            edits, reviews = self._controller.edits, self._controller.reviews
+            payload = edits.review_payload()
+            for record, _ in sr.segment_term_records(
+                payload, edits.current_pairs(), reviews.term_basis, reviews.review_features(),
+            ):
+                report = sr.expand_result(record, payload["source"], payload["target"])
+                yield from (f for f in report["findings"] if not sr.is_ambiguous_mention(f))
+
+    def _restore_segment_terms(self, *, details: bool = False) -> bool:
+        """A cleared report stays deferred until its header or rows are needed."""
+        if self._terms is not None or not self._can_restore_segment_terms():
+            return False
+        if details or self.terms_page.isVisibleTo(self):
+            return self._show_segment_term_report()
+        if self._term_summary is not None or not self.inspector_scroll.isVisibleTo(self):
+            return False
+        return self._show_segment_term_report(summary_only=True)
+
+    def _show_segment_term_report(self, *, summary_only: bool = False) -> bool:
         if not self._payload.get("segments"):
             return False
         edits, reviews = self._controller.edits, self._controller.reviews
         if edits.records(reviews.term_basis) is None:
             return False
+        state = "saved" if reviews.term_basis is None else "current"
+        if summary_only:
+            self._term_summary = sr.segment_term_summary(
+                edits.review_payload(), edits.current_pairs(), reviews.term_basis,
+                reviews.review_features(), reviews.report_scope_indices,
+            )
+            if self._term_summary is None:
+                return False
+            self._set_review_state(state)
+            return True
         terms = sr.term_review(
             edits.ownership, edits.review_payload(), edits.current_pairs(), basis=reviews.term_basis,
             features=reviews.review_features(), scope=reviews.report_scope_indices,
         )
         if terms is None:
             return False
-        self._show_review(terms, "saved" if reviews.term_basis is None else "current", quiet=True)
+        self._show_review(terms, state, quiet=True)
         return True
 
     def _show_review(self, terms: sr.TermReview, state: str, *, quiet: bool) -> None:
         empty = self._terms is None and not terms.places and not terms.ambiguous
         self._review_position = self._finding_position()
         self._terms = terms
+        self._term_summary = terms.summary()
         self._refresh_tm_panel()
         self._set_review_state(state, request_id=terms.report["request_id"])
 

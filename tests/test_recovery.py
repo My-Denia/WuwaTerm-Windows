@@ -618,7 +618,9 @@ def test_a_refused_draft_write_is_told_at_once_and_written_once_allowed(tmp_path
 
     def guarded(name, flags, *args, **kwargs):
         if refused[0] and flags & os.O_CREAT and Path(name).parent == folder and ".tmp-" in str(name):
-            raise PermissionError(13, "denied", str(name))
+            error = PermissionError(13, "denied", str(name))
+            error.winerror = 5
+            raise error
         return open_file(name, flags, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", guarded)
@@ -991,5 +993,74 @@ def test_nonserializable_revision_stops_without_overwriting_or_clearing_new_fail
         view._draft_result(previous)
         assert view.draft_warning.is_showing() and not view._recovery_timer.isActive()
         assert path.read_bytes() == original
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+
+
+@pytest.mark.parametrize("winerror", [
+    5, 32, 33,
+    pytest.param(None, marks=pytest.mark.skipif(os.name != "nt", reason="Windows file sharing"), id="open-handle"),
+])
+def test_locked_draft_retries_only_the_bounded_schedule(tmp_path, monkeypatch, qapp, winerror):
+    path = tmp_path / "draft-own.json"
+    view = _view(path)
+    replace = os.replace
+    attempts = 0
+
+    def locked(src, dst):
+        nonlocal attempts
+        if dst == path:
+            attempts += 1
+            if winerror is None and attempts == 1:
+                with path.open("rb"):
+                    return replace(src, dst)
+            if winerror == 33 or attempts == 1:
+                error = PermissionError(13, "in use")
+                error.winerror = winerror
+                raise error
+        return replace(src, dst)
+
+    try:
+        view.source_edit.insertPlainText("旧")
+        assert view._save_recovery_snapshot() and view._drafts.wait()
+        _drain_result(view)
+        previous = path.read_bytes()
+        monkeypatch.setattr(os, "replace", locked)
+        view.source_edit.insertPlainText("稿")
+        for delay in (1500, 3000, 15000, 60000):
+            assert view._recovery_timer.isActive() and view._recovery_timer.interval() == delay
+            view._recovery_timer.timeout.emit()
+            written = view._drafts.wait()
+            _drain_result(view)
+            assert not list(tmp_path.glob("*.tmp-*"))
+            if written:
+                break
+            assert path.read_bytes() == previous
+        assert not view._recovery_timer.isActive()
+        if winerror == 33:
+            assert attempts == 4 and view.draft_warning.is_showing()
+            assert path.read_bytes() == previous
+        else:
+            assert attempts == 2 and recovery.load_recovery(path).payload["source"] == "旧稿"
+            assert view._draft_misses == 0
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+
+
+def test_denied_lock_creation_stops_before_submitting_a_draft(tmp_path, monkeypatch, qapp):
+    view = _view(tmp_path / "draft-own.json")
+
+    def denied(path, *, writing):
+        assert writing
+        error = PermissionError(13, "denied")
+        error.winerror = 5
+        raise error
+
+    monkeypatch.setattr(manuscript_view, "claim_draft", denied)
+    try:
+        view.source_edit.insertPlainText("未保存")
+        view._recovery_timer.timeout.emit()
+        assert view._draft_job is None and view.draft_warning.is_showing()
+        assert not view._recovery_timer.isActive() and view._draft_misses == 1
     finally:
         view.cancel_background_work(clear_recovery_draft=True)

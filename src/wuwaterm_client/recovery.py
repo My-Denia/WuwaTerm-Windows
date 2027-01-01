@@ -34,7 +34,11 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from wuwaterm_client import config, gc_pause, manuscript
-from wuwaterm_client.file_io import atomic_write_bytes, atomic_writer
+from wuwaterm_client.file_io import (
+    ReplacementBlocked,
+    atomic_write_bytes,
+    atomic_writer,
+)
 
 _LOG = logging.getLogger(__name__)
 RECOVERY_FORMAT = "wuwaterm-recovery-v1"
@@ -402,6 +406,8 @@ def _write_quietly(write: Callable[[], None]) -> bool | str | None:
             return True
         except manuscript.WorkfileError as exc:
             return None if exc.code == "workfile_too_large" else REFUSED
+        except ReplacementBlocked:
+            return False
         except (PermissionError, ValueError, TypeError, OverflowError, RecursionError):
             return REFUSED
         except OSError:

@@ -37,6 +37,10 @@ def create_temp_dir(directory: Path, prefix: str) -> str:
     return _create_new(directory, prefix, lambda path: os.mkdir(path, 0o700))[1]
 
 
+class ReplacementBlocked(PermissionError):
+    """Windows denied replacing an existing file after the sibling was flushed."""
+
+
 def atomic_write_bytes(destination: Path, content: bytes) -> None:
     with atomic_writer(destination) as file:
         file.write(content)
@@ -58,7 +62,14 @@ def atomic_writer(destination: Path) -> Iterator[BinaryIO]:
             yield file
             file.flush()
             os.fsync(file.fileno())
-        os.replace(temporary, destination)
+        try:
+            os.replace(temporary, destination)
+        except PermissionError as exc:
+            # A handle without delete sharing can yield ACCESS_DENIED as well
+            # as SHARING_VIOLATION or LOCK_VIOLATION. Creation already succeeded.
+            if getattr(exc, "winerror", None) in (5, 32, 33) and destination.is_file():
+                raise ReplacementBlocked(exc.errno, exc.strerror, temporary, exc.winerror, str(destination)) from exc
+            raise
     except BaseException:
         with suppress(OSError):
             os.unlink(temporary)
