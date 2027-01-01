@@ -20,11 +20,11 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ## 版本与接口兼容
 
-本仓库的 Windows 客户端版本为 **1.1.16**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
+本仓库的 Windows 客户端版本为 **1.1.17**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
 
-### [1.1.16 的变化](releases/1.1.16.md)
+### [1.1.17 的变化](releases/1.1.17.md)
 
-隐藏术语轨道后，编辑长稿时会跳过完整的术语报告重建。草稿文件被短暂锁定时，自动保存最多重试三次。从 1.1.15 升级可直接沿用 4.0.0 词库和知识库。
+原稿被其他窗口或程序改动后，保存前会提示你另存或确认覆盖。恢复草稿后首次保存到原路径时也会提示。清空从 CSV 或 TSV 导入的译文后，导出的单元格会保持为空。
 
 [各版更新说明](releases/) · [历史版本与下载](https://github.com/My-Denia/WuwaTerm-Windows/releases)
 
@@ -37,7 +37,7 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ### 接口与稿件格式
 
-[跨产品契约](contracts/sources.json) 固定 Core 和 Web 的源码提交与文件摘要。本地控制协议为 `local-v1`，当前源码锁定 Core 1.0.25、本地网页 1.1.19 和共享文本内核 `0.4.0`（原生 wheel [`0.4.28`](core-lock.json)）。Windows 和网页共用 Rust 内核校验、合并和匹配个人翻译记忆，Windows 仍将记忆保存在本机 SQLite。客户端仅在用户显式开启「发送个人参考」（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考。Core 根据当前稿件和「翻译和检查时沿用前面段落的译名和你的处理」设置选择上文、译名和人物档案。
+[跨产品契约](contracts/sources.json) 固定 Core 和 Web 的源码提交与文件摘要。本地控制协议为 `local-v1`，当前源码锁定 Core 1.0.26、本地网页 1.1.20 和共享文本内核 `0.4.0`（原生 wheel [`0.4.29`](core-lock.json)）。Windows 和网页共用 Rust 内核校验、合并和匹配个人翻译记忆，Windows 仍将记忆保存在本机 SQLite。客户端仅在用户显式开启「发送个人参考」（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考。Core 根据当前稿件和「翻译和检查时沿用前面段落的译名和你的处理」设置选择上文、译名和人物档案。
 
 单机直连模式通过本机 HTTP 接口查词、翻译与检查，只有需要模型的步骤会请求你在引导或设置里填写的 LLM 端点。远程模式下，这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
 `GET /v1/meta` 回复里的 `api_version` 字段。稿件检查还需要服务端支持 `review-v2`。AI 检查和翻译
@@ -51,11 +51,11 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 可从 [WuwaTerm Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载便携压缩包及同次发布的 `SHA256SUMS`；也可按[开发与构建文档](docs/development.md#构建与测试)自行构建。
 
-1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.1.16-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
+1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.1.17-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
 2. 核对校验和，再解压：
 
 ```powershell
-Get-FileHash .\WuwaTerm-1.1.16-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\WuwaTerm-1.1.17-windows-x64.zip -Algorithm SHA256
 ```
 
    将输出与 `SHA256SUMS` 中该文件的哈希比对，不一致时不要解压。
