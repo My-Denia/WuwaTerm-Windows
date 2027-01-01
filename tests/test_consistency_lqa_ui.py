@@ -9,22 +9,23 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QComboBox, QFrame, QLabel, QPushButton, QSpinBox  # noqa: E402
+from manuscript_ui import wait_for_review
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QComboBox, QFrame, QLabel, QPushButton, QSpinBox
 
-from wuwaterm_client import consistency_lqa as clqa  # noqa: E402
-from wuwaterm_client import strings  # noqa: E402
-from wuwaterm_client import termbase as tb  # noqa: E402
-from wuwaterm_client.document.ownership import Document, plan  # noqa: E402
-from wuwaterm_client.api import ApiClient, TermMatch  # noqa: E402
-from wuwaterm_client.config import ClientConfig  # noqa: E402
-from wuwaterm_client.errors import ClientError  # noqa: E402
-from wuwaterm_client.manuscript import empty_workfile  # noqa: E402
-from wuwaterm_client.official_collisions import OfficialCollisionSource  # noqa: E402
-from wuwaterm_client.ui.main_window import MainWindow  # noqa: E402
-from wuwaterm_client.ui.manuscript_view import ManuscriptView  # noqa: E402
-from wuwaterm_client.ui.termbase_dialog import MyTermsPanel, TermbaseDialog  # noqa: E402
+from wuwaterm_client import consistency_lqa as clqa
+from wuwaterm_client import strings
+from wuwaterm_client import termbase as tb
+from wuwaterm_client.api import ApiClient, TermMatch
+from wuwaterm_client.config import ClientConfig
+from wuwaterm_client.document.ownership import Document, plan
+from wuwaterm_client.errors import ClientError
+from wuwaterm_client.manuscript import empty_workfile
+from wuwaterm_client.official_collisions import OfficialCollisionSource
+from wuwaterm_client.ui.main_window import MainWindow
+from wuwaterm_client.ui.manuscript_view import ManuscriptView
+from wuwaterm_client.ui.termbase_dialog import MyTermsPanel, TermbaseDialog
 
 
 def _uncheck(card, segment):
@@ -80,7 +81,7 @@ def test_termbase_dialog_and_my_terms_panel_show_non_blocking_official_collision
 def test_grouped_speaker_jump_does_not_land_on_an_earlier_mention(qapp):
     source = "🌓我听到心了。\r\n心：来了。\r\n心：再会。"
     target = "🌓I heard Hsin.\r\nHeart: Here.\r\nHsin: Bye."
-    doc = Document.seed(source, target, [dict(start=0, end=len(source), left=0, right=len(target))])
+    doc = Document.seed(source, target, [{"start": 0, "end": len(source), "left": 0, "right": len(target)}])
     view = ManuscriptView(ApiClient(None))
     try:
         view.set_inspector_visible(True)
@@ -236,7 +237,7 @@ def test_consistency_card_reuses_detail_widgets_when_unchanged_and_isolates_same
 def test_review_distinguishes_repeated_speakers_inside_one_translation_unit(qapp):
     source = "心：一。\r\n心：二。\r\n心：三。"
     target = "Heart: One.\r\nHsin: Two.\r\nHeart: Three."
-    doc = Document.seed(source, target, [dict(start=0, end=len(source), left=0, right=len(target))])
+    doc = Document.seed(source, target, [{"start": 0, "end": len(source), "left": 0, "right": len(target)}])
     view = ManuscriptView(ApiClient(None))
     try:
         view.set_inspector_visible(True)
@@ -661,7 +662,6 @@ def test_stale_button_in_debounce_window_cannot_modify_newly_added_segment(qapp,
         tgt_file.write_text(new_tgt, encoding="utf-8", newline="\n")
         assert view.import_files([str(src_file)], "source")
         assert view.import_files([str(tgt_file)], "target")
-        undo_depth_before = len(view._controller.edits.history.undo)
 
         # Old button must be disabled immediately on edit.
         assert not old_btn.isEnabled()
@@ -669,8 +669,10 @@ def test_stale_button_in_debounce_window_cannot_modify_newly_added_segment(qapp,
         old_btn.click()
         old_btn.clicked.emit()
         assert view.target_edit.raw_text() == new_tgt
-        assert "Yanyang: Wait for me." in view.target_edit.raw_text()
-        assert len(view._controller.edits.history.undo) == undo_depth_before
+        view.undo_button.click()
+        assert view.target_edit.raw_text() == tgt and view.source_edit.raw_text() == new_src
+        view.undo_button.click()
+        assert view.source_edit.raw_text() == src and not view.undo_button.isEnabled()
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
@@ -795,9 +797,9 @@ def test_preview_invalidates_on_draft_edit_and_rechecks_cleanly(qapp, tmp_path) 
         assert preview is not None and view.consistency_card.preview_apply_button.isEnabled()
 
         # Mutate draft while preview is open -> preview becomes stale and apply is rejected.
-        edited = {"target": "Carry: Look here!\n\nCarry: Follow me."}
-        outcome = view._controller.edits.apply_edit(edited)
-        view._finish(outcome, editors=True)
+        stop = tgt.index(".")
+        assert view.target_edit.select_raw_span({"start": stop, "end": stop + 1, "text": "."})
+        view.target_edit.insertPlainText("!")
         assert not view.consistency_card.preview_apply_button.isEnabled()
         assert strings.MANUSCRIPT_CONSISTENCY_PREVIEW_STALE in view.consistency_card.preview_notice.text()
         assert not view.consistency_card.preview_scroll.isEnabled()
@@ -940,12 +942,7 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
 
             # Explicit click triggers scoped review ONLY for the changed segment 1.
             view.consistency_card.review_changed_button.click()
-            for _ in range(100):
-                tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
-                if not tasks:
-                    await asyncio.sleep(0)
-                    break
-                await asyncio.wait(tasks)
+            await wait_for_review(view)
 
             assert len(review_payloads) == 1
             assert len(semantic_payloads) == 1
@@ -981,13 +978,8 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
             # and clears scoped wording back to full current report.
             review_payloads.clear()
             semantic_payloads.clear()
-            view._start_review()
-            for _ in range(100):
-                tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
-                if not tasks:
-                    await asyncio.sleep(0)
-                    break
-                await asyncio.wait(tasks)
+            view.review_button.click()
+            await wait_for_review(view)
             assert view._report is not None
             assert "scope" not in view._report
             assert view.report_label.text() == strings.MANUSCRIPT_CURRENT_REPORT.format(
@@ -1008,12 +1000,7 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
                 strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED.format(n=1)
             )
             view.consistency_card.review_changed_button.click()
-            for _ in range(100):
-                tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
-                if not tasks:
-                    await asyncio.sleep(0)
-                    break
-                await asyncio.wait(tasks)
+            await wait_for_review(view)
 
             assert len(review_payloads) == 1 and len(semantic_payloads) == 1
             assert "段落三" in review_payloads[0]["source"] and "main DPS: Seg three" in review_payloads[0]["target"]
@@ -1027,13 +1014,8 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
             )
 
             # Triggering another full review afterwards clears partial scope back to full current report.
-            view._start_review()
-            for _ in range(100):
-                tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
-                if not tasks:
-                    await asyncio.sleep(0)
-                    break
-                await asyncio.wait(tasks)
+            view.review_button.click()
+            await wait_for_review(view)
             assert view._report is not None
             assert "scope" not in view._report
             assert view.report_label.text() == strings.MANUSCRIPT_CURRENT_REPORT.format(
@@ -1162,12 +1144,7 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
                 strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED.format(n=1)
             )
             view.consistency_card.review_changed_button.click()
-            for _ in range(100):
-                tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
-                if not tasks:
-                    await asyncio.sleep(0)
-                    break
-                await asyncio.wait(tasks)
+            await wait_for_review(view)
 
             assert len(review_payloads) == 1 and len(semantic_payloads) == 1
             assert review_payloads[0]["source"] == "主C：第二对齐段 共鸣者。"
@@ -1207,12 +1184,7 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
                 strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED.format(n=1)
             )
             view.consistency_card.review_changed_button.click()
-            for _ in range(100):
-                tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
-                if not tasks:
-                    await asyncio.sleep(0)
-                    break
-                await asyncio.wait(tasks)
+            await wait_for_review(view)
             assert len(review_payloads) == 1 and len(semantic_payloads) == 1
             assert "context" not in semantic_payloads[0]
             for full_body in (*review_payloads, *semantic_payloads):
@@ -1242,12 +1214,7 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
             view.consistency_card.preview_apply_button.click()
             assert view.consistency_card.review_changed_button.text() == strings.MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE
             view.consistency_card.review_changed_button.click()
-            for _ in range(100):
-                tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
-                if not tasks:
-                    await asyncio.sleep(0)
-                    break
-                await asyncio.wait(tasks)
+            await wait_for_review(view)
             assert view._report is not None
             assert "scope" not in view._report
             assert view.report_label.text() == strings.MANUSCRIPT_CURRENT_REPORT.format(

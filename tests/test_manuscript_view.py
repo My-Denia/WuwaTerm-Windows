@@ -11,6 +11,7 @@ from pathlib import Path
 import document_stream as ds
 import httpx
 import pytest
+from manuscript_ui import save_manuscript_as
 from PySide6.QtCore import QCoreApplication, QEvent, QMimeData, QPoint, QPointF, Qt
 from PySide6.QtGui import QInputMethodEvent, QTextCursor, QWheelEvent
 from PySide6.QtTest import QTest
@@ -109,7 +110,7 @@ def test_clipboard_moves_a_specific_repeated_paragraph_or_pastes_plain_text(qapp
             assert not moved["trusted"] and moved["id"] != before[0]["id"]
         else:
             assert moved["trusted"] and moved["id"] == before[0]["id"] and moved["target"] == [0, 5]
-        view._undo_replace()
+        view.undo_button.click()
         assert store.ownership is after_cut
     finally:
         clipboard.clear()
@@ -150,15 +151,19 @@ def test_save_reopen_long_document_preserves_original_bytes_semantics(qapp, tmp_
     path = tmp_path / "draft.json"
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(path), ""))
     assert view.save_document()
-    assert load_workfile(path)["source"] == source
-    assert load_workfile(path)["target"] == target
+    saved = load_workfile(path)
+    assert (saved["source"], saved["target"]) == (source, target)
     assert not view.review_button.isEnabled()
     reopened = ManuscriptView(ApiClient(None))
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(path), ""))
+    reads = []
+    monkeypatch.setattr("wuwaterm_client.ui.manuscript_view.load_workfile_with_digest",
+                        lambda name: reads.append(name) or load_workfile_with_digest(name))
     reopened.open_document()
+    assert reads == [str(path)]
     assert reopened.source_edit.raw_text() == source
     assert reopened.target_edit.raw_text() == target
-    assert reopened._payload == reopened._controller.edits.saved_payload
+    assert not reopened.document_dirty
 
 
 def test_edit_after_save_replaces_only_the_obsolete_success_notice(qapp, tmp_path) -> None:
@@ -166,13 +171,12 @@ def test_edit_after_save_replaces_only_the_obsolete_success_notice(qapp, tmp_pat
 
     view = ManuscriptView(ApiClient(None))
     install(view, "source", "target")
-    view._path = tmp_path / "draft.json"
-    assert view.save_document()
+    assert save_manuscript_as(view, tmp_path / "draft.json")
     assert view.status_label.text() == strings.MANUSCRIPT_SAVE_DONE
     view.source_edit.textCursor().insertText("!")
     assert view.document_dirty
     assert view.status_label.text() == strings.MANUSCRIPT_UNSAVED
-    assert load_workfile(view._path)["source"] == "source"
+    assert load_workfile(view.document_path)["source"] == "source"
 
 
 def test_edit_after_real_save_failure_keeps_the_failure_and_length_notice(qapp, tmp_path) -> None:
@@ -180,8 +184,7 @@ def test_edit_after_real_save_failure_keeps_the_failure_and_length_notice(qapp, 
 
     view = ManuscriptView(ApiClient(None))
     install(view, "x" * 2000, "target")
-    view._path = tmp_path / "missing-directory" / "draft.json"
-    assert not view.save_document()
+    assert not save_manuscript_as(view, tmp_path / "missing-directory" / "draft.json")
     failure = view.status_label.text()
     assert failure.startswith(strings.MANUSCRIPT_SAVE_FAILED.split("{reason}")[0])
     view.source_edit.textCursor().insertText("!")
@@ -228,7 +231,7 @@ def test_failed_save_cannot_replace_unsaved_current_document(qapp, tmp_path: Pat
     current = ManuscriptView(ApiClient(None))
     current.source_edit.insertPlainText("unsaved source")
     current.target_edit.insertPlainText("unsaved target")
-    assert current._controller.edits.dirty
+    assert current.document_dirty
     incoming = empty_workfile()
     incoming.update(source="incoming", target="translation")
     path = tmp_path / "incoming.json"
@@ -242,30 +245,8 @@ def test_failed_save_cannot_replace_unsaved_current_document(qapp, tmp_path: Pat
     current.open_document()
     assert current.source_edit.raw_text() == "unsaved source"
     assert current.target_edit.raw_text() == "unsaved target"
-    assert current._payload != current._controller.edits.saved_payload
+    assert current.document_dirty
     assert "保存失败" in current.status_label.text()
-
-
-def test_opening_same_file_after_save_reads_the_new_disk_contents(qapp, tmp_path: Path, monkeypatch) -> None:
-    path = tmp_path / "draft.json"
-    original = empty_workfile()
-    original.update(source="source", target="target")
-    save_workfile(path, original)
-    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(path), ""))
-    monkeypatch.setattr(QMessageBox, "exec", lambda self: QMessageBox.StandardButton.Save)
-    view = ManuscriptView(ApiClient(None))
-    reads = []
-    monkeypatch.setattr("wuwaterm_client.ui.manuscript_view.load_workfile_with_digest",
-                        lambda name: reads.append(name) or load_workfile_with_digest(name))
-    view.open_document()
-    assert reads == [str(path)]
-    cursor = view.source_edit.textCursor()
-    cursor.movePosition(QTextCursor.MoveOperation.End)
-    cursor.insertText("!")
-    assert view._payload != view._controller.edits.saved_payload
-    view.open_document()
-    assert view.source_edit.raw_text() == "source!"
-    assert view._payload == view._controller.edits.saved_payload == on_disk(path, view._payload)
 
 
 def test_opening_a_saved_manuscript_whose_translation_state_is_null_says_so(qapp, tmp_path: Path, monkeypatch) -> None:
@@ -300,7 +281,7 @@ def test_editing_an_imported_pair_marks_it_stale_and_undo_restores_the_link(qapp
     edits = view._controller.edits
     assert edits.ownership.query("memory")[0]["trusted"] is False
     assert edits.ownership.planned.unresolved
-    view._undo_replace()
+    view.undo_button.click()
     assert view._payload == _opened_draft(value)
     assert alignment_rows(edits.ownership) == value["alignments"]
     cursor = view.source_edit.textCursor()
@@ -308,8 +289,8 @@ def test_editing_an_imported_pair_marks_it_stale_and_undo_restores_the_link(qapp
     cursor.removeSelectedText()
     assert edits.ownership.query("memory") == []
     assert edits.ownership.target == "词"
-    assert view._payload != view._controller.edits.saved_payload
-    view._undo_replace()
+    assert view.document_dirty
+    view.undo_button.click()
     assert view._payload == _opened_draft(value)
     assert alignment_rows(edits.ownership) == value["alignments"]
 
@@ -323,7 +304,7 @@ def test_review_locates_second_occurrence_and_replaces_once_then_undoes(qapp) ->
         client = client_with(handler)
         view = ManuscriptView(client)
         install(view, source, target)
-        view._start_review()
+        view.review_button.click()
         await view._controller.reviews.task
         await asyncio.sleep(0)
         assert view._report is not None
@@ -337,11 +318,11 @@ def test_review_locates_second_occurrence_and_replaces_once_then_undoes(qapp) ->
         cursor = view.target_edit.textCursor()
         assert cursor.selectedText() == "词"
         assert cursor.selectionStart() == len("😀词 / ".encode("utf-16-le")) // 2
-        view._replace_one()
+        view.terms_page.replace_button.click()
         assert view.target_edit.raw_text() == "😀词 / 正确词"
         assert view._report is None
         assert "过期" in view.report_label.text()
-        view._undo_replace()
+        view.undo_button.click()
         assert view.target_edit.raw_text() == target
         assert view._report is None
         await client.aclose()
@@ -355,49 +336,13 @@ def test_review_error_preserves_draft_and_displays_request_id(qapp) -> None:
         client = client_with(handler)
         view = ManuscriptView(client)
         install(view, "term", "词")
-        view._start_review()
+        view.review_button.click()
         await view._controller.reviews.task
         await asyncio.sleep(0)
         assert "req-example" in view.request_id_label.text()
         assert view.source_edit.raw_text() == "term"
         assert view.target_edit.raw_text() == "词"
         assert view._report is None
-        await client.aclose()
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("old_status", [200, 429])
-def test_old_response_cannot_be_displayed_after_edit_or_endpoint_change(qapp, old_status) -> None:
-    async def scenario():
-        gate = asyncio.Event()
-        async def handler(request):
-            try:
-                await gate.wait()
-            except asyncio.CancelledError:
-                # A transport may finish after cancellation; model that race.
-                await gate.wait()
-            payload = report("term", "词") if old_status == 200 else {
-                "error": {"code": "rate_limited", "message": "old error"}, "request_id": "old-request"}
-            return httpx.Response(old_status, json=payload)
-        client = client_with(handler)
-        view = ManuscriptView(client)
-        install(view, "term", "词")
-        view._start_review()
-        task = view._controller.reviews.task
-        await asyncio.sleep(0)
-        cursor = view.source_edit.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        cursor.insertText("!")
-        edited = copy.deepcopy(view._payload)
-        view.reset_for_endpoint_change()
-        assert view._payload == edited
-        gate.set()
-        await task
-        await asyncio.sleep(0)
-        assert view._report is None
-        assert view.source_edit.raw_text() == "term!"
-        assert view.target_edit.raw_text() == "词"
-        assert "old-request" not in view.request_id_label.text()
         await client.aclose()
     asyncio.run(scenario())
 
@@ -430,7 +375,7 @@ def test_full_import_edit_undo_save_review_and_endpoint_lifecycle(qapp, tmp_path
         view = ManuscriptView(client)
         monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(path), ""))
         view.open_document()
-        assert view._payload == view._controller.edits.saved_payload == _opened_draft(value)
+        assert not view.document_dirty and view._payload == _opened_draft(value)
         assert view._report is None
         assert view.history_label.text() == strings.MANUSCRIPT_SAVED_DETAILS.format(choices=1, history=1)
         cursor = view.source_edit.textCursor()
@@ -438,9 +383,9 @@ def test_full_import_edit_undo_save_review_and_endpoint_lifecycle(qapp, tmp_path
         cursor.insertText("!")
         assert view._controller.edits.ownership.query("memory")[0]["trusted"] is False
         assert view._payload["choices"] == value["choices"] and view._payload["history"] == value["history"]
-        assert view._payload != view._controller.edits.saved_payload
-        view._undo_replace()
-        assert view._payload == view._controller.edits.saved_payload == _opened_draft(value) and view._report is None
+        assert view.document_dirty
+        view.undo_button.click()
+        assert not view.document_dirty and view._payload == _opened_draft(value) and view._report is None
         cursor = view.source_edit.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         cursor.insertText("!")
@@ -448,14 +393,14 @@ def test_full_import_edit_undo_save_review_and_endpoint_lifecycle(qapp, tmp_path
         choose_pair_action(view, "解除所选对应")
         assert view._payload["alignments"] is None
         assert view.save_document()
-        assert on_disk(path, view._payload) == view._payload == view._controller.edits.saved_payload
-        view._start_review()
+        assert on_disk(path, view._payload) == view._payload and not view.document_dirty
+        view.review_button.click()
         await view._controller.reviews.task
         await asyncio.sleep(0)
         assert view._report is not None
         assert view._payload["choices"] == value["choices"]
         assert view._payload["history"][0] == value["history"][0] and len(view._payload["history"]) == 2
-        assert view._payload != view._controller.edits.saved_payload
+        assert view.document_dirty
         current = copy.deepcopy(view._payload)
         saved = copy.deepcopy(view._controller.edits.saved_payload)
         view.reset_for_endpoint_change()
@@ -472,9 +417,9 @@ def test_cancel_before_request_starts_preserves_document(qapp) -> None:
         view = ManuscriptView(client)
         install(view, "term", "词")
         before = copy.deepcopy(view._payload)
-        view._start_review()
+        view.review_button.click()
         task = view._controller.reviews.task
-        view._cancel_review()
+        view.cancel_button.click()
         await asyncio.gather(task, return_exceptions=True)
         await asyncio.sleep(0)
         assert view._payload == before and view._report is None
@@ -499,8 +444,9 @@ def test_ime_selection_commit_and_document_undo_redo_keep_raw_and_metadata(qapp,
     source, target = "A\r\nb😀c\xa0d\u2028e\u2029term", "词"
     value = _document_with_report(source, target)
     view = ManuscriptView(ApiClient(None))
-    view._replace_document(value)
-    view._path = tmp_path / "draft.json"
+    path = tmp_path / "draft.json"
+    save_workfile(path, value)
+    assert view.open_path(path)
     editor = view.source_edit
     reference = QPlainTextEdit()
     reference.setPlainText(source)
@@ -509,16 +455,16 @@ def test_ime_selection_commit_and_document_undo_redo_keep_raw_and_metadata(qapp,
         cursor.setPosition(2)
         cursor.setPosition(5, QTextCursor.MoveMode.KeepAnchor)
         widget.setTextCursor(cursor)
-    before_undo = copy.deepcopy(view._controller.edits.history.undo)
+    before_save = path.read_bytes()
     for widget in (editor, reference):
         QCoreApplication.sendEvent(widget, QInputMethodEvent("ni", []))
     assert editor.raw_text() == source
-    assert view._payload == view._controller.edits.saved_payload == _opened_draft(value)
-    assert view._controller.edits.history.undo == before_undo
+    assert not view.document_dirty and view._payload == _opened_draft(value)
+    assert not view.undo_button.isEnabled()
     assert editor.toPlainText() == reference.toPlainText()
     assert editor.textCursor().position() == reference.textCursor().position()
     assert view.save_document() is False
-    assert not view._path.exists()
+    assert path.read_bytes() == before_save
     for widget in (editor, reference):
         event = QInputMethodEvent()
         event.setCommitString("你")
@@ -530,15 +476,15 @@ def test_ime_selection_commit_and_document_undo_redo_keep_raw_and_metadata(qapp,
     assert view._payload["history"] == value["history"]
     QTest.keyClick(editor, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
     assert view._payload == _opened_draft(value)
-    assert view._payload == view._controller.edits.saved_payload and view._path == tmp_path / "draft.json"
+    assert not view.document_dirty and view.document_path == tmp_path / "draft.json"
     QTest.keyClick(editor, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
-    assert view._payload["source"] == expected
+    assert view.source_edit.raw_text() == expected
     assert view._payload["history"] == value["history"]
-    assert view._payload != view._controller.edits.saved_payload
+    assert view.document_dirty
     view.undo_button.click()
     assert view._payload == _opened_draft(value)
     view.redo_button.click()
-    assert view._payload["source"] == expected
+    assert view.source_edit.raw_text() == expected
 
 
 def test_preedit_cancellation_and_relative_replacement_follow_qt(qapp) -> None:
@@ -554,7 +500,7 @@ def test_preedit_cancellation_and_relative_replacement_follow_qt(qapp) -> None:
     QCoreApplication.sendEvent(editor, QInputMethodEvent("ni", []))
     QCoreApplication.sendEvent(editor, QInputMethodEvent())
     assert editor.raw_text() == source and view._payload == _opened_draft(value)
-    assert view._controller.edits.history.undo == []
+    assert not view.undo_button.isEnabled()
     cursor = editor.textCursor()
     cursor.setPosition(1)
     editor.setTextCursor(cursor)
@@ -591,17 +537,15 @@ def test_save_and_save_as_during_preedit_keep_focus_and_do_not_save(qapp, tmp_pa
             window.show()
             window.activateWindow()
             install(view, source, target)
-            view._start_review()
+            view.review_button.click()
             await view._controller.reviews.task
             await asyncio.sleep(0)
             assert view._review_state == "current" and view._report is not None
             view.terms_page.findings.setCurrentRow(0)
             path, alternate = tmp_path / "draft.json", tmp_path / "copy.json"
-            view._path = path
-            assert view.save_document()
+            assert save_manuscript_as(view, path)
             original_bytes = path.read_bytes()
             before = copy.deepcopy(view._payload)
-            saved_before = copy.deepcopy(view._controller.edits.saved_payload)
             current_report = copy.deepcopy(view._report)
             request_id, generation = view.request_id_label.text(), view._controller.reviews.generation
             dialogs = []
@@ -623,11 +567,11 @@ def test_save_and_save_as_during_preedit_keep_focus_and_do_not_save(qapp, tmp_pa
             qapp.processEvents()
             assert editor.hasFocus()
             QCoreApplication.sendEvent(editor, QInputMethodEvent("zhong", []))
-            assert editor._ime_active and not view.review_button.isEnabled()
+            assert view.composing and not view.review_button.isEnabled()
             save()
             assert editor.hasFocus()
-            assert editor._ime_active and view._payload == before
-            assert view._controller.edits.saved_payload == saved_before and not view.review_button.isEnabled()
+            assert view.composing and view._payload == before
+            assert not view.document_dirty and not view.review_button.isEnabled()
             assert view._report == current_report and view._review_state == "current"
             assert view._controller.reviews.generation == generation and view.request_id_label.text() == request_id
             assert view.terms_page.findings.currentRow() == 0 and view.terms_page.findings.count() == 1
@@ -648,7 +592,7 @@ def test_save_and_save_as_during_preedit_keep_focus_and_do_not_save(qapp, tmp_pa
             assert view._review_state == "stale" and view._report is None
             save()
             saved_path = alternate if save_as else path
-            assert on_disk(saved_path, view._payload) == view._payload == view._controller.edits.saved_payload
+            assert on_disk(saved_path, view._payload) == view._payload and not view.document_dirty
             assert dialogs == ([True] if save_as else [])
             if save_as:
                 assert path.read_bytes() == original_bytes
@@ -664,12 +608,12 @@ def test_save_and_save_as_during_preedit_keep_focus_and_do_not_save(qapp, tmp_pa
     asyncio.run(scenario())
 
 
-def test_save_remains_reachable_by_keyboard_tab(qapp, tmp_path) -> None:
+def test_save_remains_reachable_by_keyboard_tab(qapp, tmp_path, monkeypatch) -> None:
     view = ManuscriptView(ApiClient(None))
     try:
         install(view, "source", "target")
         path = tmp_path / "draft.json"
-        view._path = path
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(path), ""))
         view.resize(1100, 800)
         view.show()
         view.activateWindow()
@@ -679,7 +623,7 @@ def test_save_remains_reachable_by_keyboard_tab(qapp, tmp_path) -> None:
         QTest.keyClick(view.open_button, Qt.Key.Key_Tab)
         assert view.save_button.hasFocus()
         QTest.keyClick(view.save_button, Qt.Key.Key_Space)
-        assert on_disk(path, view._payload) == view._payload == view._controller.edits.saved_payload
+        assert on_disk(path, view._payload) == view._payload and not view.document_dirty
         QTest.keyClick(view.save_button, Qt.Key.Key_Tab)
         assert not view.save_button.hasFocus() and view.focusWidget().isVisible()
     finally:
@@ -875,7 +819,7 @@ def test_missing_target_span_is_manual_and_lookup_uses_real_source(qapp) -> None
             view.resize(1100, 800)
             view.show()
             install(view, source, target)
-            view._start_review()
+            view.review_button.click()
             await view._controller.reviews.task
             await asyncio.sleep(0)
             qapp.processEvents()
@@ -910,7 +854,7 @@ def test_replacement_action_requires_a_located_nonverified_finding(qapp, verdict
             view.resize(1100, 800)
             view.show()
             install(view, "term", "词")
-            view._start_review()
+            view.review_button.click()
             await view._controller.reviews.task
             await asyncio.sleep(0)
             qapp.processEvents()
@@ -938,7 +882,7 @@ def test_successful_empty_review_does_not_say_unreviewed(qapp) -> None:
             view.resize(1100, 800)
             view.show()
             install(view, "term", "词")
-            view._start_review()
+            view.review_button.click()
             await view._controller.reviews.task
             await asyncio.sleep(0)
             qapp.processEvents()
@@ -980,8 +924,8 @@ def test_current_report_survives_preedit_cancel_with_correct_locations(qapp, sid
         cursor.insertText("m")
         cursor.insertText("x")
         view.undo_button.click()
-        assert view._payload["source"] == source
-        view._start_review()
+        assert view.source_edit.raw_text() == source
+        view.review_button.click()
         await view._controller.reviews.task
         await asyncio.sleep(0)
         view.terms_page.findings.setCurrentRow(0)
@@ -1026,7 +970,7 @@ def test_current_report_survives_preedit_cancel_with_correct_locations(qapp, sid
         assert highlight(other) == original_highlights[1 if side == "source" else 0]
         QTest.mouseClick(view.terms_page.findings.viewport(), Qt.MouseButton.LeftButton,
                          pos=view.terms_page.findings.visualRect(view.terms_page.findings.model().index(1, 0)).center())
-        assert view.terms_page.findings.currentRow() == 0 and editor._ime_active
+        assert view.terms_page.findings.currentRow() == 0 and view.composing
 
         for widget in (editor, reference):
             QCoreApplication.sendEvent(widget, QInputMethodEvent())
@@ -1060,7 +1004,7 @@ def test_committed_preedit_stales_current_report(qapp, side) -> None:
         client = client_with(handler)
         view = ManuscriptView(client)
         install(view, source, target)
-        view._start_review()
+        view.review_button.click()
         await view._controller.reviews.task
         await asyncio.sleep(0)
         view.terms_page.findings.setCurrentRow(0)
@@ -1092,18 +1036,18 @@ def test_keyboard_paste_delete_and_both_undo_routes_share_document_history(qapp)
     QApplication.clipboard().setText("p\r\nq\xa0")
     QTest.keyClick(editor, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
     pasted = "term\r\n😀\xa0xp\r\nq\xa0"
-    assert view._payload["source"] == pasted
+    assert view.source_edit.raw_text() == pasted
     assert view._payload["history"] == original["history"]
     QTest.keyClick(editor, Qt.Key.Key_Backspace)
-    assert view._payload["source"] == pasted[:-1]
+    assert view.source_edit.raw_text() == pasted[:-1]
     QTest.keyClick(editor, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
-    assert view._payload["source"] == pasted
+    assert view.source_edit.raw_text() == pasted
     view.undo_button.click()
-    assert view._payload == _opened_draft(original) and view._payload == view._controller.edits.saved_payload
+    assert view._payload == _opened_draft(original) and not view.document_dirty
     view.redo_button.click()
-    assert view._payload["source"] == pasted
+    assert view.source_edit.raw_text() == pasted
     QTest.keyClick(editor, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
-    assert view._payload["source"] == pasted[:-1]
+    assert view.source_edit.raw_text() == pasted[:-1]
     assert view._payload["history"] == original["history"]
 
 
@@ -1117,25 +1061,25 @@ def test_replacement_then_edit_undo_preserves_later_report_history(qapp) -> None
         view = ManuscriptView(client)
         view._replace_document(initial)
         view._update_controls()
-        view._start_review()
+        view.review_button.click()
         await view._controller.reviews.task
         await asyncio.sleep(0)
         history = copy.deepcopy(view._payload["history"])
         assert len(history) == 2
         view.terms_page.findings.setCurrentRow(0)
-        view._replace_one()
-        assert view._payload["target"] == "😀词 / 正确词"
+        view.terms_page.replace_button.click()
+        assert view.target_edit.raw_text() == "😀词 / 正确词"
         cursor = view.source_edit.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         cursor.insertText("!")
-        assert view._payload["source"] == source + "!"
+        assert view.source_edit.raw_text() == source + "!"
         view.undo_button.click()
-        assert view._payload["source"] == source and view._payload["target"] == "😀词 / 正确词"
+        assert view.source_edit.raw_text() == source and view.target_edit.raw_text() == "😀词 / 正确词"
         assert view._payload["history"] == history and view._report is None
         QTest.keyClick(view.target_edit, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
-        assert view._payload["target"] == target
+        assert view.target_edit.raw_text() == target
         assert alignment_rows(view._controller.edits.ownership) == initial["alignments"]
-        assert view._payload["history"] == history and view._payload != view._controller.edits.saved_payload
+        assert view._payload["history"] == history and view.document_dirty
         assert view._report is None and "过期" in view.report_label.text()
         await client.aclose()
     asyncio.run(scenario())
@@ -1172,7 +1116,7 @@ def test_conflicting_imported_choices_require_explicit_undoable_removal(qapp, tm
     cursor.setPosition(len(base.encode("utf-16-le")) // 2)
     cursor.setPosition(len((base + "\n" + base).encode("utf-16-le")) // 2, QTextCursor.MoveMode.KeepAnchor)
     cursor.removeSelectedText()
-    assert view._payload["source"] == base and view._payload["choices"] == [first, second]
+    assert view.source_edit.raw_text() == base and view._payload["choices"] == [first, second]
     assert view.save_document() is False
     assert "无法保存" in view.status_label.text() and path.read_bytes() == before_bytes
     assert view.conflict_list.count() == 2
@@ -1186,7 +1130,7 @@ def test_conflicting_imported_choices_require_explicit_undoable_removal(qapp, tm
     view.redo_button.click()
     assert view._payload["choices"] == [first] and view._payload["history"] == value["history"]
     assert view.save_document()
-    assert on_disk(path, view._payload) == view._payload == view._controller.edits.saved_payload
+    assert on_disk(path, view._payload) == view._payload and not view.document_dirty
     program = "import fs from 'node:fs'; import {parseWorkfile} from './lib/manuscript.js'; console.log(JSON.stringify(parseWorkfile(fs.readFileSync(process.argv[1], 'utf8'))));"
     parsed = subprocess.run(["node", "--input-type=module", "-e", program, str(path)],
                             cwd=os.environ["WUWATERM_WEB_ROOT"], capture_output=True, text=True, encoding="utf-8", check=True, timeout=20)
@@ -1208,16 +1152,16 @@ def test_open_same_file_save_discard_cancel_preserves_disk_and_baseline(qapp, tm
     cursor.movePosition(QTextCursor.MoveOperation.End)
     cursor.insertText("!")
     edited = copy.deepcopy(view._payload)
-    assert view._payload != view._controller.edits.saved_payload
+    assert view.document_dirty
     view.open_document()
-    assert view._path == path
+    assert view.document_path == path
     if answer == QMessageBox.StandardButton.Save:
-        assert on_disk(path, edited) == edited and view._payload == view._controller.edits.saved_payload
-        assert (view._payload["source"], view._payload["target"]) == (edited["source"], edited["target"])
+        assert on_disk(path, edited) == edited and not view.document_dirty
+        assert (view.source_edit.raw_text(), view.target_edit.raw_text()) == ("term!", "词")
         assert path.read_bytes() != original_bytes
     elif answer == QMessageBox.StandardButton.Discard:
         assert path.read_bytes() == original_bytes
-        assert view._payload == view._controller.edits.saved_payload == _opened_draft(original)
+        assert not view.document_dirty and view._payload == _opened_draft(original)
     else:
         assert path.read_bytes() == original_bytes
         assert view._payload == edited and view._controller.edits.saved_payload == _opened_draft(original)
@@ -1240,11 +1184,11 @@ def test_actual_filesystem_failure_preserves_existing_path_bytes_and_dirty(qapp,
     assert view.save_document(save_as=True) is False
     assert "保存失败" in view.status_label.text()
     assert not missing_parent.exists()
-    assert path.read_bytes() == original_bytes and view._path == path
+    assert path.read_bytes() == original_bytes and view.document_path == path
     assert view._payload == edited and view._controller.edits.saved_payload == _opened_draft(original)
 
 
-@pytest.mark.parametrize("operation", ["edit", "endpoint", "new", "second", "source_preedit", "target_preedit"])
+@pytest.mark.parametrize("operation", ["edit", "endpoint", "edit_then_endpoint", "new", "second", "source_preedit", "target_preedit"])
 @pytest.mark.parametrize("old_status", [200, 429])
 def test_delayed_review_cannot_leave_busy_state_or_overwrite_new_state(qapp, operation, old_status) -> None:
     from wuwaterm_client import strings
@@ -1274,14 +1218,18 @@ def test_delayed_review_cannot_leave_busy_state_or_overwrite_new_state(qapp, ope
         view = ManuscriptView(client)
         install(view, "term", "词")
         view._controller.edits.mark_saved()
-        view._start_review()
+        view.review_button.click()
         old_task = view._controller.reviews.task
         await started.wait()
         assert view._review_state == "reviewing" and strings.MANUSCRIPT_REVIEWING in view.report_label.text()
-        if operation == "edit":
+        if operation in ("edit", "edit_then_endpoint"):
             cursor = view.source_edit.textCursor()
             cursor.movePosition(QTextCursor.MoveOperation.End)
             cursor.insertText("!")
+            if operation == "edit_then_endpoint":
+                edited = copy.deepcopy(view._payload)
+                view.reset_for_endpoint_change()
+                assert view._payload == edited
         elif operation == "endpoint":
             view.reset_for_endpoint_change()
         elif operation == "new":
@@ -1297,9 +1245,9 @@ def test_delayed_review_cannot_leave_busy_state_or_overwrite_new_state(qapp, ope
             assert "old-request" not in view.request_id_label.text()
             QCoreApplication.sendEvent(editor, QInputMethodEvent())
         else:
-            view._cancel_review()
+            view.cancel_button.click()
             assert view._review_state == "cancelled" and "取消" in view.report_label.text()
-            view._start_review()
+            view.review_button.click()
             await view._controller.reviews.task
             await asyncio.sleep(0)
             assert view._review_state == "current" and view._report["request_id"] == "new-request"
@@ -1320,6 +1268,9 @@ def test_delayed_review_cannot_leave_busy_state_or_overwrite_new_state(qapp, ope
         assert view.request_id_label.text() == expected_request_id and view._report == expected_report
         assert view.review_button.isEnabled() == expected_review_enabled
         assert not view.cancel_button.isEnabled()
+        if operation == "edit_then_endpoint":
+            assert view._report is None and "old-request" not in view.request_id_label.text()
+            assert (view.source_edit.raw_text(), view.target_edit.raw_text()) == ("term!", "词")
         await client.aclose()
     asyncio.run(scenario())
 
@@ -1409,7 +1360,6 @@ def test_my377_typing_after_imported_crlf_and_bare_cr_and_rejected_edit_preserve
 
 def test_my365_short_manuscript_segment_status_and_progress_across_review_states(qapp, tmp_path: Path) -> None:
     from wuwaterm_client import strings
-    from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS
 
     async def scenario():
         source, target = "椿站在今州城外。", "Camellya stood outside Jinzhou."
@@ -1448,14 +1398,14 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
             value.update(source=source, target=target, direction="en")
             view._replace_document(value)
             view._update_controls()
-            view._show_track(TRACK_SEGMENTS)
+            view.segments_track_button.click()
             assert view._review_state == "none"
             assert view._progress()[:2] == (0, 1)
             assert strings.MANUSCRIPT_SEGMENT_STATUS["pending"] in view.segments_page.segment_list.model().index(0, 0).data()
             assert strings.MANUSCRIPT_SEGMENT_STATUS["reviewed"] not in view.segments_page.segment_list.model().index(0, 0).data()
 
             # 2) "current": reviewed ("已审"), progress 1/1
-            view._start_review()
+            view.review_button.click()
             await view._controller.reviews.task
             await asyncio.sleep(0)
             view._refresh_segments()
@@ -1465,8 +1415,7 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
 
             # Save with history so we can test "history" state on reopen
             saved_file = tmp_path / "short_history.json"
-            view._path = saved_file
-            assert view.save_document()
+            assert save_manuscript_as(view, saved_file)
 
             # 3) "stale" (after editing target): stale ("需重新检查"), progress 0/1
             cursor = view.target_edit.textCursor()
@@ -1481,7 +1430,7 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
             # 4) "history" (reopened file with saved history report, unverified in session): pending ("待审"), 0/1
             view._controller.edits.mark_saved()
             assert view.open_path(saved_file)
-            view._show_track(TRACK_SEGMENTS)
+            view.segments_track_button.click()
             view._refresh_segments()
             assert view._review_state == "history"
             assert view._progress()[:2] == (0, 1)
@@ -1489,7 +1438,7 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
 
             # 5) "error" (failed review request): failed ("未完成"), progress 0/1
             fail_next = True
-            view._start_review()
+            view.review_button.click()
             await view._controller.reviews.task
             await asyncio.sleep(0)
             view._refresh_segments()
@@ -1504,7 +1453,6 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
 
 def test_long_manuscript_term_groups_filters_reasons_choice_and_single_occurrence_replace(qapp) -> None:
     from wuwaterm_client import strings
-    from wuwaterm_client.ui.manuscript_view import TRACK_TERMS
 
     p1_s = "庭院深处，椿静静注视着枝头的红椿蕊。" + "今汐在城楼远望。" * 130
     p1_t = ("Deep in the courtyard, Camellya quietly watched the Red Petal on the branch. "
@@ -1593,7 +1541,7 @@ def test_long_manuscript_term_groups_filters_reasons_choice_and_single_occurrenc
             value.update(source=source, target=target, direction="en")
             view._replace_document(value)
             view._update_controls()
-            view._start_review()
+            view.review_button.click()
             for _ in range(200):
                 tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
                 if not tasks:
@@ -1601,7 +1549,7 @@ def test_long_manuscript_term_groups_filters_reasons_choice_and_single_occurrenc
                     break
                 await asyncio.wait(tasks)
             view._refresh_derived()
-            view._show_track(TRACK_TERMS)
+            view.terms_track_button.click()
             qapp.processEvents()
 
             # Grouped view is default in long mode!
@@ -1647,7 +1595,7 @@ def test_long_manuscript_term_groups_filters_reasons_choice_and_single_occurrenc
 
             # Replace single occurrence ("Camelia" -> "Camellya") in segment #2 ONLY
             assert view.terms_page.replacement_edit.text() == "Camellya"
-            view._replace_one()
+            view.terms_page.replace_button.click()
             assert "Camelia" not in view.target_edit.raw_text()
             assert view.target_edit.raw_text().count("Camellya") == 2
             assert "Red Petal" in view.target_edit.raw_text()
@@ -1661,7 +1609,6 @@ def test_long_manuscript_term_groups_filters_reasons_choice_and_single_occurrenc
 
 def _long_term_workbench(qapp, source: str, target: str, handler):
     """A reviewed long manuscript on the term track, plus its client for closing."""
-    from wuwaterm_client.ui.manuscript_view import TRACK_TERMS
 
     async def run():
         client = client_with(handler)
@@ -1672,7 +1619,7 @@ def _long_term_workbench(qapp, source: str, target: str, handler):
         value.update(source=source, target=target, direction="en")
         view._replace_document(value)
         view._update_controls()
-        view._start_review()
+        view.review_button.click()
         for _ in range(400):
             tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
             if not tasks:
@@ -1680,7 +1627,7 @@ def _long_term_workbench(qapp, source: str, target: str, handler):
                 break
             await asyncio.wait(tasks)
         view._refresh_derived()
-        view._show_track(TRACK_TERMS)
+        view.terms_track_button.click()
         qapp.processEvents()
         return client, view
 
@@ -1689,7 +1636,7 @@ def _long_term_workbench(qapp, source: str, target: str, handler):
 
 def _segment_report(s_core: str, t_core: str, findings: list[dict]) -> dict:
     not_eval = sum(1 for f in findings if f["verdict"] == "not_evaluated")
-    digest = lambda text: hashlib.sha256(text.encode()).hexdigest()  # noqa: E731
+    digest = lambda text: hashlib.sha256(text.encode()).hexdigest()
     return {
         "request_id": "seg",
         "source_revision": digest(s_core),
@@ -1805,7 +1752,7 @@ def test_replacing_one_occurrence_never_leaves_a_header_claiming_the_term_is_set
         view.terms_page.findings.setCurrentRow(target_row)
         qapp.processEvents()
         view.terms_page.replacement_edit.setText("Calibrator")
-        view._replace_one()
+        view.terms_page.replace_button.click()
         qapp.processEvents()
         view._refresh_derived()
         qapp.processEvents()
@@ -1867,7 +1814,7 @@ def _term_rows(view) -> tuple[list[str], list[str]]:
 
 def _run_review(view) -> None:
     async def run():
-        view._start_review()
+        view.review_button.click()
         for _ in range(400):
             tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
             if not tasks:
@@ -1883,7 +1830,7 @@ def _reopen_saved(view, tmp_path: Path, name: str) -> None:
     save_workfile(path, view._payload)
     view._controller.edits.mark_saved()
     assert view.open_path(path)
-    assert view._controller.edits.saved_payload == view._payload
+    assert not view.document_dirty
 
 
 def test_a_reopened_saved_manuscript_shows_its_terms_as_pending_not_confirmed(qapp, tmp_path) -> None:
@@ -1891,7 +1838,6 @@ def test_a_reopened_saved_manuscript_shows_its_terms_as_pending_not_confirmed(qa
     translation — but never as 已确认 before the session checks the live basis; its
     places are 待处理 work and a later basis makes them 需重新检查, not 已确认."""
     from wuwaterm_client import strings
-    from wuwaterm_client.ui.manuscript_view import TRACK_TERMS
 
     candidate = {"candidate_id": "1" * 64, "zh": "椿", "en": "Camellya", "category": "resonator", "sources": []}
     source, target = _one_place_term_manuscript()
@@ -2113,7 +2059,7 @@ def test_conflicting_choices_have_undoable_resolve_and_save_plus_txt_export(
         view.undo_button.click()
         qapp.processEvents()
         assert len(view._payload["choices"]) == 2
-        assert view._payload["source"] == "term"
+        assert view.source_edit.raw_text() == "term"
 
         # Cancelled and failed writes must leave the conflicting choices available
         # to resolve individually and preserve the redo from the successful save.
@@ -2122,14 +2068,14 @@ def test_conflicting_choices_have_undoable_resolve_and_save_plus_txt_export(
         assert view.conflict_list.count() == 2
         view.conflict_list.setCurrentRow(0)
         for name in ("", str(tmp_path)):  # cancelled picker, then a directory (write fails)
-            monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_args: (name, ""))
+            monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_args, name=name: (name, ""))
             view.resolve_conflicts_save_button.click()
             assert view.document_path is None
             assert view._payload["choices"] == [first, second]
             assert view.conflict_list.isVisibleTo(view)
             assert view.conflict_list.currentRow() == 0
             assert view.redo_button.isEnabled()
-        view._remove_conflicting_choice()
+        view.remove_choice_button.click()
         assert view._payload["choices"] == [second]
     finally:
         view.close()
@@ -2179,8 +2125,12 @@ def test_primary_cta_switches_by_manuscript_state(qapp) -> None:
 def test_more_details_is_collapsed_by_default(qapp) -> None:
     view = ManuscriptView(ApiClient(None))
     try:
+        view.set_inspector_visible(True)
+        assert view.details_button.isVisibleTo(view)
         assert not view.details_button.isChecked()
-        assert not view.more_details.isVisible()
+        assert not view.more_details.isVisibleTo(view)
+        view.details_button.click()
+        assert view.more_details.isVisibleTo(view)
     finally:
         view.close()
 
@@ -2239,7 +2189,7 @@ def test_reopening_find_respects_an_explicit_selection_and_never_steals_the_next
         edit.set_raw_cursor_offset(len(changed))
         QTest.keyClicks(edit, " XYZ")
         view._refresh_derived()
-        assert view._payload["target"] == changed + " XYZ"
+        assert view.target_edit.raw_text() == changed + " XYZ"
         assert edit.raw_selection() is None
         assert edit.raw_cursor_offset() == len(changed) + 4
         assert not view.find_bar.find_replace_one_button.isEnabled()
@@ -2287,21 +2237,21 @@ def test_find_and_replace_bar_shortcuts_navigation_scoped_replace_and_undo(qapp)
         view.find_bar.find_replace_edit.setText("Camellya")
         view.find_bar.find_replace_one_button.click()
         qapp.processEvents()
-        assert view._payload["target"] == "Para 1: 😀 Camellya.\n\nPara 2: Camelia and Camelia."
+        assert view.target_edit.raw_text() == "Para 1: 😀 Camellya.\n\nPara 2: Camelia and Camelia."
         assert view.find_bar.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=2)
 
         # Scoped segment replace replaces only segment #2's occurrences (after moving caret to segment 2)
-        view.target_edit.set_raw_cursor_offset(view._payload["target"].index("Para 2"))
+        view.target_edit.set_raw_cursor_offset(view.target_edit.raw_text().index("Para 2"))
         view.find_bar.refresh_matches()
         view.find_bar.find_replace_segment_button.click()
         qapp.processEvents()
-        assert view._payload["target"] == "Para 1: 😀 Camellya.\n\nPara 2: Camellya and Camellya."
+        assert view.target_edit.raw_text() == "Para 1: 😀 Camellya.\n\nPara 2: Camellya and Camellya."
 
         # Undo steps back cleanly through scoped replace and single replace
-        view._undo_replace()
-        assert view._payload["target"] == "Para 1: 😀 Camellya.\n\nPara 2: Camelia and Camelia."
-        view._undo_replace()
-        assert view._payload["target"] == target
+        view.undo_button.click()
+        assert view.target_edit.raw_text() == "Para 1: 😀 Camellya.\n\nPara 2: Camelia and Camelia."
+        view.undo_button.click()
+        assert view.target_edit.raw_text() == target
 
         # Esc closes Find bar and clears extra selections
         QTest.keyClick(view.find_bar.find_query_edit, Qt.Key.Key_Escape)
@@ -2347,9 +2297,9 @@ def test_find_and_replace_scoped_second_segment_keeps_segment_and_noop_replace_d
         view.find_bar.find_replace_edit.setText("Camelia")
         view.find_bar.find_replace_one_button.click()
         qapp.processEvents()
-        assert not view._controller.edits.can_undo()
+        assert not view.undo_button.isEnabled()
         assert view.status_label.text() != strings.FIND_BAR_REPLACED_ONE
-        assert view._payload["target"] == target
+        assert view.target_edit.raw_text() == target
 
         # Consecutive single replacements in segment #2 stay scoped to segment #2 without touching segment #1.
         view.target_edit.set_raw_cursor_offset(para2_offset)
@@ -2357,26 +2307,26 @@ def test_find_and_replace_scoped_second_segment_keeps_segment_and_noop_replace_d
         view.find_bar.find_replace_edit.setText("Camellya")
         view.find_bar.find_replace_one_button.click()
         qapp.processEvents()
-        assert view._payload["target"] == seg1_prefix + f"Para 2: Camellya, Camelia, Camelia. {'x' * 1500}"
+        assert view.target_edit.raw_text() == seg1_prefix + f"Para 2: Camellya, Camelia, Camelia. {'x' * 1500}"
         assert view.find_bar.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=2)
         assert len(view.find_bar.matches) == 2 and all(m.start > para2_offset for m in view.find_bar.matches)
 
         view.find_bar.find_replace_one_button.click()
         qapp.processEvents()
-        assert view._payload["target"] == seg1_prefix + f"Para 2: Camellya, Camellya, Camelia. {'x' * 1500}"
+        assert view.target_edit.raw_text() == seg1_prefix + f"Para 2: Camellya, Camellya, Camelia. {'x' * 1500}"
         assert view.find_bar.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=1)
         assert len(view.find_bar.matches) == 1 and view.find_bar.matches[0].start > para2_offset
 
         # Scoped segment replace finishes only segment #2's last match, leaving segment #1 untouched.
         view.find_bar.find_replace_segment_button.click()
         qapp.processEvents()
-        assert view._payload["target"] == seg1_prefix + f"Para 2: Camellya, Camellya, Camellya. {'x' * 1500}"
+        assert view.target_edit.raw_text() == seg1_prefix + f"Para 2: Camellya, Camellya, Camellya. {'x' * 1500}"
         assert view.find_bar.matches == []
         assert not view.find_bar.find_replace_segment_button.isEnabled()
 
         # Undo restores match in segment #2 without jumping scope back to segment #1.
-        view._undo_replace()
-        assert view._payload["target"] == seg1_prefix + f"Para 2: Camellya, Camellya, Camelia. {'x' * 1500}"
+        view.undo_button.click()
+        assert view.target_edit.raw_text() == seg1_prefix + f"Para 2: Camellya, Camellya, Camelia. {'x' * 1500}"
         assert len(view.find_bar.matches) == 1 and view.find_bar.matches[0].start > para2_offset
     finally:
         view.close()
@@ -2429,7 +2379,7 @@ def _make_d1_long_manuscript_scenario(qapp, paragraphs_s: list[str], paragraphs_
         body = json.loads(request.content)
         return httpx.Response(200, json=_segment_report(body["source"], body["target"], seg_findings(body["source"], body["target"])))
 
-    return _long_term_workbench(qapp, "\n\n".join(paragraphs_s), "\n\n".join(paragraphs_t), handler), handler
+    return _long_term_workbench(qapp, "\n\n".join(paragraphs_s), "\n\n".join(paragraphs_t), handler)
 
 
 def test_long_manuscript_finding_row_ids_stable_after_prepending_paragraph(qapp) -> None:
@@ -2440,7 +2390,7 @@ def test_long_manuscript_finding_row_ids_stable_after_prepending_paragraph(qapp)
     p0_s = "序章启幕，今汐立于高台。" + "星辰映照长夜。" * 140
     p0_t = "Prologue opens, Jinsi stood on the terrace. " + "Stars lit the long night. " * 45
 
-    (client, view), handler = _make_d1_long_manuscript_scenario(qapp, [p1_s, p2_s], [p1_t, p2_t])
+    client, view = _make_d1_long_manuscript_scenario(qapp, [p1_s, p2_s], [p1_t, p2_t])
     try:
         assert view.terms_page.findings.source_model.rowCount() == 2
         row0_before = view.terms_page.findings.source_model.row_at(0)
@@ -2466,7 +2416,7 @@ def test_long_manuscript_finding_row_ids_stable_after_prepending_paragraph(qapp)
             view.target_edit.set_raw_cursor_offset(0)
             view.target_edit.insertPlainText("T")
             view.target_edit.insertPlainText("he ")
-            view._start_review()
+            view.review_button.click()
             for _ in range(400):
                 tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
                 if not tasks:
@@ -2499,7 +2449,7 @@ def test_identical_paragraphs_and_duplicate_document_findings_have_unique_row_id
     same_s = "雨后清晨，椿静静走过回廊。" + "露水落在青石上。" * 140
     same_t = "After the morning rain, Camelia walked through the hall. " + "Dew fell on the stone. " * 45
 
-    (client, view), _handler = _make_d1_long_manuscript_scenario(qapp, [same_s, same_s], [same_t, same_t])
+    client, view = _make_d1_long_manuscript_scenario(qapp, [same_s, same_s], [same_t, same_t])
     try:
         assert view.terms_page.findings.source_model.rowCount() == 2
         r0 = view.terms_page.findings.source_model.row_at(0)
@@ -2570,7 +2520,7 @@ def test_proxy_filtered_findings_decisions_and_actions_target_selected_finding(q
     p2_s = "雨后清晨，椿静静走过回廊。" + "露水落在青石上。" * 140
     p2_t = "After the morning rain, Camelia walked through the hall. " + "Dew fell on the stone. " * 45
 
-    (client, view), _handler = _make_d1_long_manuscript_scenario(qapp, [p1_s, p2_s], [p1_t, p2_t])
+    client, view = _make_d1_long_manuscript_scenario(qapp, [p1_s, p2_s], [p1_t, p2_t])
     try:
         # Switch to order view and temporarily enable proxy filtering so proxy row 0 maps to source row 1 (finding 1).
         view.terms_page.term_view_combo.setCurrentIndex(view.terms_page.term_view_combo.findData("order"))
@@ -2642,7 +2592,7 @@ def test_proxy_filtered_findings_decisions_and_actions_target_selected_finding(q
         view.terms_page.findings.set_filter_key(None)
         view.terms_page.findings.set_filter_key("proxy_only_second")
         assert view.select_finding_index(1)
-        view._replace_one()
+        view.terms_page.replace_button.click()
         assert "Camelia" not in view.target_edit.raw_text()
         assert "Camellya" in view.target_edit.raw_text()
         assert "Red Petal" in view.target_edit.raw_text()
@@ -2665,7 +2615,7 @@ def test_switching_order_keeps_the_exact_selected_term_and_manual_replacement(qa
             qapp.processEvents()
             assert view.terms_page.findings.current_row_id() == fid
             assert view.terms_page.findings.current_source_row() == 3
-            assert view.terms_page.findings.count() == len(view._report["findings"])
+            assert view.terms_page.findings.count() == 5
             assert view.terms_page.replacement_edit.text() == "My choice"
             assert view.source_edit.raw_selection() == source and view.target_edit.raw_selection() == target
             shown = [view.terms_page.findings.source_row_for_proxy(i) for i in range(view.terms_page.findings.count())]
@@ -2683,7 +2633,6 @@ def _make_d2_multi_status_scenario(qapp):
     c_cam = {"candidate_id": "1" * 64, "zh": "椿", "en": "Camellya", "category": "resonator", "sources": []}
     c_red = {"candidate_id": "2" * 64, "zh": "红椿蕊", "en": "Red Camellia", "category": "item", "sources": []}
     c_jin = {"candidate_id": "3" * 64, "zh": "今汐", "en": "Jinhsi", "category": "resonator", "sources": []}
-    c_echo = {"candidate_id": "4" * 64, "zh": "声骸", "en": "Echo", "category": "core_term", "sources": []}
 
     p0_s = "序章启幕，今汐立于高台。" + "星辰映照长夜。" * 140
     p0_t = "Prologue opens, Jinhsi stood on the terrace. " + "Stars lit the long night. " * 45
@@ -2762,8 +2711,8 @@ def _make_d2_multi_status_scenario(qapp):
 
     return _long_term_workbench(
         qapp,
-        "\n\n".join([p0_s, p1_s, p2_s, p3_s]),
-        "\n\n".join([p0_t, p1_t, p2_t, p3_t]),
+        f"{p0_s}\n\n{p1_s}\n\n{p2_s}\n\n{p3_s}",
+        f"{p0_t}\n\n{p1_t}\n\n{p2_t}\n\n{p3_t}",
         handler,
     )
 
@@ -2881,7 +2830,7 @@ def test_single_decision_updates_all_affected_rows_in_same_term_group_incrementa
         assert "inconsistent" not in sibling.filter_keys and "pending" in sibling.filter_keys
         assert view.terms_page.findings.select_row_id(sibling.row_id)
         assert "#3" in view.terms_page.terms_note.text()
-        view._undo_replace()
+        view.undo_button.click()
         qapp.processEvents()
         view._refresh_derived()
         qapp.processEvents()
@@ -3037,10 +2986,10 @@ def test_target_edit_remaps_protection_and_undo_redo_carry_it(qapp) -> None:
     assert [(item["target_index"], item["origin"]) for item in moved] == [(0, "manual"), (2, "confirmed")]
     assert next(item for item in moved if item["origin"] == "confirmed")["source_hash"] == "a" * 64
 
-    view._undo_replace()
+    view.undo_button.click()
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {1}
     assert view._controller.edits.ownership.protection() == [entry]
-    view._redo_edit()
+    view.redo_button.click()
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {0, 2}
 
 
@@ -3055,7 +3004,7 @@ def test_deleting_a_paragraph_above_moves_protection_back(qapp) -> None:
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {0}
     saved = view._controller.edits.ownership.protection()
     assert saved[0]["target_index"] == 0 and saved[0]["target_hash"] == entry["target_hash"]
-    view._undo_replace()
+    view.undo_button.click()
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {1}
 
 
@@ -3069,13 +3018,13 @@ def test_a_failed_save_keeps_the_open_protection(qapp, tmp_path: Path, monkeypat
     view.target_edit.selectAll()
     view.target_edit.insertPlainText("P0")
     assert view._controller.edits.ownership.protection() == [_protection(0, "P0")]
-    view._path = tmp_path / "draft.json"
+    path = tmp_path / "draft.json"
 
     def refuse(*_args, **_kwargs):
         raise WorkfileError("workfile_too_large", "too large")
 
     monkeypatch.setattr("wuwaterm_client.services.workspace_io.save_workfile", refuse)
-    assert not view.save_document()
+    assert not save_manuscript_as(view, path)
     assert view._controller.edits.ownership.protection() == [_protection(0, "P0")]
     assert not (tmp_path / "draft.json").exists()
 
@@ -3084,9 +3033,8 @@ def test_a_successful_save_anchors_protection_and_updates_memory(qapp, tmp_path:
     view = ManuscriptView(ApiClient(None))
     install(view, "S0", "P0", paragraph_protection=[
         _protection(0, "old", origin="confirmed", source_hash="c" * 64, direction="en-zh")])
-    view._path = tmp_path / "draft.json"
-    assert view.save_document()
-    written = load_workfile(view._path)
+    assert save_manuscript_as(view, tmp_path / "draft.json")
+    written = load_workfile(view.document_path)
     assert written["paragraph_protection"][0]["target_hash"] == hashlib.sha256(b"P0").hexdigest()
     assert written["paragraph_protection"][0]["origin"] == "manual"
     assert written["paragraph_protection"][0]["source_hash"] is None
@@ -3096,19 +3044,20 @@ def test_a_successful_save_anchors_protection_and_updates_memory(qapp, tmp_path:
 def test_consistency_only_sees_linked_occurrences_and_their_protection(qapp) -> None:
     view = ManuscriptView(ApiClient(None))
     install(view, "S0\n\nS1", "T0\n\nT1", paragraph_protection=[_protection(1, "T1")])
-    edits = view._controller.edits
     from wuwaterm_client import consistency_lqa as clqa
 
     def scan():
         return clqa.scan_consistency_lqa(view._controller.consistency_snapshot())
 
     assert scan().scanned_segments == 0
-    assert edits.record_alignment(edits.ownership, "align", (4, 6), (4, 6)) is not None
+    assert view.source_edit.select_raw_span({"start": 4, "end": 6, "text": "S1"})
+    assert view.target_edit.select_raw_span({"start": 4, "end": 6, "text": "T1"})
+    choose_pair_action(view, "将两侧选区配对")
     paired = scan()
     assert paired.scanned_segments == 1
     _, (s, e), (t, u), protected = paired.snapshot.review[0]
-    assert (edits.ownership.source[s:e], edits.ownership.target[t:u], protected) == ("S1", "T1", True)
-    view._undo_replace()
+    assert (view.source_edit.raw_text()[s:e], view.target_edit.raw_text()[t:u], protected) == ("S1", "T1", True)
+    view.undo_button.click()
     assert scan().scanned_segments == 0
 
 
@@ -3126,7 +3075,7 @@ def test_a_whole_single_paragraph_replacement_keeps_protection_as_manual(qapp) -
     assert view._controller.edits.ownership.protection() == [
         _protection(0, "Rover")
     ]
-    view._undo_replace()
+    view.undo_button.click()
     assert view._controller.edits.ownership.protection() == [original]
 
 
@@ -3137,12 +3086,12 @@ def test_only_an_explicit_whole_document_retranslation_clears_protection(qapp) -
     install(view, "S0", "P0\n\nP1", paragraph_protection=[_protection(0, "P0")])
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {0}
     landing = Document.seed(
-        "S0", "Whole new text", [dict(start=0, end=2, left=0, right=len("Whole new text"), drafted=True)]
+        "S0", "Whole new text", [{"start": 0, "end": 2, "left": 0, "right": len("Whole new text"), "drafted": True}]
     )
     view._apply_edit({"target": "Whole new text"}, landing=landing)
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == set()
     assert view._controller.edits.ownership.protection() == []
-    view._undo_replace()
+    view.undo_button.click()
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {0}
 
 
@@ -3166,10 +3115,10 @@ def test_a_manual_batch_change_protects_edited_units_and_keeps_an_untouched_conf
     assert editor.selected_raw_text() == "Confirmed" and editor.raw_cursor_offset() == after.index("Confirmed")
     approved = view._controller.edits.ownership.protection()
     assert approved == [_protection(0, "Yangyang: A"), entry, _protection(2, "Yangyang: C")]
-    view._undo_replace()
+    view.undo_button.click()
     assert view._controller.edits.ownership.protection() == [entry]
     assert editor.selected_raw_text() == "Confirmed" and editor.raw_cursor_offset() == before.index("Confirmed")
-    view._redo_edit()
+    view.redo_button.click()
     assert editor.selected_raw_text() == "Confirmed" and editor.raw_cursor_offset() == after.index("Confirmed")
 
 
@@ -3180,6 +3129,7 @@ def test_splitting_a_hand_edited_paragraph_with_enter_keeps_both_halves_protecte
     halves stay protected from consistency unification, and survive save/reopen."""
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
+
     from wuwaterm_client import consistency_lqa as clqa
 
     view = ManuscriptView(ApiClient(None))
@@ -3187,9 +3137,9 @@ def test_splitting_a_hand_edited_paragraph_with_enter_keeps_both_halves_protecte
         src = "秧秧：第一句。\n\n秧秧：看这里，快走。\n\n秧秧：第三句。"
         tgt = "Yangyang: First.\n\nYanyang: look here, hurry.\n\nYanyang: Third."
         _open_seeded(view, tmp_path, src, tgt, [
-            dict(start=0, end=7, left=0, right=16, drafted=True),
-            dict(start=9, end=18, left=18, right=44, drafted=True),
-            dict(start=20, end=27, left=46, right=61, drafted=True),
+            {"start": 0, "end": 7, "left": 0, "right": 16, "drafted": True},
+            {"start": 9, "end": 18, "left": 18, "right": 44, "drafted": True},
+            {"start": 20, "end": 27, "left": 46, "right": 61, "drafted": True},
         ])
         view.show()
         qapp.processEvents()
@@ -3236,8 +3186,7 @@ def test_splitting_a_hand_edited_paragraph_with_enter_keeps_both_halves_protecte
 
         # Save and reopen: protection on both split halves survives round-trip.
         saved_path = tmp_path / "split.wuwaterm.json"
-        view._path = saved_path
-        assert view.save_document()
+        assert save_manuscript_as(view, saved_path)
         reopened = ManuscriptView(ApiClient(None))
         try:
             assert reopened.open_path(saved_path)
@@ -3261,9 +3210,9 @@ def test_v8_reopen_and_recovery_keep_confirmed_protection_and_resave(qapp, tmp_p
     src = "秧秧：第一句。\n\n秧秧：第二句。\n\n秧秧：第三句。"
     tgt = "Yangyang: First.\n\nYanyang: Second.\n\nYanyang: Third."
     doc = Document.seed(src, tgt, [
-        dict(start=0, end=7, left=0, right=16, drafted=True),
-        dict(start=9, end=16, left=18, right=34, drafted=True),
-        dict(start=18, end=25, left=36, right=51, drafted=True),
+        {"start": 0, "end": 7, "left": 0, "right": 16, "drafted": True},
+        {"start": 9, "end": 16, "left": 18, "right": 34, "drafted": True},
+        {"start": 18, "end": 25, "left": 36, "right": 51, "drafted": True},
     ])
     doc = doc.change("approve", ids=[doc.query("memory")[1]["id"]], direction="zh-en")
     entry = _protection(1, "Yanyang: Second.", origin="confirmed",
@@ -3284,8 +3233,7 @@ def test_v8_reopen_and_recovery_keep_confirmed_protection_and_resave(qapp, tmp_p
         assert view.open_path(path)
         assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {1}
         resaved = tmp_path / "resaved.v8.json"
-        view._path = resaved
-        assert view.save_document()
+        assert save_manuscript_as(view, resaved)
         assert load_workfile(resaved)["paragraph_protection"] == []
         assert view.open_path(resaved)
         assert view._controller.edits.ownership.protection() == [entry]
@@ -3337,9 +3285,9 @@ def test_unify_find_replace_and_direction_toggle_preserve_protection_semantics(q
         src = "秧秧：第一句。\n\n秧秧：第二句。\n\n秧秧：第三句。"
         tgt = "Yangyang: First.\n\nYanyang: Second.\n\nYanyang: Third."
         _open_seeded(view, tmp_path, src, tgt, [
-            dict(start=0, end=7, left=0, right=16, drafted=True),
-            dict(start=9, end=16, left=18, right=34, drafted=True),
-            dict(start=18, end=25, left=36, right=51, drafted=True),
+            {"start": 0, "end": 7, "left": 0, "right": 16, "drafted": True},
+            {"start": 9, "end": 16, "left": 18, "right": 34, "drafted": True},
+            {"start": 18, "end": 25, "left": 36, "right": 51, "drafted": True},
         ])
 
         # Applying the user-selected rendering is a manual correction.
@@ -3393,7 +3341,7 @@ def test_whole_target_import_needs_pairing_even_with_unchanged_counts(qapp, tmp_
     spans = [(0, 1), (3, 4), (6, 7)]
     try:
         _open_seeded(view, tmp_path, "A\n\nB\n\nC", "甲\n\n乙\n\n丙", [
-            dict(start=a, end=b, left=a, right=b, drafted=True) for a, b in spans
+            {"start": a, "end": b, "left": a, "right": b, "drafted": True} for a, b in spans
         ])
         if channel == "paste":
             QApplication.clipboard().setText(replacement)
@@ -3407,9 +3355,9 @@ def test_whole_target_import_needs_pairing_even_with_unchanged_counts(qapp, tmp_
         edits = view._controller.edits
         assert translations_of(edits.ownership, spans) == [None] * 3
         assert plan(edits.ownership).unresolved and not plan(edits.ownership).pending
-        view._undo_replace()
+        view.undo_button.click()
         assert translations_of(edits.ownership, spans) == spans
-        view._redo_edit()
+        view.redo_button.click()
         assert translations_of(edits.ownership, spans) == [None] * 3
         assert edits.record_alignment(edits.ownership, "confirm")
         assert translations_of(edits.ownership, spans) == (
@@ -3442,9 +3390,9 @@ def test_whole_target_paste_and_import_carry_line_protection(qapp, tmp_path: Pat
     view = ManuscriptView(ApiClient(None))
     try:
         _open_seeded(view, tmp_path, src, tgt, [
-            dict(start=0, end=9, left=0, right=18, drafted=True),
-            dict(start=9, end=18, left=18, right=36, drafted=True),
-            dict(start=18, end=25, left=36, right=51, drafted=True),
+            {"start": 0, "end": 9, "left": 0, "right": 18, "drafted": True},
+            {"start": 9, "end": 18, "left": 18, "right": 36, "drafted": True},
+            {"start": 18, "end": 25, "left": 36, "right": 51, "drafted": True},
         ])
         QApplication.clipboard().setText("Yangyang: First.\n\nYanyang: Second EDITED.\n\nYanyang: Third.")
         assert view.paste_as("target")
@@ -3477,9 +3425,9 @@ def test_retranslate_prompts_only_when_target_range_overlaps_protected_paragraph
         src = "甲。\n\n乙。\n\n丙。"
         tgt = "A.\n\nB.\n\nC."
         _open_seeded(view, tmp_path, src, tgt, [
-            dict(start=0, end=2, left=0, right=2, drafted=True),
-            dict(start=4, end=6, left=4, right=6, drafted=True),
-            dict(start=8, end=10, left=8, right=10, drafted=True),
+            {"start": 0, "end": 2, "left": 0, "right": 2, "drafted": True},
+            {"start": 4, "end": 6, "left": 4, "right": 6, "drafted": True},
+            {"start": 8, "end": 10, "left": 8, "right": 10, "drafted": True},
         ])
         # Hand-edit paragraph 2 without saving.
         pos = view.target_edit.raw_text().index("B.")
@@ -3495,7 +3443,7 @@ def test_retranslate_prompts_only_when_target_range_overlaps_protected_paragraph
         # Whole-document retranslation overlaps paragraph 2 -> prompts and cancels.
         view._controller.translator.translate_range(0, len(src), whole=True)
         assert prompts == [1] and not launched
-        assert "HAND B." in view._payload["target"]
+        assert "HAND B." in view.target_edit.raw_text()
 
         # Unrelated range (paragraph 3) does not prompt and launches immediately.
         prompts.clear()
@@ -3554,7 +3502,7 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
         # selection to the next finding ('椿'); both direct Replace and F7 -> Replace
         # must write '椿's own candidate ('Camellya'), never the previous 'Red Camellia'.
         async def recheck(target_view: ManuscriptView) -> None:
-            target_view._start_review()
+            target_view.review_button.click()
             for _ in range(400):
                 tasks = [t for t in (target_view._controller.reviews.task, target_view._controller.reviews.semantic_task) if t is not None and not t.done()]
                 if not tasks:
@@ -3570,7 +3518,7 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
                 v2._goto_official_term_finding("红椿蕊")
                 qapp.processEvents()
                 assert v2.terms_page.replacement_edit.text() == "Red Camellia"
-                v2._replace_one()
+                v2.terms_page.replace_button.click()
                 assert "Red Camellia" in v2.target_edit.raw_text()
                 assert "Red Petal" not in v2.target_edit.raw_text()
 
@@ -3594,7 +3542,7 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
                     assert v2.terms_page.finding_title.text() == "椿"
                     assert v2.terms_page.replacement_edit.text() == "Camellya"
 
-                v2._replace_one()
+                v2.terms_page.replace_button.click()
                 raw = v2.target_edit.raw_text()
                 assert "Camelia" not in raw
                 assert raw.count("Red Camellia") == 1
@@ -3607,14 +3555,14 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
         # must preserve a manual replacement for the same finding instead of clearing/resetting it.
         c3, v3 = _make_d2_multi_status_scenario(qapp)
         try:
-            clean_src = v3._payload["source"].replace("，声骸微鸣", "")
-            clean_tgt = v3._payload["target"].replace("Red Petal", "Red Camellia")
+            clean_src = v3.source_edit.raw_text().replace("，声骸微鸣", "")
+            clean_tgt = v3.target_edit.raw_text().replace("Red Petal", "Red Camellia")
             v3._apply_edit({"source": clean_src, "target": clean_tgt})
             asyncio.run(recheck(v3))
             assert v3.terms_page.finding_title.text() == "椿"
             assert v3.terms_page.replacement_edit.text() == "Camellya"
             v3.terms_page.replacement_edit.setText("Manual Camellya")
-            edited_tgt = v3._payload["target"].replace("walked through the hall.", "walked through the quiet hall.")
+            edited_tgt = v3.target_edit.raw_text().replace("walked through the hall.", "walked through the quiet hall.")
             v3._apply_edit({"target": edited_tgt})
             asyncio.run(recheck(v3))
             assert v3.terms_page.finding_title.text() == "椿"
@@ -3630,7 +3578,7 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
             v4._goto_official_term_finding("红椿蕊")
             qapp.processEvents()
             assert v4.terms_page.replacement_edit.text() == "Red Camellia"
-            edited_p0 = v4._payload["target"].replace("Prologue opens,", "Prologue now opens,")
+            edited_p0 = v4.target_edit.raw_text().replace("Prologue opens,", "Prologue now opens,")
             v4._apply_edit({"target": edited_p0})
             asyncio.run(recheck(v4))
             assert v4.terms_page.finding_title.text() == "红椿蕊"
@@ -3645,7 +3593,7 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
             qapp.processEvents()
             assert v4.terms_page.finding_title.text() == "红椿蕊"
             assert v4.terms_page.replacement_edit.text() == "Red Camellia"
-            v4._replace_one()
+            v4.terms_page.replace_button.click()
             raw4 = v4.target_edit.raw_text()
             assert "Red Camellia" in raw4
             assert "Red Petal" not in raw4
@@ -3706,7 +3654,8 @@ def test_opening_sparse_long_manuscript_remaps_selected_segment_and_roundtrips(q
     """Opening a >512-segment sparse Web workfile remaps progress.current before
     selecting the segment row, preserves results/protection across save/reopen,
     and notices when >512 checked results exceed the file cap."""
-    from wuwaterm_client import manuscript, segment_records as sr, segmentation as seg, strings
+    from wuwaterm_client import manuscript, strings
+    from wuwaterm_client import segment_records as sr
 
     src = "\n\n".join(f"第{i+1}段。" + "甲" * 1000 for i in range(520))
     tgt = "\n\n".join(f"Para {i+1}. " + "a" * 1000 for i in range(520))
@@ -3787,9 +3736,9 @@ def test_pasted_pairing_status_is_part_of_undo_and_redo(qapp, tmp_path, monkeypa
         edits = view._controller.edits
         assert view._replace_side("target", "乙\n\n甲")
         assert edits.ownership.inferred
-        view._undo_replace()
+        view.undo_button.click()
         assert not edits.ownership.inferred
-        view._redo_edit()
+        view.redo_button.click()
         assert edits.ownership.inferred
         shown = edits.ownership
         assert len(edits.ownership.planned.proposed) == 2
@@ -3811,9 +3760,9 @@ def test_pasted_pairing_status_is_part_of_undo_and_redo(qapp, tmp_path, monkeypa
         assert view.document_dirty
         assert not edits.ownership.inferred
         assert not edits.record_alignment(shown, "confirm")
-        view._undo_replace()
+        view.undo_button.click()
         assert edits.ownership.inferred
-        view._redo_edit()
+        view.redo_button.click()
         assert not edits.ownership.inferred
         assert view.save_document()
         assert view.open_path(path)
@@ -3829,11 +3778,11 @@ def test_picked_term_previews_only_the_selected_occurrence_and_preserves_typing(
 
     async def handler(request):
         body = json.loads(request.content)
-        candidates = [dict(candidate_id=str(i) * 64, zh="甲术", en=name, category="skill", sources=[])
+        candidates = [{"candidate_id": str(i) * 64, "zh": "甲术", "en": name, "category": "skill", "sources": []}
                       for i, name in enumerate(("Alpha", "Bravo"), 1)]
-        finding = dict(id="0:2:甲术", rule_id="review.term_pair", verdict="confirmed_conflict",
-                       source_span=dict(start=0, end=2, text="甲术"), target_span=dict(start=0, end=3, text="Old"),
-                       candidates=candidates, candidates_truncated=False)
+        finding = {"id": "0:2:甲术", "rule_id": "review.term_pair", "verdict": "confirmed_conflict",
+                       "source_span": {"start": 0, "end": 2, "text": "甲术"}, "target_span": {"start": 0, "end": 3, "text": "Old"},
+                       "candidates": candidates, "candidates_truncated": False}
         return httpx.Response(200, json=_segment_report(body["source"], body["target"], [finding]))
 
     client, view = _long_term_workbench(qapp, source, target, handler)
@@ -3854,7 +3803,7 @@ def test_picked_term_previews_only_the_selected_occurrence_and_preserves_typing(
         assert "Old" in view.terms_page.finding_pair.text()
         QTest.keyClick(view.terms_page.replacement_edit, Qt.Key.Key_Return)
         assert view.target_edit.raw_text() == target.replace("Old 1", "Custom 1")
-        view._undo_replace()
+        view.undo_button.click()
         assert view.target_edit.raw_text() == target
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
@@ -3872,10 +3821,11 @@ def choose_pair_action(view, name):
 
 def test_pair_disputed_selections_without_replacing_text(qapp, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QMenu
+
     from wuwaterm_client.document.ownership import Document, edit, plan, translation_of
 
     doc = Document.seed("甲\n甲\n乙", "X\nY\nZ", [
-        dict(start=i, end=i+1, left=i, right=i+1, drafted=True) for i in (0, 2, 4)])
+        {"start": i, "end": i+1, "left": i, "right": i+1, "drafted": True} for i in (0, 2, 4)])
     doc = edit(edit(doc, "source", 0, 4, ""), "source", 1, 1, "\n甲")
     view = ManuscriptView(ApiClient(None))
     try:
@@ -3895,10 +3845,10 @@ def test_pair_disputed_selections_without_replacing_text(qapp, tmp_path, monkeyp
         assert translation_of(edits.ownership, 2, 3) == (2, 3)
         assert view.document_dirty
         assert edits.ownership.target == "X\nY\nZ"
-        view._undo_replace()
+        view.undo_button.click()
         assert edits.ownership is doc
         assert translation_of(doc, 2, 3) == () and translation_of(doc, 0, 1) == (4, 5)
-        view._redo_edit()
+        view.redo_button.click()
         path = tmp_path / "manual.json"
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(path), ""))
         assert view.save_document()
@@ -3940,18 +3890,18 @@ def test_pair_menu_arbitrary_groups_omissions_recovery_and_undo(qapp, tmp_path, 
         assert not view.target_edit.selected_raw_text()
         choose_pair_action(view, "留待翻译")
         assert not plan(edits.ownership).omitted
-        view._undo_replace()
+        view.undo_button.click()
         assert edits.ownership is finished
         view._select_ranges((5, 9), (0, 0))
         choose_pair_action(view, "解除所选对应")
         assert translation_of(edits.ownership, 5, 9) is None
         assert translation_of(edits.ownership, 0, 2) == (6, 10)
         assert plan(edits.ownership).unresolved == [[5, 9]]
-        view._undo_replace()
+        view.undo_button.click()
         assert edits.ownership is finished
-        view._redo_edit()
+        view.redo_button.click()
         assert translation_of(edits.ownership, 5, 9) is None
-        view._undo_replace()
+        view.undo_button.click()
         path = tmp_path / "groups.json"
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(path), ""))
         assert view.save_document() and view.open_path(path)
@@ -3965,6 +3915,7 @@ def test_pair_menu_arbitrary_groups_omissions_recovery_and_undo(qapp, tmp_path, 
 
 def test_pairing_dialog_keeps_open_across_split_skip_queue_and_history(qapp, tmp_path, monkeypatch):
     from PySide6.QtCore import QItemSelection, QItemSelectionModel
+
     from wuwaterm_client.ui.pairing import PairingDialog
 
     view = ManuscriptView(ApiClient(None))
@@ -3973,7 +3924,7 @@ def test_pairing_dialog_keeps_open_across_split_skip_queue_and_history(qapp, tmp
         source, target = f"{repeated}\n\n{repeated}\n\n乙\n\n丙", "Same\n\nSame\n\nThird"
         view._replace_document(dict(empty_workfile(), source=source, target=target, direction="en"), None)
         store = view._controller.edits
-        view._show_pairing()
+        view.pair_action.trigger()
         panel = view.findChild(PairingDialog)
         assert panel and panel.isVisible()
 
@@ -4036,7 +3987,7 @@ def test_check_one_pair_then_follow_a_crossed_link_without_selecting_both_sides(
         source = "今汐抵达今州。\n\n漂泊者停下脚步。\n\n今汐抵达今州。"
         target = "Jinhsi arrived.\n\nThe Rover stopped.\n\nJinhsi arrived."
         view._replace_document(dict(empty_workfile(), source=source, target=target, direction="en"))
-        view._show_pairing()
+        view.pair_action.trigger()
         panel = view.findChild(PairingDialog)
         qapp.processEvents()
         from PySide6.QtTest import QSignalSpy
@@ -4069,7 +4020,7 @@ def test_check_one_pair_then_follow_a_crossed_link_without_selecting_both_sides(
         panel.buttons["locate"].click()
         assert view.source_edit.selected_raw_text() == "漂泊者停下脚步。"
         assert view.target_edit.raw_selection() == (target.rindex("Jinhsi"), len(target))
-        view._undo_replace()
+        view.undo_button.click()
         assert view._controller.edits.ownership.query("layout")[0][1]["kind"] == "proposal"
         assert (view.source_edit.raw_text(), view.target_edit.raw_text()) == (source, target)
     finally:
@@ -4086,7 +4037,7 @@ def test_pair_one_highlight_to_the_displayed_partner_and_keep_every_character(qa
         source = "甲🙂中\r\n\r\n乙🌙末"
         target = "one🌙A\r\n\r\ntwo🌙end"
         view._replace_document(dict(empty_workfile(), source=source, target=target, direction="en"))
-        view._show_pairing()
+        view.pair_action.trigger()
         panel = view.findChild(PairingDialog)
         qapp.processEvents()
         body = panel.lists[side]
@@ -4119,13 +4070,14 @@ def test_pair_one_highlight_to_the_displayed_partner_and_keep_every_character(qa
 
 def test_preview_can_pair_two_fragments_without_losing_the_rest_or_the_first_selection(qapp):
     from PySide6.QtCore import QItemSelection, QItemSelectionModel
+
     from wuwaterm_client.ui.pairing import PairingDialog
 
     view = ManuscriptView(ApiClient(None))
     try:
         source, target = "甲🙂中\r\n\r\n乙🙂末", "one🌙A\r\n\r\ntwo🌙end"
         view._replace_document(dict(empty_workfile(), source=source, target=target, direction="en"))
-        view._show_pairing()
+        view.pair_action.trigger()
         panel = view.findChild(PairingDialog)
         qapp.processEvents()
         original = panel.document.query("layout")
@@ -4168,16 +4120,16 @@ def test_missing_echo_goes_to_the_paired_passage_without_selecting_or_replacing_
 
     source, target = "Echoes\nEcho", "🌙声骸\n没有写出名字"
     doc = Document.seed(source, target, [
-        dict(start=0, end=6, left=0, right=3, drafted=True),
-        dict(start=7, end=11, left=4, right=len(target), drafted=True),
+        {"start": 0, "end": 6, "left": 0, "right": 3, "drafted": True},
+        {"start": 7, "end": 11, "left": 4, "right": len(target), "drafted": True},
     ])
-    candidate = dict(en="Echo", zh="声骸", candidate_id="c" * 64, category="item", sources=[])
+    candidate = {"en": "Echo", "zh": "声骸", "candidate_id": "c" * 64, "category": "item", "sources": []}
     report = _segment_report(source, target, [
-        dict(id=f"e{a}", rule_id="review.term_pair", verdict=verdict,
-             source_span=dict(text=source[a:b], start=a, end=b), target_span=hit,
-             candidates=[candidate], candidates_truncated=False)
+        {"id": f"e{a}", "rule_id": "review.term_pair", "verdict": verdict,
+             "source_span": {"text": source[a:b], "start": a, "end": b}, "target_span": hit,
+             "candidates": [candidate], "candidates_truncated": False}
         for a, b, verdict, hit in [
-            (0, 6, "verified_constraint", dict(text="声骸", start=1, end=3)),
+            (0, 6, "verified_constraint", {"text": "声骸", "start": 1, "end": 3}),
             (7, 11, "needs_review", None),
         ]
     ])
