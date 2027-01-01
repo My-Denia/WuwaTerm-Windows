@@ -2634,8 +2634,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if hasattr(self, "knowledge_panel"):
             self.knowledge_panel.reset_for_endpoint_change()
         self.provenance.reset()
-        # Another service: its basis is unknown until its first check.
-        rows = self._refresh_segments() if self._showing_segments() else None
+        # Clearing capabilities already refreshed visible rows against the new session.
+        rows = self.segments_page.segment_list.source_model if self._showing_segments() else None
         self._render_structure(text_changed=True, refresh_progress=False)
         if isinstance(self._api_client, DirectClient):
             self.status_label.setText(strings.MANUSCRIPT_LOCAL_RECHECK if self._payload["target"] else "")
@@ -3795,6 +3795,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             callback(bool(checked))
 
     def _on_capabilities_updated(self, capabilities: frozenset[str] | None) -> None:
+        self.segments_page.invalidate_rows()
+        if self._showing_segments():
+            self._refresh_segments()
         if hasattr(self, "retrieval_bar"):
             self.retrieval_bar.set_capabilities(capabilities)
             self.precedents_check.setVisible(bool(capabilities and {

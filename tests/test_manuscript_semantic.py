@@ -960,6 +960,47 @@ async def test_document_review_loses_coverage_on_both_windows_after_one_edit(qap
     assert [r.state_label for r in model] == [strings.MANUSCRIPT_SEGMENT_STATUS[expected]] * 2
 
 
+@pytest.mark.parametrize("change,remaining,next_row", [
+    ("endpoint", ["saved", "saved"], 0),
+    ("capabilities", ["pending", "pending"], 1),
+    ("visible_capabilities", ["pending", "pending"], 1),
+    ("one_result", ["pending", "reviewed"], 1),
+    ("session", ["pending", "pending"], 1),
+])
+async def test_review_changes_during_debounce_refresh_segment_rows_and_navigation(qapp, change, remaining, next_row):
+    server = Server() if change in ("one_result", "session") else Server(capabilities=())
+    view = await reviewed(server, REPEATED_SOURCE, REPEATED_TARGET)
+    view.segments_track_button.click()
+    page = view.segments_page
+    model = page.segment_list.source_model
+    assert [row.user_data for row in model] == ["reviewed"] * 3
+    view.target_edit.set_raw_cursor_offset(1)
+    view.target_edit.insertPlainText("x")
+    hidden = change not in ("endpoint", "visible_capabilities")
+    if hidden:
+        view.terms_track_button.click()
+    if change == "endpoint":
+        view.reset_for_endpoint_change()
+    elif change == "one_result":
+        view._session.results[1].invalidate()
+        view._controller.host.refresh_segments_if_shown(1)
+    elif change == "session":
+        view._session.clear()
+        view._controller.host.refresh_segments_if_shown()
+    else:
+        view.set_capabilities(frozenset({"semantic-review-v1"}))
+    if hidden:
+        view.segments_track_button.click()
+
+    expected = ["pending", *remaining]
+    assert [row.text.splitlines()[0] for row in model] == [
+        f"第 {i} 段 · {strings.MANUSCRIPT_SEGMENT_STATUS[state]}" for i, state in enumerate(expected, 1)]
+    assert view._progress(model)[:2] == (expected.count("reviewed"), 3)
+    page.segment_list.setCurrentRow(0)
+    page.next_pending_button.click()
+    assert page.segment_list.currentRow() == next_row
+
+
 def test_segment_answer_during_debounce_updates_both_the_answer_and_the_edit(qapp):
     view = make_view(Server(), LONG_SOURCE, LONG_TARGET)
     view.segments_track_button.click()

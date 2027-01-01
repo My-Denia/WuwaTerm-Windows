@@ -878,9 +878,16 @@ class SegmentsTrackWidget(QWidget):
                                                    (history or reconfirmable(pair.index, selected[1]))))
         self.segment_choice_remove.setEnabled(free and selected is not None and not history)
 
+    def invalidate_rows(self, changed_index: int | None = None) -> None:
+        """Review evidence can change independently of the text revision."""
+        if changed_index is None:
+            self._changed_windows = None
+        elif self._changed_windows is not None:
+            self._changed_windows.add(changed_index)
+
     def document_changed(self, review) -> None:
         if not review or review["window_structural_change"]:
-            self._changed_windows = None
+            self.invalidate_rows()
         elif self._changed_windows is not None:
             self._changed_windows.update(review["changed_windows"])
 

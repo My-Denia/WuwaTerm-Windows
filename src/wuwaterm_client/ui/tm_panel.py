@@ -409,7 +409,5 @@ class TranslationMemoryPanel(QFrame):
         footer.addWidget(apply_button, 0, Qt.AlignmentFlag.AlignRight)
         lines.addLayout(footer)
         for label in card.findChildren(QLabel):
-            label.setObjectName("secondaryText")
-            label.setWordWrap(True)
             label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         return card
