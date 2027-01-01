@@ -133,6 +133,8 @@ class ReviewCoordinator:
         self.structure = structure.State()
         self.structure_generation = 0
         self._structure_plan_revision = None
+        self._structure_counts_revision = None
+        self._structure_counts: tuple[int, int] = (0, 0)
         self._summary_revision = None
         self.structure_task: asyncio.Task | None = None
         self._structure_progress_status: str | None = None
@@ -250,6 +252,8 @@ class ReviewCoordinator:
         """Discard results for an outgoing document or service before rendering the new one."""
         self.clear_semantic()
         self._structure_plan_revision = self._plan = None
+        self._structure_counts_revision = None
+        self._structure_counts = (0, 0)
         self._summary_revision = self._summary = None
         self.term_basis = None
         self._edits.reset_session_tracking()
@@ -742,7 +746,14 @@ class ReviewCoordinator:
 
     def structure_counts(self, pairs: Sequence[Any] | None = None) -> tuple[int, int]:
         resolved = self._edits.current_pairs() if pairs is None else pairs
-        return structure.count_checkable(resolved, self._edits.payload["source"])
+        revision = getattr(resolved, "revision", None)
+        if revision is not None and self._structure_counts_revision is revision:
+            return self._structure_counts
+        counts = structure.count_checkable(resolved, self._edits.payload["source"])
+        if revision is not None:
+            self._structure_counts = counts
+            self._structure_counts_revision = revision
+        return counts
 
     def has_structure_batches(self) -> bool:
         pairs = self._edits.cached_pairs()
@@ -750,11 +761,8 @@ class ReviewCoordinator:
             return False
         if self._structure_plan_revision is pairs.revision:
             return bool(self._plan[1])
-        source = self._edits.payload["source"]
-        for i in range(len(pairs)):
-            pair = pairs[i]
-            if structure.checkable(pair, source) and not structure.pair_over_side_limit(pair):
-                return True
+        if self._structure_counts_revision is pairs.revision:
+            return self._structure_counts[0] > self._structure_counts[1]
         return False
 
     @property

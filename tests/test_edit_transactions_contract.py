@@ -265,3 +265,107 @@ def test_step_history_skips_review_keys_and_preserves_review_delta_without_new_r
     assert review_key_calls == [], "pure edit redo must not call review_keys()"
     assert all(d is not None and not d["window_structural_change"] for d in deltas)
     assert store.payload["target"] == cur
+
+
+def test_command_between_typing_never_coalesces_across_checkpoints():
+    """X -> Xa -> set_direction -> Xab must create 3 clean undo steps with valid revisions."""
+    controller, clock = _loaded(dict(source="A", target="X", direction="en", alignments=None))
+    store = controller.edits
+    clock.at(0)
+    store.edit_text("target", "Xa", edit=(1, 1, 1))
+    assert store.set_direction("zh").committed
+    clock.at(100)
+    store.edit_text("target", "Xab", edit=(2, 2, 1))
+    assert len(store.history.undo) == 3
+
+    assert controller.undo() is not None
+    assert (store.payload["target"], store.payload["direction"]) == ("Xa", "zh")
+    assert store.ownership.native.step_id == store.ownership.step_id
+
+    assert controller.undo() is not None
+    assert (store.payload["target"], store.payload["direction"]) == ("Xa", "en")
+    assert store.ownership.native.step_id == store.ownership.step_id
+
+    assert controller.undo() is not None
+    assert (store.payload["target"], store.payload["direction"]) == ("X", "en")
+    assert store.ownership.native.step_id == store.ownership.step_id
+
+
+def test_55_consecutive_backspaces_and_mixed_typing_each_take_one_undo_step():
+    """55 backspaces on 60-char text and insert->backspace->insert bursts must each occupy
+    one undo step and one native journal slot without overflowing the 50-step stack."""
+    initial = "甲" * 60
+    controller, clock = _loaded(dict(source="S", target=initial, direction="en", alignments=None))
+    store = controller.edits
+    cur = initial
+    for i in range(55):
+        clock.at(10 * i)
+        cur = cur[:-1]
+        store.edit_text("target", cur, edit=(len(cur), len(cur) + 1, 0))
+    assert len(cur) == 5
+    assert len(store.history.undo) == 1
+    assert controller.undo() is not None
+    assert store.payload["target"] == initial
+    assert controller.redo() is not None
+    assert store.payload["target"] == cur
+
+    # Mixed insert -> backspace -> insert within coalesce window is one undo step.
+    clock.at(5000)
+    base = store.payload["target"]
+    store.edit_text("target", base + "a", edit=(len(base), len(base), 1))
+    clock.at(5050)
+    store.edit_text("target", base + "ab", edit=(len(base) + 1, len(base) + 1, 1))
+    clock.at(5100)
+    store.edit_text("target", base + "a", edit=(len(base) + 1, len(base) + 2, 0))
+    clock.at(5150)
+    store.edit_text("target", base + "ac", edit=(len(base) + 1, len(base) + 1, 1))
+    assert len(store.history.undo) == 2
+    assert controller.undo() is not None
+    assert store.payload["target"] == base
+    assert controller.redo() is not None
+    assert store.payload["target"] == base + "ac"
+
+
+def test_same_version_leading_space_undo_redo_migrates_done_without_full_review_keys(monkeypatch):
+    """Inserting a leading space on a done segment -> undo -> redo keeps the done
+    status via targeted local migration without calling full review_keys()."""
+    from wuwaterm_client import segment_records as sr
+
+    source = "\n\n".join(f"第{i}段：共鸣者。" + "内容。" * 80 for i in range(10))
+    target = "\n\n".join(f"Seg {i}: Rover." + " text." * 60 for i in range(10))
+    basis = {
+        "rule_version": "review-v2",
+        "dictionary": {"schema_version": "1", "source_commit": "a" * 40, "term_count": 10, "revision": "b" * 64},
+        "matcher_revision": "c" * 64,
+    }
+    controller, clock = _loaded(dict(source=source, target=target, direction="en", alignments=None))
+    store = controller.edits
+    store.current_pairs()
+    store.records(basis)
+    req = sr.plan_request(store.review_payload(), 0, basis)
+    report = {
+        "request_id": "r0", "rule_version": "review-v2", "dictionary": basis["dictionary"],
+        "matcher_revision": basis["matcher_revision"],
+        "coverage": {"evaluated": 0, "not_evaluated": 0, "rules": list(sr.COVERAGE_RULES)},
+        "truncated": False, "findings": [],
+    }
+    store.put_parts(sr.apply_response(store.review_payload(), req, report, basis).parts)
+    assert store.payload["segments"][0]["status"] == "done"
+
+    review_key_calls: list[int] = []
+    orig_review_keys = type(store.ownership.session).review_keys
+
+    def spy_review_keys(self):
+        review_key_calls.append(1)
+        return orig_review_keys(self)
+
+    monkeypatch.setattr(type(store.ownership.session), "review_keys", spy_review_keys)
+
+    clock.at(1000)
+    store.edit_text("target", " " + target, edit=(0, 0, 1))
+    assert controller.undo() is not None
+    assert store.payload["segments"][0]["status"] == "done"
+    assert controller.redo() is not None
+    assert store.payload["target"] == " " + target
+    assert store.payload["segments"][0]["status"] == "done"
+    assert review_key_calls == [], "targeted migration must not scan full review_keys()"

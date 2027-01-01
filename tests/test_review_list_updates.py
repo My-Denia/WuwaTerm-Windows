@@ -541,8 +541,10 @@ def test_reopening_hidden_inspector_avoids_reset_double_sort_structure_plan_and_
 def test_deferred_consistency_lqa_runs_off_thread_and_guards_stale_revisions(
     qapp, tmp_path, monkeypatch,
 ) -> None:
-    """When an asyncio loop is active, expanding the terms track offloads full-document
-    LQA scan via asyncio.to_thread and drops results superseded by a newer edit."""
+    """When an asyncio loop is active on a long manuscript, expanding the terms track
+    offloads full-document LQA via asyncio.to_thread without closing an active typing
+    group, displays a checking status while scanning (never stale results), drops results
+    superseded by a newer edit, and handles background scan errors cleanly."""
     import asyncio
     import threading
     from wuwaterm_client import consistency_lqa as clqa, strings, termbase as tb
@@ -554,8 +556,22 @@ def test_deferred_consistency_lqa_runs_off_thread_and_guards_stale_revisions(
         store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2027-01-01T00:00:00Z")
         view = ManuscriptView(ApiClient(None), termbase_store=store)
         try:
-            src_parts = ["秧秧：请看这里。", "秧秧：快跟我来。", "秧秧：等等我。"]
-            tgt_parts = ["Yangyang: Look over here.", "Yanyang: Follow me quickly.", "Yanyang: Wait for me."]
+            pad_s = "声骸共振记录校验。" * 45
+            pad_t = " Echo resonance check." * 35
+            src_parts = [
+                f"秧秧：请看这里。{pad_s}",
+                f"秧秧：快跟我来。{pad_s}",
+                f"秧秧：等等我。{pad_s}",
+                f"测试段落。{pad_s}",
+                f"补充段落。{pad_s}",
+            ]
+            tgt_parts = [
+                f"Yangyang: Look over here.{pad_t}",
+                f"Yanyang: Follow me quickly.{pad_t}",
+                f"Yanyang: Wait for me.{pad_t}",
+                f"Test paragraph.{pad_t}",
+                f"Extra paragraph.{pad_t}",
+            ]
             src = "\n\n".join(src_parts)
             tgt = "\n\n".join(tgt_parts)
             alignments = []
@@ -571,10 +587,12 @@ def test_deferred_consistency_lqa_runs_off_thread_and_guards_stale_revisions(
             payload.update(source=src, target=tgt, direction="en", alignments=alignments)
             view.set_inspector_visible(False)
             view._replace_document(payload, None, Document.reopen(src, tgt, alignments=alignments))
+            assert view._controller.edits.long_now()
 
             started = asyncio.Event()
             release = threading.Event()
             threads: list[int] = []
+            should_fail = [False]
             real_scan = clqa.scan_consistency_lqa
             loop = asyncio.get_running_loop()
 
@@ -582,13 +600,16 @@ def test_deferred_consistency_lqa_runs_off_thread_and_guards_stale_revisions(
                 threads.append(threading.get_ident())
                 loop.call_soon_threadsafe(started.set)
                 assert release.wait(timeout=5)
+                if should_fail[0]:
+                    raise RuntimeError("boom")
                 return real_scan(*args, **kwargs)
 
             monkeypatch.setattr(clqa, "scan_consistency_lqa", gated_scan)
 
-            # Expand inspector: returns immediately while scan runs in worker thread.
+            # Expand inspector: shows "检查中" (not "0 项") while worker runs.
             view.set_inspector_visible(True)
             assert view._consistency_scan_task is not None
+            assert view.layers_card.consistency_overview.text() == strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_CHECKING
             await asyncio.wait_for(started.wait(), timeout=5)
             assert threads and threads[-1] != threading.get_ident()
             release.set()
@@ -602,6 +623,7 @@ def test_deferred_consistency_lqa_runs_off_thread_and_guards_stale_revisions(
             view.target_edit.textCursor().insertText(" ")
             view._refresh_derived()
             view.set_inspector_visible(True)
+            assert view.layers_card.consistency_overview.text() == strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_CHECKING
             stale_task = view._consistency_scan_task
             assert stale_task is not None
             await asyncio.wait_for(started.wait(), timeout=5)
@@ -611,6 +633,34 @@ def test_deferred_consistency_lqa_runs_off_thread_and_guards_stale_revisions(
             release.set()
             await stale_task
             assert view.consistency_card.rendered_revision != rev_before_edit
+
+            # Background scan failure is caught cleanly without raising out of the task.
+            started.clear()
+            release.clear()
+            should_fail[0] = True
+            view.set_inspector_visible(False)
+            view.set_inspector_visible(True)
+            fail_task = view._consistency_scan_task
+            assert fail_task is not None
+            await asyncio.wait_for(started.wait(), timeout=5)
+            release.set()
+            await fail_task
+            assert view.layers_card.consistency_overview.text() == strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_NONE
+
+            # Expanding inspector mid-typing on an empty side must not close the active native group.
+            should_fail[0] = False
+            release.set()
+            empty_tgt_payload = manuscript.empty_workfile()
+            empty_tgt_payload.update(source=src, target="", direction="en")
+            view.set_inspector_visible(False)
+            view._replace_document(empty_tgt_payload, None, Document.open(src, ""))
+            view.target_edit.textCursor().insertText("a")
+            assert len(view._controller.edits.history.undo) == 1
+            view.set_inspector_visible(True)
+            if view._consistency_scan_task is not None:
+                await view._consistency_scan_task
+            view.target_edit.textCursor().insertText("b")
+            assert len(view._controller.edits.history.undo) == 1
         finally:
             view.cancel_background_work(clear_recovery_draft=True)
             view.close()

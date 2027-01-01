@@ -47,7 +47,7 @@ from ..segmentation import (
     Region,
     SegmentPair,
 )
-from .ownership import Document, realign
+from .ownership import Document, realign, splice_texts
 from .ownership import edit as edit_ownership
 from .state import decode
 
@@ -361,6 +361,8 @@ class DocumentEditStore:
         )
 
     def end_group(self, owner=None):
+        if owner is None:
+            self._typing = None
         if self._group and (owner is None or self._group[1] is owner):
             session, _ = self._group
             self._group = self._typing = None
@@ -467,6 +469,7 @@ class DocumentEditStore:
             return EditOutcome()
         if landing is None or (self._group and self._group[0] is not landing.session):
             self.end_group()
+        self._typing = None
         self._composition = None
         replacement = landing is not None and landing.journal is not self.ownership.journal
         checkpoint = None
@@ -580,18 +583,68 @@ class DocumentEditStore:
             and typing[2] in (start, old_end)
             and now - typing[1] <= TYPING_COALESCE_MS
         )
-        # Ordinary typing on non-empty text uses native coalesce (UndoEntry::Local
-        # + single Splice + O(1) ReviewTable::update). Only the structural first
-        # character into an empty side uses a native group so that run still forms
-        # one native step without consuming extra journal slots.
+        is_forward_char = typing_edit and start == old_end and new_length == 1
+        is_delete_char = typing_edit and start < old_end and new_length == 0
         in_typing_group = self._group is not None and self._group[0] is held.session and self._group[1] is self.history
-        use_group = typing_edit and (not current or (in_typing_group and can_join))
+        # Ordinary forward typing on non-empty text uses native coalesce
+        # (UndoEntry::Local + single Splice + O(1) ReviewTable::update).
+        # Consecutive deletes, mixed insert+delete bursts, and the structural
+        # first character into an empty side use one native group so the whole
+        # burst occupies one undo step and one native journal slot.
+        promote_to_group = (
+            is_delete_char
+            and can_join
+            and not in_typing_group
+            and bool(self.history.undo)
+            and self.history.undo[-1].point.step_id != held.step_id
+        )
+        if promote_to_group:
+            # Undo the coalesced Local typing step (O(1)) and reopen it as one
+            # native group so mixed typing + backspace never consumes extra slots.
+            undone = held.native.undo()
+            base_source, base_target = splice_texts(held.source, held.target, undone["splices"])
+            base_side = base_source if side == "source" else base_target
+            held.session.begin_group()
+            self._group = held.session, self.history
+            try:
+                net = compute_minimal_splice(base_side, text)
+                if net is not None:
+                    na, nb, nn = net
+                    step = held.session.edit_text(side, na, nb, text[na:na + nn])
+                else:
+                    # Backspaced back to the exact pre-run text; keep the step
+                    # inside the group so undo/redo depth stays consistent.
+                    ua, ub = undone["splices"][0][1], undone["splices"][0][2]
+                    held.session.edit_text(side, ua, ua, current[ua:ub])
+                    step = held.session.edit_text(side, start, old_end, "")
+            except BaseException:
+                self.end_group(self.history)
+                raise
+            landing = held.advanced(step, texts=texts)
+            self._typing = (side, now, start + new_length)
+            self.payload[side] = text
+            if landing is not self.ownership:
+                self._advance(landing, {side: [splice]}, exempt)
+            self.changed(landing.step.get("review") if landing is not held else None)
+            return EditOutcome(committed=True, review_inputs_changed=True)
+
+        use_group = typing_edit and (
+            (in_typing_group and can_join)
+            or not current
+            or is_delete_char
+        )
         if use_group:
             group_owner = self.history
-            group_joining = can_join
+            group_joining = in_typing_group and can_join
         else:
             group_owner = None
             group_joining = False
+        if not use_group and self._group is not None:
+            # Close any unrelated/expired native group without losing can_join
+            # for a continuing native-coalesce typing run.
+            session, _ = self._group
+            self._group = None
+            session.end_group()
         with self.group(held, group_owner, joining=group_joining) as joined:
             if open_ is not None or composing:
                 checkpoint = self._checkpoint() if open_ is None else None
@@ -624,7 +677,7 @@ class DocumentEditStore:
                                   transfer=transfer, pasted=pasted, inferred=edit is None)
                     landing = edit_ownership(held, [update], texts=texts)
                 else:
-                    native_coalesce = typing_edit and not use_group and can_join and start == old_end and new_length == 1
+                    native_coalesce = is_forward_char and not use_group and can_join
                     landing = edit_ownership(held, side, a, b, text[a:a + n], texts=texts, coalesce=native_coalesce)
                     coalesced = joined or (native_coalesce and landing.step_id == held.step_id)
                     checkpoint = None if coalesced else self._checkpoint()
@@ -678,15 +731,44 @@ class DocumentEditStore:
         previous = self.ownership
         previous_review = self._review
         switched = before["direction"] != entry.value["direction"]
-        needs_migration = (
-            not switched
-            and entry.results_version != self._review_results_version
-            and any(r["status"] == "done" for r in before["segments"])
-        )
+        before_segs = before["segments"]
+        entry_segs = entry.value["segments"]
+        local_candidates: dict[int, tuple[dict, str]] = {}
+        full_migration = False
+        if not switched and before_segs and entry_segs and before_segs is not entry_segs:
+            b_rows = before_segs.rows if isinstance(before_segs, sr._Records) else before_segs
+            e_rows = entry_segs.rows if isinstance(entry_segs, sr._Records) else entry_segs
+            if entry.results_version == self._review_results_version and len(b_rows) == len(e_rows):
+                changed_slots = [i for i, (b, e) in enumerate(zip(b_rows, e_rows)) if b is not e]
+                if len(changed_slots) <= 8:
+                    candidates = [
+                        (i, before_segs[i])
+                        for i in changed_slots
+                        if b_rows[i]["status"] == "done"
+                        and e_rows[i]["status"] == "pending"
+                        and b_rows[i]["source_hash"] == e_rows[i]["source_hash"]
+                        and b_rows[i]["target_hash"] == e_rows[i]["target_hash"]
+                        and b_rows[i]["choices"] == e_rows[i]["choices"]
+                    ]
+                    if candidates:
+                        ranges = [
+                            ((row["source_start"], row["source_end"]), (row["target_start"], row["target_end"]))
+                            for _, row in candidates
+                        ]
+                        keys = previous.native.review_keys_for_ranges(ranges)
+                        for (i, row), key in zip(candidates, keys, strict=True):
+                            if key is not None:
+                                local_candidates[i] = (row, key)
+                else:
+                    full_migration = any(r["status"] == "done" for r in b_rows) and any(
+                        r["status"] == "pending" for r in e_rows
+                    )
+            else:
+                full_migration = any(r["status"] == "done" for r in b_rows)
         latest = {}
-        if needs_migration:
-            latest = {key: before["segments"][i] for i, key in self.current_pairs().keys().items()
-                      if key is not None and i < len(before["segments"]) and before["segments"][i]["status"] == "done"}
+        if full_migration:
+            latest = {key: before_segs[i] for i, key in self.current_pairs().keys().items()
+                      if key is not None and i < len(before_segs) and before_segs[i]["status"] == "done"}
         self.ownership, splices, review_delta = entry.point.restore(previous, undo=undo)
         if switched or entry.point.replacement is not None:
             review_delta = None
@@ -696,7 +778,29 @@ class DocumentEditStore:
             self._review = None
         restore_draft_into(self.payload, entry.value)
         self.payload.update(source=self.ownership.source, target=self.ownership.target)
-        if latest and self.long_now():
+        if local_candidates and self.long_now():
+            live_records = self.records(self._basis)
+            if live_records is not None:
+                indices = [i for i in local_candidates if i < len(live_records)]
+                if indices:
+                    target_rows = [live_records[i] for i in indices]
+                    after_keys = self.ownership.native.review_keys_for_ranges([
+                        ((row["source_start"], row["source_end"]), (row["target_start"], row["target_end"]))
+                        for row in target_rows
+                    ])
+                    records_copy: list[dict] | None = None
+                    for i, row, after_key in zip(indices, target_rows, after_keys, strict=True):
+                        result, before_key = local_candidates[i]
+                        if (after_key == before_key
+                                and row["status"] == "pending"
+                                and all(row[k] == result[k] for k in ("source_hash", "target_hash", "choices"))):
+                            if records_copy is None:
+                                records_copy = list(live_records)
+                            records_copy[i] = {**result, **{k: row[k] for k in (
+                                "index", "source_start", "source_end", "target_start", "target_end")}}
+                    if records_copy is not None:
+                        self.payload["segments"] = records_copy
+        elif latest and self.long_now():
             records = list(self.records(self._basis))
             migrated = False
             for i, key in self.current_pairs().keys().items():

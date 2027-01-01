@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import hashlib
+import logging
 import re
 import unicodedata
 import weakref
@@ -301,6 +302,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.setAcceptDrops(True)
         self._compact = None
         self._inspector_requested = False
+        self._inspector_layout_pending = False
+        self._recenter_editors_after_layout = False
         # Pairing a long manuscript is not free; typing never waits for it.
         self._derived_timer = QTimer(self)
         self._derived_timer.setSingleShot(True)
@@ -327,6 +330,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._consistency_scan_revision: tuple[object, int] | None = None
         self._consistency_feedback: str = ""
         self._changed_review: tuple[object, tuple[int, ...]] | None = None
+        self._segment_completed_cache: frozenset[int] | None = None
         self._active_termbase_dialog: TermbaseDialog | None = None
 
     def _build_editors(self) -> None:
@@ -769,6 +773,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 return
             else:
                 located = False
+        if self._inspector_layout_pending:
+            self._recenter_editors_after_layout = True
         self.status_label.setText(strings.MANUSCRIPT_LOCATED if located else strings.MANUSCRIPT_PARTIAL_LOCATION)
 
     def _render_layer_overview(self) -> None:
@@ -873,11 +879,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 elif track == TRACK_SEMANTIC:
                     self._highlight_issue_at(side, offset)
             # The memory panel is not a row of the segment list: when the terms
-            # track is the one showing, nothing above would refresh it.
-            if (self.memory_scroll.isVisibleTo(self)
-                    or self.reference_scroll.isVisibleTo(self)
-                    or self._tm_promote_candidate is not None):
+            # track is the one showing, nothing above would refresh it. Keep
+            # prompt references synced independently without touching SQLite TM.
+            if self.memory_scroll.isVisibleTo(self) or self._tm_promote_candidate is not None:
                 self._refresh_tm_panel(following=True)
+            elif self._segment_prompt_refs or self._document_prompt_ref is not None:
+                self._render_prompt_references()
         if not self._derived_timer.isActive():
             self.workbenchStatusChanged.emit()
 
@@ -998,13 +1005,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.status_label.setText(strings.MANUSCRIPT_NO_TERM_PROBLEMS)
             return
         current = self.current_finding_index()
-        was_hidden = self.inspector.isHidden()
         self._show_track(TRACK_TERMS)
         position = (bisect.bisect_right(problems, current) if step > 0
                     else bisect.bisect_left(problems, current) - 1) % len(problems)
         self._reveal_finding(problems[position])
-        if was_hidden:
-            QTimer.singleShot(0, self, self._ensure_editors_cursor_visible)
         self.inspector_scroll.ensureWidgetVisible(self.terms_page.findings, 0, 8)
         if self.terms_page.choice_button.isVisible():
             self.inspector_scroll.ensureWidgetVisible(self.terms_page.choice_button, 0, 6)
@@ -1013,10 +1017,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.status_label.setText(strings.MANUSCRIPT_TERM_PROBLEM_AT.format(
             current=position + 1, count=len(problems)) + " · " + self.status_label.text())
 
-    def _ensure_editors_cursor_visible(self) -> None:
-        with self.scroll_sync.suspended():
-            self.source_edit.ensureCursorVisible()
-            self.target_edit.ensureCursorVisible()
+    def _finish_inspector_layout(self) -> None:
+        self._inspector_layout_pending = False
+        if self._recenter_editors_after_layout:
+            self._recenter_editors_after_layout = False
+            with self.scroll_sync.suspended():
+                self.source_edit.ensureCursorVisible()
+                self.target_edit.ensureCursorVisible()
 
     def _shortcut_track(self, index: int) -> None:
         """Ctrl+Alt+1/2/3: the terms, semantic or segments track, with the
@@ -1490,11 +1497,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             else:
                 self.target_edit.bookmark = pair.target.core_start, pair.target.core_end
 
-    def _segment_row(self, pair, records, status: str, *, completed: frozenset[int] | None = None) -> ReviewRow:
+    def _segment_row(self, pair, records, status: str) -> ReviewRow:
         target_info = self._session.targets.get(pair.index)
         text = strings.MANUSCRIPT_SEGMENT_ITEM.format(
             number=pair.index + 1,
-            status=self._segment_row_status(pair, records, status, completed=completed),
+            status=self._segment_row_status(pair, records, status, completed=self._segment_completed_cache),
             source=pair.source.core_end - pair.source.core_start,
             target=pair.target.core_end - pair.target.core_start,
         )
@@ -1523,12 +1530,16 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 row = self._pair_index_at(pairs, self._caret_side, self._caret_offset(self._caret_side))
             else:
                 row = current if (current := self.bookmarked_segment()) is not None else -1
-        with QSignalBlocker(listing):
-            states = self.segments_page.refresh_rows(
-                pairs, self._segment_statuses,
-                lambda pair, status: self._segment_row(pair, records, status, completed=completed),
-                changed_index)
-            listing.setCurrentRow(row if row < len(pairs) else -1)
+        self._segment_completed_cache = completed
+        try:
+            with QSignalBlocker(listing):
+                states = self.segments_page.refresh_rows(
+                    pairs, self._segment_statuses,
+                    lambda pair, status: self._segment_row(pair, records, status),
+                    changed_index)
+                listing.setCurrentRow(row if row < len(pairs) else -1)
+        finally:
+            self._segment_completed_cache = None
         pair = self._current_segment()
         if clicked and pair:
             self._bookmark_segment(pair.index)
@@ -1732,6 +1743,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 else:
                     editor.set_raw_cursor_offset(editor.raw_cursor_offset())
                     editor.setExtraSelections([])
+        if self._inspector_layout_pending:
+            self._recenter_editors_after_layout = True
 
     def _update_tracks(self) -> None:
         pairs = self._controller.edits.cached_pairs()
@@ -1801,10 +1814,18 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.set_inspector_visible(self.inspector.isHidden())
 
     def set_inspector_visible(self, visible: bool) -> None:
+        was_hidden = self.inspector.isHidden()
         self._inspector_requested = visible
         self.inspector.setVisible(visible)
         if visible:
+            if was_hidden:
+                self._inspector_layout_pending = True
+                self._recenter_editors_after_layout = False
+                QTimer.singleShot(0, self, self._finish_inspector_layout)
             self._flush_deferred_inspector_refresh()
+        else:
+            self._inspector_layout_pending = False
+            self._recenter_editors_after_layout = False
         self._update_inspector_button()
 
     def _flush_deferred_inspector_refresh(self) -> None:
@@ -2994,6 +3015,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             passage = self._terms.places[index]["passage"]
             if source_ok and not target_ok and passage:
                 self.target_edit.set_raw_cursor_offset(passage[0])
+        if self._inspector_layout_pending:
+            self._recenter_editors_after_layout = True
         self.status_label.setText(strings.MANUSCRIPT_LOCATED if source_ok and target_ok
                                   else strings.MANUSCRIPT_TERM_PAIRED_NOTE if source_ok and passage
                                   else strings.MANUSCRIPT_PARTIAL_LOCATION)
@@ -3207,7 +3230,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 schedule_lookup=schedule_lookup,
             )
             return
-        if defer and not force:
+        if defer and not force and self._controller.edits.long_now():
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
@@ -3218,20 +3241,37 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                         and self._consistency_scan_revision == revision):
                     return
                 self._cancel_consistency_scan()
-                forked = clqa.ConsistencyDraftSnapshot(self._controller.edits.fork(), direction, revision)
+                # Read immutable review_links on the main thread without calling
+                # edits.fork() (which would close an active native typing group).
+                rules = clqa._prepare_rules(direction, personal_entries, official)
+                reviewed_snapshot = self._controller.consistency_snapshot().reviewed(rules)
                 previous = self._consistency_scan
+                self._consistency_scan = clqa.EMPTY_CONSISTENCY_SCAN
+                self.consistency_card.reset()
+                self.layers_card.consistency_overview.setText(strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_CHECKING)
                 self._consistency_scan_revision = revision
 
                 async def _run_deferred() -> None:
                     try:
                         scan = await asyncio.to_thread(
                             clqa.scan_consistency_lqa,
-                            forked,
+                            reviewed_snapshot,
                             personal_terms=personal_entries,
                             official_terms=official,
                             previous=previous,
                         )
                     except asyncio.CancelledError:
+                        return
+                    except Exception:
+                        logging.getLogger(__name__).exception("deferred consistency LQA scan failed")
+                        if (self._closed
+                                or self._controller.consistency_revision != revision
+                                or not self.terms_page.isVisibleTo(self)):
+                            return
+                        self._apply_consistency_scan(
+                            clqa.EMPTY_CONSISTENCY_SCAN, revision, personal_entries, official,
+                            schedule_lookup=False,
+                        )
                         return
                     if (self._closed
                             or self._controller.consistency_revision != revision
@@ -3274,6 +3314,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                     _span_mapping(source_span), pulse=True
                 )
                 self.target_edit.setExtraSelections([])
+        if self._inspector_layout_pending:
+            self._recenter_editors_after_layout = True
         self.status_label.setText(strings.MANUSCRIPT_LOCATED if located else strings.MANUSCRIPT_PARTIAL_LOCATION)
 
     def _jump_to_subtitle_finding(self, finding: sf.SubtitleQaFinding) -> None:
@@ -4659,6 +4701,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._cancel_consistency_scan()
         self._consistency_scan = clqa.EMPTY_CONSISTENCY_SCAN
         self.consistency_card.reset()
+        self.layers_card.consistency_overview.setText(strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_NONE)
         self.layers_card.l1_run_button.setText(strings.MANUSCRIPT_L1_RUN.format(count=0))
         self._pending_issue_id = None
         self._restore_serial += 1

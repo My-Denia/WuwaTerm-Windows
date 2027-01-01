@@ -139,9 +139,17 @@ class TermReportMixin:
             # empty-state message can change when no findings survived.
             self._render_finding(-1)
         elif not self.terms_page.isVisibleTo(self) and (terms.places or terms.ambiguous):
-            # Keep existing rows intact while hidden; reopening diffs into them
-            # once instead of resetting and re-sorting the whole model.
-            self._term_rows_dirty = True
+            if quiet and self._payload.get("segments"):
+                # Keep segmented rows intact while hidden; reopening diffs into
+                # them incrementally instead of resetting and re-sorting all rows.
+                self._term_rows_dirty = True
+            else:
+                # Fresh document report while hidden: drop previous report's rows
+                # and project only the latest report when the inspector opens.
+                with QSignalBlocker(self.terms_page.findings), QSignalBlocker(self.terms_page.ambiguous_list):
+                    self.terms_page.findings.clear()
+                    self.terms_page.ambiguous_list.clear()
+                self._term_rows_dirty = True
         else:
             self._show_term_rows(quiet=quiet)
 
