@@ -406,19 +406,26 @@ def test_candidates_tiers_mixed_official_index_and_older_service_exact_path(qapp
 
 
 def test_stale_reply_generation_and_loading_states_never_pollute_results(qapp) -> None:
-    # 1) Language switch cancels/ignores late reply; fresh search renders cleanly.
-    started, release = asyncio.Event(), asyncio.Event()
+    # 1) Language switch ignores a late reply that survives cancellation; fresh search renders cleanly.
+    started, release, late_switch_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    view, _, client = _view(lambda _r: httpx.Response(200, json=_candidate_body("", "zh", [])), caps=BOTH_CAPS)
 
-    async def late_handler(req: httpx.Request) -> httpx.Response:
-        q = req.url.params.get("q", "")
-        lang = req.url.params.get("source_lang", "zh")
-        if q == "今汐":
+    async def late_switch_lookup(query, source_lang, limit=LOCALIZED_TERM_LIMIT, match="exact"):
+        if query == "今汐":
             started.set()
-            await release.wait()
-            return httpx.Response(200, json=_candidate_body(q, lang, [_candidate_match(zh="今汐", en="Jinhsi")], "req-old"))
-        return httpx.Response(200, json=_candidate_body(q, lang, [], "req-new"))
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                late_switch_done.set()
+                return LocalizedTermCandidatesResult(
+                    query=query,
+                    source_lang=source_lang,
+                    matches=(LocalizedTermCandidateMatch("今汐", "Jinhsi", None, None, "resonator", "exact"),),
+                    request_id="req-old",
+                )
+        return LocalizedTermCandidatesResult(query=query, source_lang=source_lang, matches=(), request_id="req-new")
 
-    view, _, client = _view(late_handler, caps=BOTH_CAPS)
+    client.lookup_localized_terms = late_switch_lookup  # type: ignore[method-assign]
 
     async def scenario_switch() -> None:
         _select_mode(view, "ja")
@@ -427,7 +434,8 @@ def test_stale_reply_generation_and_loading_states_never_pollute_results(qapp) -
         await asyncio.wait_for(started.wait(), timeout=5)
         assert view.localized_summary_host.isHidden() and view.pending_items == () and view.review_later_button.isHidden()
         _select_mode(view, "zh")
-        release.set()
+        await asyncio.wait_for(late_switch_done.wait(), timeout=5)
+        await asyncio.sleep(0.01)
         await _wait_idle(view)
         assert view.table.model().rowCount() == 0 and view.localized_summary_host.isHidden()
         view.query_edit.setText("新词")
@@ -438,26 +446,44 @@ def test_stale_reply_generation_and_loading_states_never_pollute_results(qapp) -
 
     asyncio.run(scenario_switch())
 
-    # 2) Manuscript lookup supersedes in-flight request, clears stale rows, and drops late reply.
+    # 2) Manuscript lookup supersedes in-flight request, clears stale rows, and drops late reply ignoring cancel.
     g1, g2, g3 = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    late_supersede_done = asyncio.Event()
     started_q: list[str] = []
+    v2, _, c2 = _view(lambda _r: httpx.Response(200, json=_candidate_body("", "zh", [])), caps=BOTH_CAPS)
 
-    async def seq_handler(req: httpx.Request) -> httpx.Response:
-        q = req.url.params.get("q", "")
-        lang = req.url.params.get("source_lang", "zh")
-        started_q.append(q)
-        if q == "旧词":
-            await g1.wait()
-            return httpx.Response(200, json=_candidate_body(q, lang, [_candidate_match(zh="旧官方词", en="Old Official", match_kind="exact")], "req-old"))
-        if q == "新词":
+    async def controlled_lookup(query, source_lang, limit=LOCALIZED_TERM_LIMIT, match="exact"):
+        started_q.append(query)
+        if query == "旧词":
+            try:
+                await g1.wait()
+            except asyncio.CancelledError:
+                late_supersede_done.set()
+                return LocalizedTermCandidatesResult(
+                    query=query,
+                    source_lang=source_lang,
+                    matches=(LocalizedTermCandidateMatch("旧官方词", "Old Official", None, None, "core_term", "exact"),),
+                    request_id="req-old",
+                )
+        if query == "新词":
             await g2.wait()
-            return httpx.Response(200, json=_candidate_body(q, lang, [_candidate_match(zh="新官方词", en="New Official", match_kind="exact")], "req-new"))
-        if q == "先前的词":
-            return httpx.Response(200, json=_candidate_body(q, lang, [_candidate_match(zh="先前词", en="Prior Term", match_kind="exact")], "req-prior"))
+            return LocalizedTermCandidatesResult(
+                query=query,
+                source_lang=source_lang,
+                matches=(LocalizedTermCandidateMatch("新官方词", "New Official", None, None, "core_term", "exact"),),
+                request_id="req-new",
+            )
+        if query == "先前的词":
+            return LocalizedTermCandidatesResult(
+                query=query,
+                source_lang=source_lang,
+                matches=(LocalizedTermCandidateMatch("先前词", "Prior Term", None, None, "core_term", "exact"),),
+                request_id="req-prior",
+            )
         await g3.wait()
-        return httpx.Response(200, json=_candidate_body(q, lang, [], "req-3"))
+        return LocalizedTermCandidatesResult(query=query, source_lang=source_lang, matches=(), request_id="req-3")
 
-    v2, _, c2 = _view(seq_handler, caps=BOTH_CAPS)
+    c2.lookup_localized_terms = controlled_lookup  # type: ignore[method-assign]
 
     async def scenario_supersede() -> None:
         _select_mode(v2, "zh")
@@ -473,9 +499,11 @@ def test_stale_reply_generation_and_loading_states_never_pollute_results(qapp) -
 
         ctx2 = ManuscriptLookupContext(1, None, 1, "稿件一", "en", "source", "新词", "zh")
         v2.begin_manuscript_lookup(ctx2, auto_search=True)
-        g1.set()
+        await asyncio.wait_for(late_supersede_done.wait(), timeout=5)
         await asyncio.sleep(0.01)
-        assert v2.table.model().rowCount() == 0 and v2.manuscript_context == ctx2
+        assert v2.table.model().rowCount() == 0
+        assert v2.detail_zh.text() != "旧官方词"
+        assert v2.manuscript_context == ctx2
 
         g2.set()
         await _wait_idle(v2)

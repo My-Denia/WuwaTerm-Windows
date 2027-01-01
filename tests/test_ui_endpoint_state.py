@@ -205,13 +205,21 @@ def test_changing_address_cancels_inflight_work_while_timeout_or_refusal_preserv
     monkeypatch.setattr(main_window_module, "has_token", lambda: True)
 
     async def scenario() -> None:
+        started_translate = asyncio.Event()
         started_terms = asyncio.Event()
         started_status = asyncio.Event()
         cancelled: list[str] = []
 
         async def slow_handler(request: httpx.Request) -> httpx.Response:
             path = request.url.path
-            if path.endswith("/v1/terms"):
+            if path.endswith("/v1/capabilities"):
+                return httpx.Response(
+                    200,
+                    json={"api_version": "v1", "capabilities": ["document-translation-v1"], "request_id": "cap"},
+                )
+            if path.endswith("/v1/documents/translations"):
+                started_translate.set()
+            elif path.endswith("/v1/terms"):
                 started_terms.set()
             elif path.endswith("/v1/meta"):
                 started_status.set()
@@ -232,34 +240,42 @@ def test_changing_address_cancels_inflight_work_while_timeout_or_refusal_preserv
         for view in (window.manuscript_view, window.terms_view, window.status_view):
             view.set_api_client(slow_client)
 
-        window.manuscript_view.target_edit.insertPlainText("Jinhsi")
-        window.status_view.service_version_value.setText("0.2.1")
-        window.status_view.term_count_value.setText("1234")
+        window.manuscript_view.source_edit.insertPlainText("今汐")
+        window.manuscript_view.translate_button.click()
         window.terms_view.query_edit.setText("今汐")
         window.terms_view.search_button.click()
         window.status_view.refresh_button.click()
-        await asyncio.wait_for(asyncio.gather(started_terms.wait(), started_status.wait()), timeout=5)
+        await asyncio.wait_for(
+            asyncio.gather(started_translate.wait(), started_terms.wait(), started_status.wait()),
+            timeout=5,
+        )
+        window.manuscript_view.target_edit.insertPlainText("Jinhsi")
+        window.status_view.service_version_value.setText("0.2.1")
+        window.status_view.term_count_value.setText("1234")
 
-        # Same address with new timeout does NOT cancel in-flight work.
+        # Same address with new timeout does NOT cancel in-flight translation/terms/status work.
         _apply_via_settings(window, monkeypatch, ClientConfig(base_url=CONFIGURED, request_timeout_seconds=42.0))
         await asyncio.sleep(0)
         assert cancelled == []
         assert window.manuscript_view.target_edit.raw_text() == "Jinhsi"
         assert window.config.request_timeout_seconds == 42.0
 
-        # Refused address does NOT cancel in-flight work.
+        # Refused address does NOT cancel in-flight translation/terms/status work.
         _apply_via_settings(window, monkeypatch, ClientConfig(base_url="http://198.51.100.7:8787"))
         await asyncio.sleep(0)
         assert cancelled == []
         assert window.global_banner.message_text == strings.ERROR_MSG_INSECURE_ENDPOINT
 
-        # Real address change cancels in-flight work and clears stale answers.
+        # Real address change cancels all three in-flight requests and clears stale answers.
         _apply_via_settings(window, monkeypatch, ClientConfig(base_url="https://other.example.invalid"))
         await asyncio.sleep(0)
-        assert sorted(cancelled) == ["/wuwaterm-api/v1/meta", "/wuwaterm-api/v1/terms"]
+        assert sorted(cancelled) == [
+            "/wuwaterm-api/v1/documents/translations",
+            "/wuwaterm-api/v1/meta",
+            "/wuwaterm-api/v1/terms",
+        ]
         assert window.manuscript_view.target_edit.raw_text() == "Jinhsi"
         assert window.manuscript_view.status_label.text() == strings.MANUSCRIPT_ENDPOINT_CHANGED
-        assert window.terms_view.table.model().rowCount() == 0
         assert window.status_view.status_label.text() == ""
         assert "0.2.1" not in window.status_view.service_version_value.text()
         assert "1234" not in window.status_view.term_count_value.text()
@@ -267,6 +283,40 @@ def test_changing_address_cancels_inflight_work_while_timeout_or_refusal_preserv
         assert window.endpoint_chip.accessibleName() == endpoint_status_text("https://other.example.invalid")
         assert window.global_banner.message_text == strings.ENDPOINT_CHANGED_BANNER
         await slow_client.aclose()
+
+        # Pre-populate a non-empty terms result and confirm an address change actually clears it.
+        async def terms_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "query": "今汐",
+                    "request_id": "req-old",
+                    "matches": [
+                        {"zh": f"今汐{i}", "en": f"Jinhsi{i}", "category": "resonator", "score": 1.0, "reason": "exact"}
+                        for i in range(4)
+                    ],
+                },
+            )
+
+        terms_client = ApiClient(
+            "https://other.example.invalid",
+            token_provider=lambda: "wtd1.device.secret",
+            _test_transport=httpx.MockTransport(terms_handler),
+        )
+        window.api_client = terms_client
+        window.terms_view.set_api_client(terms_client)
+        window.terms_view.query_edit.setText("今汐")
+        window.terms_view.search_button.click()
+        for _ in range(100):
+            await asyncio.sleep(0)
+            if window.terms_view.table.model().rowCount() == 4:
+                break
+        assert window.terms_view.table.model().rowCount() == 4
+
+        _apply_via_settings(window, monkeypatch, ClientConfig(base_url="https://third.example.invalid"))
+        await asyncio.sleep(0)
+        assert window.terms_view.table.model().rowCount() == 0
+        await terms_client.aclose()
 
     asyncio.run(scenario())
 

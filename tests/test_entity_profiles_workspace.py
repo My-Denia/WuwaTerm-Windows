@@ -15,6 +15,7 @@ from wuwaterm_client.recovery import load_recovery
 from wuwaterm_client.services.workspace_io import build_prose_export, has_recovery_content
 from wuwaterm_client.ui.entity_profiles_dialog import EntityProfilesDialog
 from wuwaterm_client.ui.manuscript_view import ManuscriptView
+from wuwaterm_client.ui.structured_columns_dialog import StructuredColumnsDialog
 
 PROFILE = {"name": "今汐", "rendering": "Jinhsi", "pronoun": "she", "address": ""}
 
@@ -151,9 +152,43 @@ def test_recovery_snapshot_and_structured_switch_preserve_profile_work(qapp, tmp
         assert state.status == "valid" and state.payload is not None
         assert state.payload["entity_profiles"] == [dict(PROFILE)]
 
-        # Structured switch treats profile-only edits as unsaved work requiring confirmation.
-        monkeypatch.setattr(QMessageBox, "exec", lambda _box: QMessageBox.StandardButton.Cancel)
-        assert not view.confirm_discard()
+        # Structured CSV column switch treats profile-only edits as work requiring confirmation.
+        csv_path = tmp_path / "table.csv"
+        csv_path.write_text("id,zh,en\n1,今汐,Jinhsi\n", encoding="utf-8", newline="\n")
+        csv_view = ManuscriptView(ApiClient(None))
+        try:
+            assert csv_view.import_files([str(csv_path)])
+            initial_source = csv_view.source_edit.raw_text()
+            initial_target = csv_view.target_edit.raw_text()
+            _accept_with(monkeypatch, PROFILE)
+            csv_view.edit_entity_profiles()
+
+            def pick_other_columns(dialog: StructuredColumnsDialog) -> int:
+                new_pair = (0, 2) if dialog.selection() != (0, 2) else (1, 0)
+                dialog.source_combo.setCurrentIndex(dialog.source_combo.findData(new_pair[0]))
+                dialog.target_combo.setCurrentIndex(dialog.target_combo.findData(new_pair[1]))
+                dialog.accept()
+                return dialog.result()
+
+            prompts: list[str] = []
+
+            def cancel_prompt(box: QMessageBox) -> int:
+                prompts.append(box.windowTitle())
+                return int(QMessageBox.StandardButton.Cancel)
+
+            monkeypatch.setattr(StructuredColumnsDialog, "exec", pick_other_columns)
+            monkeypatch.setattr(QMessageBox, "exec", cancel_prompt)
+            assert not csv_view.choose_structured_columns()
+            assert prompts == [strings.STRUCTURED_COLUMNS_CONFIRM_TITLE]
+            assert (csv_view.source_edit.raw_text(), csv_view.target_edit.raw_text()) == (
+                initial_source,
+                initial_target,
+            )
+            assert _saved_copy(csv_view, tmp_path / "kept-csv.wuwaterm", monkeypatch)["entity_profiles"] == [
+                dict(PROFILE)
+            ]
+        finally:
+            csv_view.close()
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()

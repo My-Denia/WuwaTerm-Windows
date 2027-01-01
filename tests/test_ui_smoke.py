@@ -247,34 +247,11 @@ def test_cancelling_translation_and_deduplicating_status_refresh(qapp) -> None:
 
 def test_every_area_offers_token_action_and_unconfigured_buttons_enable_on_config(qapp, tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setattr(main_window_module, "has_token", lambda: True)
     window = MainWindow(config=ClientConfig(mode="remote"))
     assert callable(window.enter_token)
 
-    class _CancelledDialog:
-        def __init__(self, parent=None) -> None:
-            pass
-
-        def exec(self) -> int:
-            return int(QDialog.DialogCode.Rejected)
-
-        def token(self) -> str:  # pragma: no cover
-            return ""
-
-    monkeypatch.setattr(main_window_module, "TokenDialog", _CancelledDialog)
-    window.enter_token()
-
-    # Unauthorized error in manuscript view wires the banner's token action directly to enter_token.
-    token_calls: list[bool] = []
-    monkeypatch.setattr(window, "enter_token", lambda: token_calls.append(True))
-    window.manuscript_view.show_translation_error(
-        wuwaterm_client.errors.ClientError(wuwaterm_client.errors.ERROR_UNAUTHORIZED)
-    )
-    action_buttons = [
-        b for b in window.manuscript_view.llm_hint_banner.findChildren(QPushButton)
-        if b.text() == strings.ACTION_ENTER_TOKEN
-    ]
-    assert action_buttons
-
+    # Unconfigured remote mode disables all three area submit buttons until an address is saved.
     window.manuscript_view.source_edit.insertPlainText("今汐")
     assert window.manuscript_view.translate_button.isEnabled() is False
     assert window.terms_view.search_button.isEnabled() is False
@@ -286,6 +263,82 @@ def test_every_area_offers_token_action_and_unconfigured_buttons_enable_on_confi
     )
     window.settings_button.click()
     assert window.manuscript_view.translate_button.isEnabled() is True
+    assert window.terms_view.search_button.isEnabled() is True
+    assert window.status_view.refresh_button.isEnabled() is True
+
+    # Spy on TokenDialog: every area's unauthorized banner button must open TokenDialog.
+    dialog_opens: list[bool] = []
+
+    class _SpyTokenDialog:
+        def __init__(self, parent=None) -> None:
+            pass
+
+        def exec(self) -> int:
+            dialog_opens.append(True)
+            return int(QDialog.DialogCode.Rejected)
+
+        def token(self) -> str:  # pragma: no cover
+            return ""
+
+    monkeypatch.setattr(main_window_module, "TokenDialog", _SpyTokenDialog)
+
+    async def unauthorized_scenario() -> None:
+        async def unauthorized(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                401,
+                json={"error": {"code": "unauthorized", "message": "bad token"}, "request_id": "req-401"},
+            )
+
+        client = ApiClient(
+            "https://example.invalid/api",
+            token_provider=lambda: "wtd1.device.secret",
+            _test_transport=httpx.MockTransport(unauthorized),
+        )
+        window.api_client = client
+        for view in (window.manuscript_view, window.terms_view, window.status_view):
+            view.set_api_client(client)
+
+        def token_buttons(container: QtWidgets.QWidget) -> list[QPushButton]:
+            return [b for b in container.findChildren(QPushButton) if b.text() == strings.ACTION_ENTER_TOKEN]
+
+        try:
+            # 1) Manuscript page unauthorized error -> banner token action opens TokenDialog.
+            window.manuscript_view.translate_button.click()
+            for _ in range(100):
+                await asyncio.sleep(0)
+                if token_buttons(window.manuscript_view.llm_hint_banner):
+                    break
+            manuscript_buttons = token_buttons(window.manuscript_view.llm_hint_banner)
+            assert manuscript_buttons
+            manuscript_buttons[0].click()
+            assert len(dialog_opens) == 1
+
+            # 2) Terms page unauthorized error -> banner token action opens TokenDialog.
+            window.terms_view.query_edit.setText("今汐")
+            window.terms_view.search_button.click()
+            for _ in range(100):
+                await asyncio.sleep(0)
+                if token_buttons(window.terms_view.banner):
+                    break
+            terms_buttons = token_buttons(window.terms_view.banner)
+            assert terms_buttons
+            terms_buttons[0].click()
+            assert len(dialog_opens) == 2
+
+            # 3) Status page unauthorized error -> banner token action opens TokenDialog.
+            window.status_view.refresh_button.click()
+            for _ in range(100):
+                await asyncio.sleep(0)
+                if token_buttons(window.status_view):
+                    break
+            status_buttons = token_buttons(window.status_view)
+            assert status_buttons
+            status_buttons[0].click()
+            assert len(dialog_opens) == 3
+        finally:
+            await client.aclose()
+
+    asyncio.run(unauthorized_scenario())
 
 
 def test_ctrl_k_window_minimum_and_about_dialog(qapp, tmp_path, monkeypatch) -> None:
