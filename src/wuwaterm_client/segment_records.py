@@ -172,15 +172,27 @@ class _Records(Sequence):
     session. Repeated typing at the same boundary just changes its delta.
     """
 
-    def __init__(self, previous, batches):
+    def __init__(self, previous, batches, changed=()):
         self.rows = list(previous.rows if isinstance(previous, _Records) else previous)
         self.shifts = previous.shifts.copy() if isinstance(previous, _Records) else {}
         for side, edits in batches.items():
             deltas = self.shifts[side][0].copy() if side in self.shifts else Counter()
+            # Empty windows can share the following core's start. Only the
+            # native owner and windows after it can move. The owner itself
+            # receives its exact new coordinates in update_windows.
+            active = changed
+            if len(changed) > 1:
+                # Shifts preserve widths. A previously empty side has only
+                # native anchors, with the last one owning a shared start.
+                active = [i for i in changed if self.rows[i][side + "_start"] < self.rows[i][side + "_end"]] or changed
             for a, b, n in edits:
-                if a + n != b:
-                    first = bisect.bisect_left(previous, b, key=lambda row: row[side + "_start"])
-                    deltas[first] += a + n - b
+                if a + n == b or not active:
+                    continue
+                owner = active[0]
+                if len(active) > 1:
+                    pos = bisect.bisect_right(active, a, key=lambda i: previous[i][side + "_start"])
+                    owner = active[max(0, pos - 1)]
+                deltas[owner + 1] += a + n - b
             cuts = sorted(deltas)
             self.shifts[side] = deltas, cuts, list(accumulate(map(deltas.get, cuts), initial=0))
 
@@ -866,7 +878,7 @@ def rebuild(payload, pairs, basis=None, *, check_limits=True, version=SEGMENTATI
 def update_windows(parts, windows, review, batches):
     """Refresh the native cores and fingerprints of changed windows only."""
     changed = review["changed_windows"]
-    records, moved = _Records(parts.segments, batches), []
+    records, moved = _Records(parts.segments, batches, changed), []
     for i in changed:
         pair, = windows[i:i + 1]
         hashes, = windows.doc.native.review_hashes(i, i + 1)
@@ -1203,13 +1215,10 @@ def parts_for_file(parts: Parts) -> tuple[Parts, bool]:
     said = [r for r in written if worth(r)]
     left_out = len(said) > MAX_SEGMENTS
     said.sort(key=worth, reverse=True)
-    kept_ids = {id(r) for r in said[:MAX_SEGMENTS]}
-    kept = [r for r in written if id(r) in kept_ids]
-    moved = [
-        _history_entry(choice, r["source_hash"])
-        for r in written if id(r) not in kept_ids
-        for choice in r["choices"]
-    ]
+    kept = sorted(said[:MAX_SEGMENTS], key=lambda r: r["index"])
+    # Omitted choices all have the same priority, so stable sorting kept
+    # their original order even when the records were projected lazily.
+    moved = [_history_entry(choice, r["source_hash"]) for r in said[MAX_SEGMENTS:] for choice in r["choices"]]
     history = [*parts.history, *moved] if moved else parts.history
     at = next((i for i, r in enumerate(kept) if r["index"] == current), None)
     completed = [i for i, r in enumerate(kept) if r["status"] != "pending" and r["index"] in finished]

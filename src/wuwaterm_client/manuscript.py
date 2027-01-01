@@ -23,7 +23,7 @@ import json
 import math
 import re
 from bisect import bisect_right
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from .file_io import atomic_write_bytes
 from typing import Any, NotRequired, TypedDict
@@ -740,9 +740,9 @@ def sanitize_duplicate_choices(payload: Mapping[str, Any]) -> tuple[dict[str, An
         kept_decisions.reverse()
         cleaned["semantic_decisions"] = kept_decisions
     segments = cleaned.get("segments")
-    if isinstance(segments, list):
+    if isinstance(segments, Sequence) and not isinstance(segments, (str, bytes)):
         cleaned["segments"] = list(segments)
-        for index, record in enumerate(segments):
+        for index, record in enumerate(cleaned["segments"]):
             if not isinstance(record, dict):
                 continue
             seg_choices = record.get("choices")

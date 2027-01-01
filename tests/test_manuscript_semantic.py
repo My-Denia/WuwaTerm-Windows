@@ -299,8 +299,10 @@ def test_long_manuscript_without_semantic_shows_neutral_segment_progress(qapp, m
     async def scenario():
         server = Server(capabilities=("translation-context-v1",))
         view = make_view(server, source, target)
+        assert view.precedents_check.isHidden()
         view._start_review()
         await settle(view)
+        assert not view.precedents_check.isHidden()
         assert "/v1/semantic-reviews" not in server.paths()
         done, total, _ = view._progress()
         assert done == total >= 2
