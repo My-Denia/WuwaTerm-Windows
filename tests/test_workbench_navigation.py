@@ -87,6 +87,11 @@ def test_reading_follows_the_selected_occurrence_across_a_reorder_without_a_revi
         view.target_edit.scroll_to_raw_offset(TARGET.index(TARGET_PARAGRAPHS[2]))
         QApplication.processEvents()
         assert view.source_edit.raw_offset_at_top() == SOURCE.index(SOURCE_PARAGRAPHS[5])
+        view.target_edit.setFocus()
+        view.target_edit.set_raw_cursor_offset(0)
+        for step, index in ((1, 2), (1, 5), (-1, 2)):
+            view._jump_segment(step)
+            assert _caret(view.target_edit) == TARGET.index(TARGET_PARAGRAPHS[index])
         assert view._controller.edits.cached_pairs() is None
         assert not view._payload.get("segments")
     finally:
@@ -551,6 +556,8 @@ def test_every_row_carries_one_of_the_five_states_and_a_saved_result_is_never_ve
                    for i in range(view.segments_page.segment_list.count()))
         report = _term_report(SOURCE, TARGET, ["verified_constraint", "confirmed_conflict"])
         view._show_term_report(report, state="saved")
+        assert not view.terms_page.findings.source_model.rowCount()
+        view.terms_track_button.click()
         states = [view.terms_page.findings.model().index(i, 0).data(review_states.STATE_ROLE) for i in range(2)]
         assert states == [review_states.STALE, review_states.STALE]
         assert not view.terms_page.findings.model().index(0, 0).data(Qt.ItemDataRole.DecorationRole).isNull()
@@ -744,3 +751,40 @@ def test_a_line_break_and_a_command_are_steps_of_their_own_inside_a_typing_run()
     controller.undo()
     assert controller.edits.payload["source"] == "abcd\ne" and controller.edits.payload["target"] == "译"
     assert de.HISTORY_LIMIT == 50
+
+
+def test_first_jump_uses_units_without_opening_review_windows(qapp, monkeypatch):
+    from wuwaterm_client.document.ownership import ManuscriptSession
+
+    view = ManuscriptView(ApiClient(None))
+    try:
+        view.set_inspector_visible(False)
+        source = "\r\n".join(["甲🌙" * 21] * 3200)
+        view._replace_document({**empty_workfile(), "source": source, "direction": "en"})
+        view.show()
+        view.source_edit.setFocus()
+        qapp.processEvents()
+        edits = view._controller.edits
+        assert edits.ownership.info["count"] == 3200 and edits.cached_pairs() is None
+
+        def unexpected(*args):
+            pytest.fail("ordinary navigation opened the review table")
+
+        monkeypatch.setattr(ManuscriptSession, "review_slice", unexpected)
+        view._jump_segment(1)
+        assert _caret(view.source_edit) == 44
+        view.source_edit.set_raw_cursor_offset(46)
+        view._jump_segment(-1)
+        assert _caret(view.source_edit) == 44
+        view._jump_segment(-1)
+        view._jump_segment(-1)
+        assert _caret(view.source_edit) == 0
+        assert view.status_label.text() == strings.MANUSCRIPT_SEGMENT_FIRST
+        view.source_edit.set_raw_cursor_offset(len(source))
+        view._jump_segment(1)
+        assert _caret(view.source_edit) == len(source)
+        assert view.status_label.text() == strings.MANUSCRIPT_SEGMENT_LAST
+        assert edits.cached_pairs() is None
+        assert "review" not in edits.ownership.native.fork().edit_text("source", 1, 1, "字")
+    finally:
+        view.close()

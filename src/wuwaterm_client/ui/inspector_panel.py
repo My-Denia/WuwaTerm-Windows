@@ -105,7 +105,7 @@ class InspectorPanelMixin:
         details.addWidget(self.layers_card)
         self.terms_page.layout().addWidget(self.consistency_card)
         self.terms_track_button.toggled.connect(self.layers_card.consistency_overview.setVisible)
-        self.terms_track_button.toggled.connect(self._refresh_consistency_lqa)
+        self.terms_track_button.toggled.connect(self._flush_terms)
         details.addWidget(self.subtitle_qa_card)
         self.details_button = _ElidingButton(strings.MANUSCRIPT_DETAILS, inspector_body)
         self.details_button.setObjectName("commandButton")

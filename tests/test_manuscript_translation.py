@@ -21,7 +21,7 @@ from wuwaterm_client.document.ownership import plan
 from wuwaterm_client.manuscript import empty_workfile
 from wuwaterm_client.recovery import load_recovery
 from wuwaterm_client.segmentation import SEGMENT_LIMIT
-from segment_fixture import segment_text
+from segment_fixture import alignment_rows, segment_text
 from wuwaterm_client.ui.pairing import PairingDialog
 from wuwaterm_client.ui.editor_widget import scroll_to_position
 from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS, ManuscriptView
@@ -183,6 +183,8 @@ def test_whole_retranslation_is_atomic_even_on_late_failure_and_retry(qapp):
         assert len(store.history.undo) == 1
         view._undo_replace()
         assert store.ownership is before and view.target_edit.raw_text() == old
+        view._redo_edit()
+        assert store.ownership.target == view.target_edit.raw_text() == written(4)
         view.close()
     asyncio.run(scenario())
 
@@ -298,7 +300,10 @@ def test_pausing_during_piece_three_keeps_pieces_one_and_two_and_continue_resume
         assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATING.format(index=3, total=4)
         assert view.cancel_button.text() == strings.MANUSCRIPT_REVIEW_PAUSE and not view.cancel_button.isHidden()
         view.cancel_button.click()
-        # Written at once, not when the cancelled request unwinds.
+        # The cancelled task has not unwound yet. Its group must already be closed.
+        session = view._controller.edits.ownership.native
+        session.begin_group()
+        session.end_group()
         assert view._payload["target"] == written(2)
         assert view._translate_state == "paused"
         assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_PAUSED.format(done=2, total=4)
@@ -314,6 +319,57 @@ def test_pausing_during_piece_three_keeps_pieces_one_and_two_and_continue_resume
         assert len(transport.sent) == 5
         assert [b["text"] for b in transport.sent] == CORES[:3] + CORES[2:]
         assert view._payload["target"] == reference
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("delay", "attempts"), [(0.001, 4), (0.04, 2)])
+def test_stalled_rate_limit_pauses_then_resumes_only_missing_units(qapp, monkeypatch, delay, attempts):
+    from wuwaterm_client import api
+
+    # Keep the real SSE parser, retry loop and controller. Scale the time budget
+    # down so both the count and the cumulative deadline can be exercised.
+    monkeypatch.setattr(api, "_MAX_RATE_WAIT", 0.06)
+    source = "甲" * 1000 + "\n\n" + "乙" * 1000
+    pieces = segment_text(source)
+    requests = []
+
+    def respond(request):
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"api_version": "v1", "capabilities": ["document-translation-v1"],
+                                             "request_id": "caps"})
+        requests.append(json.loads(request.content))
+        number = len(requests)
+        assert number <= attempts + 3
+        stream = ds.begin(2 if number <= 2 else 1)
+        if number in (2, attempts + 3):
+            piece = pieces[0 if number == 2 else 1]
+            unit = {k: getattr(piece, k) for k in ("start", "end", "core_start", "core_end")}
+            stream += ds.frame("unit", **unit)
+            stream += ds.frame("segment", **unit, text="A" if number == 2 else "B", kind="llm", dictionary_miss=False)
+        if number == attempts + 3:
+            stream += ds.complete(1)
+        else:
+            stream += ds.frame("complete", status="partial", reason="rate_limited",
+                               retry_after=delay, usage={"model_calls": int(number == 2)})
+        return httpx.Response(200, content=stream)
+
+    async def scenario():
+        view = make_view(respond, source)
+        try:
+            view._translate()
+            await settle(view)
+            assert view._translate_state == "paused" and len(requests) == attempts + 2
+            assert view._payload["target"].strip() == "A"
+            assert requests[2]["done"] and all(r["done"] == requests[2]["done"] for r in requests[2:])
+            assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_CONTINUE
+            view.translate_button.click()
+            await settle(view)
+            assert requests[-1]["done"] == requests[2]["done"]
+            assert view._payload["target"].split() == ["A", "B"]
+        finally:
+            await view._api_client.aclose()
+            view.close()
+
     asyncio.run(scenario())
 
 
@@ -691,9 +747,9 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
             t2 = f"[{p2}]"
             t3 = f"[{p3}]"
             assert view._payload["target"] == f"{target}\n\n{t2}\n\n{t3}"
-            assert len(view._controller.edits.ownership.query("legacy")) == 3
-            assert view._controller.edits.ownership.query("legacy")[1]["target"]["text"] == t2
-            assert view._controller.edits.ownership.query("legacy")[2]["target"]["text"] == t3
+            assert len(alignment_rows(view._controller.edits.ownership)) == 3
+            assert alignment_rows(view._controller.edits.ownership)[1]["target"]["text"] == t2
+            assert alignment_rows(view._controller.edits.ownership)[2]["target"]["text"] == t3
             # Immediate recovery snapshot written on dirty translation.
             view._drafts.wait()
             assert load_recovery(rec_path).status == "valid"
@@ -712,12 +768,12 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
             assert len(consent) == 1
             t1 = f"[{p1}]"
             assert view._payload["target"] == f"{t1}\n\n{t2}\n\n{t3}"
-            assert view._controller.edits.ownership.query("legacy")[0]["target"]["text"] == t1
-            assert view._controller.edits.ownership.query("legacy")[1]["target"]["text"] == t2
+            assert alignment_rows(view._controller.edits.ownership)[0]["target"]["text"] == t1
+            assert alignment_rows(view._controller.edits.ownership)[1]["target"]["text"] == t2
             view._undo_replace()
             assert view._payload["target"] == f"{target}\n\n{t2}\n\n{t3}"
-            assert view._controller.edits.ownership.query("legacy")[0]["target"]["text"] == target
-            assert view._controller.edits.ownership.query("legacy")[1]["target"]["text"] == t2
+            assert alignment_rows(view._controller.edits.ownership)[0]["target"]["text"] == target
+            assert alignment_rows(view._controller.edits.ownership)[1]["target"]["text"] == t2
         finally:
             view.close()
 
@@ -810,10 +866,10 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
             rep_view._replace_one()
             t_a_new = "Jinhsi." + "x" * 980
             assert rep_view._payload["target"] == f"{t_a_new}\n\n{t_b}"
-            assert rep_view._controller.edits.ownership.query("legacy")[0]["target"]["text"] == t_a_new
-            assert rep_view._controller.edits.ownership.query("legacy")[1]["target"]["text"] == t_b
+            assert alignment_rows(rep_view._controller.edits.ownership)[0]["target"]["text"] == t_a_new
+            assert alignment_rows(rep_view._controller.edits.ownership)[1]["target"]["text"] == t_b
             rep_view._undo_replace()
-            assert rep_view._controller.edits.ownership.query("legacy")[0]["target"]["text"] == t_a
+            assert alignment_rows(rep_view._controller.edits.ownership)[0]["target"]["text"] == t_a
 
             # _save_recovery_snapshot never raises WorkfileError (even with invalid choices).
             rep_view._payload["choices"] = [{"source": "bad"}]  # type: ignore[list-item]

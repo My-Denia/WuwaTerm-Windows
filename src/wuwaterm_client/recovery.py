@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import sys
 import threading
 import time
@@ -35,6 +36,7 @@ from uuid import uuid4
 from wuwaterm_client import config, gc_pause, manuscript
 from wuwaterm_client.file_io import atomic_write_bytes, atomic_writer
 
+_LOG = logging.getLogger(__name__)
 RECOVERY_FORMAT = "wuwaterm-recovery-v1"
 RECOVERY_DIR_NAME = "recovery"
 LEGACY_DRAFT_NAME = "draft.json"
@@ -100,14 +102,20 @@ def _lock_of(path: Path) -> Any:
     return lock
 
 
-def claim_draft(path: Path) -> Any:
+def claim_draft(path: Path, *, writing: bool = False) -> Any:
     """Hold the draft at ``path``: its lock, or None while a live window holds
     it. Unlocking, or the process ending, lets it go."""
-    with contextlib.suppress(OSError):
+    try:
         path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        if writing:
+            raise
+        return None
     lock = _lock_of(path)
     if lock.tryLock(0):
         return lock
+    if writing and lock.error() == lock.LockError.PermissionError:
+        raise PermissionError("Cannot create draft lock")
     # Left by a window that is gone although its process id is in use again, or
     # the computer has been renamed since. A live holder's lock cannot be removed.
     if lock.removeStaleLockFile() and lock.tryLock(0):
@@ -382,54 +390,64 @@ def load_recovery(path: Path) -> RecoveryState:
 
 
 _WRITER = futures.ThreadPoolExecutor(1, "recovery-draft")
-# A write to try again, which the person should hear of at once.
+_DRAIN_SECONDS = 0.5
 REFUSED = "refused"
 
 
 def _write_quietly(write: Callable[[], None]) -> bool | str | None:
-    """True on disk, False or `REFUSED` for a retry, None if these contents cannot fit."""
+    """Only ordinary I/O errors can improve on a timer."""
     with gc_pause.paused():
         try:
             write()
             return True
         except manuscript.WorkfileError as exc:
-            if exc.code == "workfile_too_large":
-                return None
-        except PermissionError:
+            return None if exc.code == "workfile_too_large" else REFUSED
+        except (PermissionError, ValueError, TypeError, OverflowError, RecursionError):
             return REFUSED
         except OSError:
-            pass
+            return False
         except Exception:
             sys.excepthook(*sys.exc_info())
-    return False
+            return REFUSED
 
 
 class DraftWriter:
-    """Writes drafts off the caller's thread: one at a time, and of those not
-    yet started only the latest. Quitting waits for the write under way."""
+    """One submitted snapshot per window. New edits stay on the UI thread."""
 
     def __init__(self) -> None:
-        self._queued: list[futures.Future] = []
+        self._job: futures.Future | None = None
 
     def submit(self, write: Callable[[], None]) -> futures.Future[bool | str | None]:
-        self._drop_waiting()
-        job = _WRITER.submit(_write_quietly, write)
-        self._queued.append(job)
-        return job
+        assert self._job is None or self._job.done()
+        self._job = _WRITER.submit(_write_quietly, write)
+        return self._job
 
     def wait(self) -> bool:
-        """Until every draft still to be written is on disk; whether the last got there."""
-        futures.wait(self._queued)
-        return bool(self._queued) and self._queued[-1].result() is True
+        """Keep the legacy draft if its new copy is slow or failed."""
+        try:
+            return self._job is not None and self._job.result(timeout=5) is True
+        except TimeoutError:
+            _LOG.warning("Recovery draft copy still pending")
+            return False
 
-    def cancel(self) -> None:
-        """Drop what has not started and wait for what has, so that a draft
-        removed after this stays removed."""
-        self._drop_waiting()
-        self.wait()
+    def retire(self, path: Path, lock: Any) -> Path:
+        """Retain the lock through cleanup. A slow write keeps its own file."""
+        def discard(_job):
+            try:
+                remove_draft(path)
+            finally:
+                release_lock(lock)
 
-    def _drop_waiting(self) -> None:
-        self._queued = [item for item in self._queued if not item.cancel() and not item.done()]
+        job, self._job = self._job, None
+        if job is not None and not job.cancel():
+            try:
+                job.result(timeout=_DRAIN_SECONDS)
+            except TimeoutError:
+                _LOG.warning("Recovery write still pending, deferring draft cleanup")
+                job.add_done_callback(discard)
+                return path.with_name(f"draft-{uuid4().hex[:12]}.json")
+        discard(job)
+        return path
 
 
 def clear_recovery(path: Path) -> None:

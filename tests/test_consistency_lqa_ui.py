@@ -104,6 +104,11 @@ def test_grouped_speaker_jump_does_not_land_on_an_earlier_mention(qapp):
             landed.append((view.source_edit.raw_selection(), view.target_edit.raw_selection()))
         assert sorted(landed) == [((9, 10), (16, 21)), ((16, 17), (30, 34))]
         assert view.target_edit.raw_text() == target
+        card = view.consistency_card
+        assert card._snapshot and card._issues_layout.count()
+        assert view.new_document()
+        assert card._snapshot is card._render_key is None
+        assert not card._issues_layout.count()
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
@@ -314,6 +319,7 @@ def test_terms_view_lookup_matches_feed_official_hints_and_clear_on_doc_switch(q
         win.terms_view.official_matches_updated.emit(
             (TermMatch(zh="共鸣回路", en="Forte Circuit", category="core_term", score=1.0, reason="exact"),)
         )
+        win.manuscript_view._open_inspector(win.manuscript_view.reference_scroll)
         assert "Forte Circuit" in "\n".join(win.manuscript_view.my_terms.hit_texts())
 
         payload2 = empty_workfile()
@@ -548,6 +554,8 @@ def test_coexisting_variant_and_personal_rule_share_collision_gate_across_checki
             # 1. checking state: BOTH variant unify and personal glossary buttons disabled; direct calls blocked.
             client.gate = asyncio.Event()
             view._replace_document(payload, None, _paired(payload))
+            assert view.provenance._official_collision_task is None
+            view.set_inspector_visible(True)
             in_flight = view.provenance._official_collision_task
             assert in_flight is not None
             await asyncio.sleep(0)

@@ -350,6 +350,8 @@ def test_the_workbench_lists_the_terms_found_in_the_source_text_for_the_current_
     panel = view.my_terms
     assert panel.title_label.text() == strings.TERMBASE_TITLE
     install(view, "今汐是主C，今汐强。", "", "en")
+    assert panel.hit_texts() == []
+    view._open_inspector(view.reference_scroll)
     assert [m.entry["id"] for m in panel.matches.matches] == ["tb-002", "tb-001"]
     shown = panel.hit_texts()
     assert shown[0].startswith("今汐 → Jinhsi") and strings.TERMBASE_KIND_DO_NOT_TRANSLATE in shown[0]
@@ -375,6 +377,7 @@ def test_target_edit_keeps_source_hits_but_refreshes_consistency(qapp, store, mo
     view = make_view(seeded(store))
     view.set_inspector_visible(True)
     install(view, "今汐是主C。", "Jinhsi.", "en")
+    view._open_inspector(view.reference_scroll)
     hits = view.my_terms.findChildren(QFrame, "termbaseHit")
     assert len(hits) == 2
     monkeypatch.setattr(tb, "match_termbase", lambda *_: pytest.fail("rematched unchanged source"))
@@ -384,6 +387,7 @@ def test_target_edit_keeps_source_hits_but_refreshes_consistency(qapp, store, mo
     edits = view._controller.edits
     assert edits.record_alignment(edits.ownership, "confirm")
     view._refresh_derived()
+    view._open_inspector(view.inspector_scroll)
     assert view.my_terms.findChildren(QFrame, "termbaseHit") == hits
     assert view._consistency_scan.snapshot.document.target == "A different name."
 
@@ -391,6 +395,7 @@ def test_target_edit_keeps_source_hits_but_refreshes_consistency(qapp, store, mo
 def test_typing_in_the_source_updates_the_hits_after_a_pause(qapp, store) -> None:
     view = make_view(seeded(store))
     install(view, "", "", "zh")
+    view._open_inspector(view.reference_scroll)
     assert panel_text(view) == strings.TERMBASE_HITS_NONE
     view.source_edit.setFocus()
     QTest.keyClicks(view.source_edit, "Open the burst window")
@@ -707,7 +712,7 @@ def test_tm_confirmation_offers_one_click_termbase_promotion_and_writes_on_click
             ("黑海岸", "Black Shores", "preferred_term")]
         assert view.status_label.text() == strings.TM_PROMOTE_DONE_ADD.format(
             source="黑海岸", target="Black Shores")
-        view._refresh_my_terms()
+        view._open_inspector(view.reference_scroll)
         assert any("黑海岸 → Black Shores" in text for text in view.my_terms.hit_texts())
 
         # Confirming the same text again offers nothing: it is the new baseline.

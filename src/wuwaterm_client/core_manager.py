@@ -15,8 +15,8 @@ mode already uses. This module owns that process and nothing else:
 * the ``/v1/local/*`` control surface (dictionary status, LLM configuration,
   data update/import, shutdown) as methods on this manager, which owns the
   process they describe;
-* stopping it - gracefully first, always within a bound, never leaving an
-  orphan.
+* stopping it gracefully first, with bounded waits and diagnostics if the
+  operating system has yet to reap a killed child.
 
 Three rules shape the design:
 
@@ -45,6 +45,7 @@ import asyncio
 import contextlib
 import importlib.util
 import json
+import logging
 import os
 import secrets
 import subprocess
@@ -57,6 +58,8 @@ from typing import Any
 from .api import SUPPORTED_API_VERSIONS, ApiClient, core_version_too_old
 from .config import app_data_dir
 from .errors import ERROR_CANCELLED, ERROR_RATE_LIMITED, ERROR_UNKNOWN, ERROR_UNSUPPORTED_CORE, ClientError
+
+_LOG = logging.getLogger(__name__)
 
 # The control surface's own version, independent of ``/v1``: a client
 # negotiates both, and a change to ``/v1/local/*`` must not look like a change
@@ -1153,8 +1156,8 @@ class CoreManager:
     async def stop(self) -> None:
         """Ask Core to shut down, then make sure the process is gone.
 
-        One deadline bounds the whole close: the graceful request, the drain
-        Core gets after accepting it, and the terminate/kill that follows. A
+        One deadline covers the graceful request, drain and termination.
+        A final bounded wait lets the OS reap a killed child and close pipes. A
         process that already exited is not asked to shut down over loopback
         (on Windows that is a two-second refused-connection retry), and no
         file in the data directory is touched either way.
@@ -1178,8 +1181,13 @@ class CoreManager:
                         # The child is stopped below regardless; a failed
                         # request only costs the graceful window.
                         drained = False
-            with contextlib.suppress(Exception):
-                await client.aclose()
+            close = asyncio.create_task(client.aclose())
+            _, pending = await asyncio.wait([close], timeout=max(0.05, deadline - loop.time()))
+            if pending:
+                close.cancel()
+                _LOG.warning("Managed Core client did not close before timeout")
+            elif not close.cancelled() and close.exception():
+                _LOG.warning("Managed Core client close failed")
         await self._terminate(drained=drained, deadline=deadline)
 
     async def _terminate(
@@ -1212,21 +1220,28 @@ class CoreManager:
                 try:
                     await asyncio.wait_for(process.wait(), remaining)
                 except asyncio.TimeoutError:
-                    # The deadline is spent; a kill is the last bound and it
-                    # cannot be refused by the child.
                     with contextlib.suppress(ProcessLookupError):
                         process.kill()
-                    await process.wait()
+                    try:
+                        await asyncio.wait_for(process.wait(), 0.5)
+                    except TimeoutError:
+                        _LOG.warning("Managed Core did not finish reaping after kill")
             self._exit_code = process.returncode
-        for task in (self._stdout_task, self._stderr_task, self._exit_task):
-            if task is not None and not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
+        tasks = [t for t in (self._stdout_task, self._stderr_task, self._exit_task) if t is not None]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            done, pending = await asyncio.wait(tasks, timeout=0.5)
+            if pending:
+                _LOG.warning("Managed Core has %d unfinished shutdown tasks", len(pending))
+            for task in done:
+                if not task.cancelled():
+                    task.exception()
         self._stdout_task = None
         self._stderr_task = None
         self._exit_task = None
-        self._process = None
+        if not self.running:
+            self._process = None
         self._handshake = None
         # The status belonged to that process; a restart starts from none.
         self._data_status = None

@@ -15,6 +15,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, QMimeData, QPoint, QPointF,
 from PySide6.QtGui import QInputMethodEvent, QTextCursor, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QScrollArea
+from segment_fixture import alignment_rows
 
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.manuscript import empty_workfile, load_workfile, save_workfile
@@ -301,7 +302,7 @@ def test_editing_an_imported_pair_marks_it_stale_and_undo_restores_the_link(qapp
     assert edits.ownership.planned.unresolved
     view._undo_replace()
     assert view._payload == _opened_draft(value)
-    assert edits.ownership.query("legacy") == value["alignments"]
+    assert alignment_rows(edits.ownership) == value["alignments"]
     cursor = view.source_edit.textCursor()
     cursor.select(QTextCursor.SelectionType.Document)
     cursor.removeSelectedText()
@@ -310,7 +311,7 @@ def test_editing_an_imported_pair_marks_it_stale_and_undo_restores_the_link(qapp
     assert view._payload != view._controller.edits.saved_payload
     view._undo_replace()
     assert view._payload == _opened_draft(value)
-    assert edits.ownership.query("legacy") == value["alignments"]
+    assert alignment_rows(edits.ownership) == value["alignments"]
 
 
 def test_review_locates_second_occurrence_and_replaces_once_then_undoes(qapp) -> None:
@@ -1133,7 +1134,7 @@ def test_replacement_then_edit_undo_preserves_later_report_history(qapp) -> None
         assert view._payload["history"] == history and view._report is None
         QTest.keyClick(view.target_edit, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
         assert view._payload["target"] == target
-        assert view._controller.edits.ownership.query("legacy") == initial["alignments"]
+        assert alignment_rows(view._controller.edits.ownership) == initial["alignments"]
         assert view._payload["history"] == history and view._payload != view._controller.edits.saved_payload
         assert view._report is None and "过期" in view.report_label.text()
         await client.aclose()
@@ -4211,3 +4212,46 @@ def test_missing_echo_goes_to_the_paired_passage_without_selecting_or_replacing_
         assert view._terms.places[1]["passage"] is None
     finally:
         view.close()
+
+
+def test_dialogs_and_menu_release_document_objects(qapp, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QDialog
+
+    from wuwaterm_client.translation_memory import TranslationMemory
+
+    view = ManuscriptView(ApiClient(None), translation_memory=TranslationMemory(tmp_path / "pairs.db"))
+    monkeypatch.setattr(QDialog, "exec", lambda _dialog: QDialog.DialogCode.Rejected)
+    monkeypatch.setattr(QMessageBox, "exec", lambda _box: QMessageBox.StandardButton.Cancel)
+    for _ in range(2):
+        view.show_tm_dialog()
+        view.show_termbase_dialog()
+        view.edit_entity_profiles()
+        assert not view._confirm_retranslate_protected(1)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert not view.findChildren(QDialog)
+
+    view.source_edit.insertPlainText("正文")
+    view.source_edit.selectAll()
+    menu = view.pair_button.menu()
+    menu.aboutToShow.emit()
+    assert view.pair_action in menu.actions() and len(menu.actions()) > 1
+    menu.aboutToHide.emit()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert not menu.actions()
+    menu.aboutToShow.emit()
+    assert view.pair_action in menu.actions()
+    view._replace_document(empty_workfile())
+    assert not menu.actions()
+
+
+def test_hidden_term_rows_and_uncached_progress_stay_idle(qapp):
+    view = ManuscriptView(ApiClient(None))
+    view._replace_document(dict(empty_workfile(), source="term", target="词", direction="zh"))
+    view._open_inspector(view.reference_scroll)
+    view._show_term_report(report("term", "词"))
+    assert view._terms.places and not view.terms_page.findings.source_model.rowCount()
+    view._open_inspector(view.inspector_scroll)
+    assert view.terms_page.findings.source_model.rowCount() == 1
+    view._controller.edits._review = None
+    assert view._progress() is None
+    assert not view._derived_timer.isActive()

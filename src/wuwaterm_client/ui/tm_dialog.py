@@ -550,8 +550,11 @@ class TranslationMemoryDialog(QDialog):
         keep = box.addButton(keep_label, QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(keep)
         box.setEscapeButton(keep)
-        box.exec()
-        return box.clickedButton() is confirm
+        try:
+            box.exec()
+            return box.clickedButton() is confirm
+        finally:
+            box.deleteLater()
 
     def _report_transfer(self, result: tm.TmTransfer, *, exporting: bool) -> bool:
         notice = strings.TM_NOTICE_EXPORTED if exporting else strings.TM_NOTICE_IMPORTED
@@ -575,8 +578,10 @@ class TranslationMemoryDialog(QDialog):
                                            for item in result.skipped))
             QVBoxLayout(dialog).addWidget(details)
             dialog.resize(520, 320)
-            dialog.exec()
-            dialog.deleteLater()
+            try:
+                dialog.exec()
+            finally:
+                dialog.deleteLater()
 
         self.banner.show_message(summary + warning.format(n=len(result.skipped)),
                                  SEVERITY_WARN if result.count else SEVERITY_DANGER,

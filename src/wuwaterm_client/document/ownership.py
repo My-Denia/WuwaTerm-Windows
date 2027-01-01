@@ -11,8 +11,6 @@ from uuid import uuid4
 
 from wuwaterm.native_kernel import require_native_module
 
-from ..document_edits import HISTORY_LIMIT
-
 ManuscriptSession = require_native_module().ManuscriptSession
 
 
@@ -28,6 +26,13 @@ def splice_texts(source, target, splices):
     return texts["source"], texts["target"]
 
 
+@dataclass(eq=False)
+class Revision:
+    # Multiple edits inside one native step share its ID. Only the last
+    # revision of that step can ever be queried again.
+    current: bool = True
+
+
 @dataclass(frozen=True, eq=False)
 class Document:
     source: str
@@ -35,13 +40,9 @@ class Document:
     session: Any
     step: dict
     request: Any = None
-    revision: object = field(default_factory=object)
+    revision: Revision = field(default_factory=Revision)
     restored_protection: bool = False
-    depth: int = 0
-    retained: dict[int, tuple[int, object]] = field(default_factory=dict, repr=False)
-
-    def __post_init__(self):
-        self.retained[self.depth] = (self.step_id, self.revision)
+    journal: object = field(default_factory=object, repr=False)
 
     @property
     def step_id(self):
@@ -49,13 +50,17 @@ class Document:
 
     @property
     def native(self):
-        if self.session.step_id != self.step_id or self.retained.get(self.depth) != (self.step_id, self.revision):
+        if self.session.step_id != self.step_id or not self.revision.current:
             raise ValueError("obsolete manuscript revision")
         return self.session
 
     @cached_property
     def info(self):
-        return self.native.info()
+        return self.step.get("info") or self.native.info()
+
+    @cached_property
+    def stats(self):
+        return self.step.get("stats") or self.native.unit_stats()
 
     @property
     def inferred(self):
@@ -80,9 +85,7 @@ class Document:
 
     def fork(self):
         """Isolate a speculative replacement from the visible document."""
-        other = ManuscriptSession.from_v8_state(self.info["id"], self.source, self.target,
-                                                 self.native.save_state_json(True))
-        return replace(self, session=other, step={"step_id": other.step_id}, depth=0, retained={}, request=None)
+        return replace(self, session=self.native.fork(), request=None)
 
     def query(self, op, **fields):
         return json.loads(self.native.request_json(_json(op=op, **fields)))
@@ -93,14 +96,10 @@ class Document:
             step["splices"] = [(r["side"], r["start"], r["end"], r["text"]) for r in splices]
         if texts is None:
             texts = splice_texts(self.source, self.target, step["splices"])
-        depth = self.depth + (step["step_id"] != self.step_id)
-        if depth != self.depth:
-            # Discard the previous branch on a new edit. Undo never restores evicted positions.
-            for index in range(depth + 1, max(self.retained) + 1):
-                del self.retained[index]
-            self.retained.pop(depth - HISTORY_LIMIT - 1, None)
+        if step["step_id"] == self.step_id:
+            self.revision.current = False
         return Document(*texts, self.session, step, self.request, restored_protection=self.restored_protection,
-                        depth=depth, retained=self.retained)
+                        journal=self.journal)
 
     def change(self, op, *, texts=None, **fields):
         return self.advanced(self.query(op, **fields), texts)
@@ -126,8 +125,11 @@ class Document:
     def needs_pairing(self) -> bool:
         return bool(self.target and self.info["pending"] and not self.resumable)
 
+    def protection_json(self, *, listed=False):
+        return self.native.request_json(_json(op="protection", listed=listed))
+
     def protection(self, *, listed=False):
-        return self.query("protection", listed=listed)
+        return json.loads(self.protection_json(listed=listed))
 
     def restore(self, entries, version=None):
         if not entries:
@@ -138,9 +140,9 @@ class Document:
                        restored_protection=detached)
 
 
-def edit(doc, side, start=None, end=None, text=None, *, texts=None, coalesce=False):
+def edit(doc, side, start=None, end=None, text=None, *, texts=None):
     if isinstance(side, str):
-        step = doc.native.edit_text(side, start, end, text, coalesce)
+        step = doc.native.edit_text(side, start, end, text)
         edits = [(side, start, end, text)]
     elif not side:
         return doc

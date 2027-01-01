@@ -176,13 +176,11 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         self,
         document: Document,
         edits: list[tuple[Any, ...]],
-        *,
-        join: int | None = None,
     ) -> bool:
         view = self._view
         if document.source != view._payload["source"] or not view.target_edit.can_display(document.target):
             view.preview.display(None)
             return False
-        view._apply_edit({"target": document.target}, edits=edits, landing=document, join=join)
+        view._apply_edit({"target": document.target}, edits=edits, landing=document)
         view._save_recovery_snapshot()
         return True

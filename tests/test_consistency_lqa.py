@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import replace
 from types import SimpleNamespace
 
+from segment_fixture import alignment_rows
 from wuwaterm_client import consistency_lqa as clqa
 from wuwaterm_client import structured_formats as sf
 from wuwaterm_client.document_controller import DocumentRunController
@@ -468,7 +469,7 @@ def test_explicit_alignment_batch_apply_and_single_undo_restores_text_and_alignm
     assert res.applied == 2 and outcome.committed and ctrl.edits.can_undo()
     expected_tgt = "main DPS: First segment.\n\nmain DPS: Second segment."
     assert ctrl.edits.payload["target"] == expected_tgt
-    new_align = ctrl.edits.ownership.query("legacy")
+    new_align = alignment_rows(ctrl.edits.ownership)
     assert new_align[0]["target"] == {
         "start": 0,
         "end": len("main DPS: First segment."),
@@ -485,7 +486,7 @@ def test_explicit_alignment_batch_apply_and_single_undo_restores_text_and_alignm
     undone = ctrl.undo()
     assert undone is not None
     assert ctrl.edits.payload["target"] == tgt
-    assert ctrl.edits.ownership.query("legacy") == original_alignments
+    assert alignment_rows(ctrl.edits.ownership) == original_alignments
     assert not ctrl.edits.can_undo()
 
 

@@ -120,8 +120,7 @@ class Translation:
     revision: int = 0
     authorized: bool = False
     memory: bool = False
-    undo_serial: int | None = None
-    serials: set[int] = field(default_factory=set)
+    writes: set[object] = field(default_factory=set)
     rescoped: bool = False
     examples: dict[str, list[dict]] = field(default_factory=dict)
     example_basis: tuple | None = None
@@ -196,6 +195,8 @@ class TranslationRunner:
         return i > 0 and run.scope[i - 1][1] > start
 
     def stop_translation(self) -> None:
+        if self.translate_run is not None:
+            self._edits.end_group(self.translate_run)
         self.translate_generation += 1
         task, self.translate_task = self.translate_task, None
         self.provenance_task = None
@@ -324,8 +325,7 @@ class TranslationRunner:
             _, matches = self.memory_offers(terms_rev, game_ver)
             if not matches:
                 return False, 0
-            self._edits.prepare_step()
-            doc, edits = self._edits.ownership.fork().reuse(matches)
+            doc, edits = self._edits.fork().reuse(matches)
             ok = self.host.apply_target_edits(doc, edits)
             return (not ok), (len(matches) if ok else 0)
         except (tm.TmError, OSError, ValueError):
@@ -436,8 +436,8 @@ class TranslationRunner:
                 self._translation_ui()
                 return
             self.stop_translation()
-            self._launch(replace(cursor, generation=self.translate_generation, retry=retry, undo_serial=None,
-                                 serials=set(cursor.serials),
+            self._launch(replace(cursor, generation=self.translate_generation, retry=retry,
+                                 writes=set(cursor.writes),
                                  probed=False, examples={}, example_basis=None, spot=None))
             return
         if self.translate_state in TRANSLATION_RESUMABLE:  # a resume that cannot resume is a fresh press
@@ -576,7 +576,10 @@ class TranslationRunner:
         staged = None
         replacement, scope = None, [(start, end)]
         if segment is None and (start, end) == (0, len(source)):
-            staged = shown.fork().change("replace_target", target="", units=[], texts=(source, ""))
+            # A paused replacement can resume on another run. Its private
+            # journal is installed only when the complete target is ready.
+            staged = replace(self._edits.fork(), journal=object()).change(
+                "replace_target", target="", units=[], texts=(source, ""))
             if not staged.info["pending"]:
                 self.host.report_status("没有需要重译的内容。")
                 return
@@ -638,7 +641,7 @@ class TranslationRunner:
         if (
             run.replace_revision is not None
             or run.segment is not None
-            or (undo and self._edits.history.top_serial() in run.serials)
+            or (undo and self._edits.history.undo and self._edits.history.undo[-1].token in run.writes)
         ):
             self._stop_changed()
 
@@ -897,57 +900,56 @@ class TranslationRunner:
         ownership = self._edits.ownership
         text = _landing_text(run.source[a:b], added)
         changed = self._edits.document_revision != run.revision or run.rescoped
-        joining = not changed and run.undo_serial is not None and run.undo_serial == self._edits.history.top_serial()
-        if run.staged is None:
-            self._edits.prepare_step(joining=joining, stream=True)
         base = run.staged or ownership
-        if run.staged is None and base.request == run.mark:
-            preview = base.query("preview", range=[a, b], text=text)
-            if preview:
-                if base.target and blank(base.target):
-                    # Keep the live ticket and redo stack intact if the host refuses.
-                    cleared = edit_ownership(base.fork(), "target", 0, len(base.target), "")
-                    base = mark(cleared, run.mark, run.scope or None)
-                else:
-                    x = preview["at"]
-                    end = preview["over"][1] if preview["over"] else x
-                    candidate = base.target[:x] + preview["written"] + base.target[end:]
-                    if not self.host.can_display_target(candidate):
-                        raise ClientError("write_rejected")
-        landed = land_over(base, run.mark, run.source, a, b, text, evidence)
-        if landed is None:
-            if run.replace_revision is not None:
-                raise ClientError("destination_changed")
-            if p["source"] != run.source or run.rescoped:
+        preview = (base.query("preview", range=[a, b], text=text)
+                   if run.staged is None and base.request == run.mark else None)
+        whitespace = preview and base.target and blank(base.target)
+        if whitespace:
+            base = self._edits.fork()
+        with self._edits.group(base, run, joining=not changed):
+            if whitespace:
+                # Clear and deliver on the same isolated step so a rejected
+                # write leaves both the live ticket and redo stack untouched.
+                base = mark(edit_ownership(base, "target", 0, len(base.target), ""), run.mark, run.scope or None)
+            elif preview:
+                x = preview["at"]
+                end = preview["over"][1] if preview["over"] else x
+                candidate = base.target[:x] + preview["written"] + base.target[end:]
+                if not self.host.can_display_target(candidate):
+                    raise ClientError("write_rejected")
+            landed = land_over(base, run.mark, run.source, a, b, text, evidence)
+            if landed is None:
+                if run.replace_revision is not None:
+                    raise ClientError("destination_changed")
+                if p["source"] != run.source or run.rescoped:
+                    return None
+                current = plan(ownership)
+                if _within(current.pending, run.source, a, b) or any(x < b and a < y for x, y in current.unresolved):
+                    raise ClientError("destination_changed")
                 return None
-            current = plan(ownership)
-            if _within(current.pending, run.source, a, b) or any(x < b and a < y for x, y in current.unresolved):
-                raise ClientError("destination_changed")
-            return None
-        landing = landed.document
-        target = landing.target
-        if run.staged is not None:
-            if landing.info["pending"]:
-                run.staged = landing
-                return run.target, a, b
-            x, y = 0, len(ownership.target)
-        else:
-            x, y = landed.over or (landed.at, landed.at + len(ownership.target) - len(base.target))
+            landing = landed.document
+            target = landing.target
+            if run.staged is not None:
+                if landing.info["pending"]:
+                    run.staged = landing
+                    return run.target, a, b
+                x, y = 0, len(ownership.target)
+            else:
+                x, y = landed.over or (landed.at, landed.at + len(ownership.target) - len(base.target))
+                if run.replace_revision is not None:
+                    run.scope = [landed.source]
+            length = len(target) - len(ownership.target) + (y - x)
             if run.replace_revision is not None:
-                run.scope = [landed.source]
-        length = len(target) - len(ownership.target) + (y - x)
-        if run.replace_revision is not None:
-            # Qt refreshes controls synchronously inside the commit.
-            run.replace_revision = landing.revision
-        if not self.host.apply_target_edits(
-            landing, [("target", x, y, length)], join=None if changed else run.undo_serial,
-        ):
-            raise ClientError("write_rejected")
-        if run.staged is not None:
-            run.staged = None
-            for record in run.deliveries:
-                self._record_prompt_references(record)
-        return target, *landed.source
+                # Qt refreshes controls synchronously inside the commit.
+                run.replace_revision = landing.revision
+            if not self.host.apply_target_edits(landing, [("target", x, y, length)]):
+                raise ClientError("write_rejected")
+            run.writes.add(self._edits.history.undo[-1].token)
+            if run.staged is not None:
+                run.staged = None
+                for record in run.deliveries:
+                    self._record_prompt_references(record)
+            return target, *landed.source
 
     @staticmethod
     def _unit_span(run: Translation, doc: DocumentText, unit: dict) -> tuple[int, int]:
@@ -1027,9 +1029,6 @@ class TranslationRunner:
                 if (run.segment is None and not run.done and (live_a, live_b) == (0, len(run.source))
                         and not changed and (not before or run.replace_revision is not None)):
                     run.single_result = (item["kind"], item.get("dictionary_miss", False))
-                run.undo_serial = self._edits.history.top_serial() if target != before else None
-                if run.undo_serial is not None:
-                    run.serials.add(run.undo_serial)
                 run.target = target
                 if self._include_prompt_references() and (refs or item["kind"] in ("exact", "fuzzy", "noop", "tm")):
                     self._record_segment(run, live_a, item["kind"], refs)
@@ -1154,6 +1153,7 @@ class TranslationRunner:
             self.translation_stopped(run, "paused" if paused else "failed", reason, quota=exc.code in QUOTA_CODES)
             return
         finally:
+            self._edits.end_group(run)
             if run.generation == self.translate_generation:
                 getattr(self.host, "show_translation_preview", lambda _: None)(None)
         if run.generation != self.translate_generation:

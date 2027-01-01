@@ -1293,6 +1293,15 @@ class ConsistencyLqaCard(QFrame):
         self._has_scan_content: bool = False
         self.hide()
 
+    def reset(self) -> None:
+        self._snapshot = self._render_key = self.rendered_revision = None
+        self._on_unify = self._on_jump = self._on_retry = self._sync_actions = None
+        self._clear_issues()
+        self._has_scan_content = False
+        self.feedback_label.clear()
+        self.review_changed_host.hide()
+        self.clear_preview()
+
     def _clear_issues(self, *, keep_picker: bool = False) -> None:
         while self._issues_layout.count() > int(keep_picker):
             item = self._issues_layout.takeAt(int(keep_picker))

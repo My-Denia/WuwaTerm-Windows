@@ -533,3 +533,64 @@ def test_only_a_taken_name_is_tried_again_and_not_for_ever(tmp_path, monkeypatch
     with pytest.raises(FileExistsError):
         file_io.create_temp_file(tmp_path, ".prefix.")
     assert len(tries) == len(set(tries)) == 64
+
+
+def test_switch_and_zoom_coalesce_writes_without_delaying_consent(qapp, tmp_path, monkeypatch, preserve_theme):
+    from PySide6.QtTest import QTest
+
+    window = _window(tmp_path)
+    view = window.manuscript_view
+    assert view.open_path(_save_doc(tmp_path, "a.json", "hello", "world"))
+    view.source_edit.set_raw_cursor_offset(3)
+    writes = []
+    monkeypatch.setattr(ClientConfig, "save", lambda config: writes.append(config))
+    assert view.open_path(_save_doc(tmp_path, "b.json", "B", "B"))
+    qapp.processEvents()
+    assert len(writes) == 1 and writes[0].recent[1].cursor.offset == 3
+    window._remember_position()
+    qapp.processEvents()
+    before = len(writes)
+    window._remember_position()
+    qapp.processEvents()
+    assert len(writes) == before
+    for _ in range(3):
+        window._zoom(10)
+    assert len(writes) == before
+    QTest.qWait(400)
+    assert len(writes) == before + 1 and writes[-1].zoom_percent == 130
+    window._zoom(-10)
+    window._on_workbench_memory_toggled(not window.config.send_user_memory_references)
+    assert len(writes) == before + 2 and writes[-1] == window.config
+    window._zoom(-10)
+    window.close()
+    assert writes[-1].zoom_percent == 110 and len(writes) == before + 3
+
+
+def test_scheduled_drop_and_scroll_do_not_follow_a_switch_or_close(qapp, monkeypatch):
+    view = _view()
+    calls = []
+    monkeypatch.setattr(view, "_restore_scroll", lambda *_: calls.append("scroll"))
+    monkeypatch.setattr(view, "import_files", lambda *_: calls.append("drop"))
+    view.restore_work_position({"scroll": {"source": 1}})
+    view._files_dropped(["old.srt"], "source")
+    view.new_document()
+    qapp.processEvents()
+    view._files_dropped(["closed.srt"], "source")
+    view.close()
+    qapp.processEvents()
+    assert not calls
+
+
+def test_window_close_cancels_active_lookup(qapp, tmp_path):
+    window = _window(tmp_path)
+
+    async def scenario():
+        terms = window.terms_view
+        task = terms._task = asyncio.create_task(asyncio.Event().wait())
+        await asyncio.sleep(0)
+        window.close()
+        assert task.cancelling()
+        await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+
+    asyncio.run(scenario())
