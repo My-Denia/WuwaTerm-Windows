@@ -14,10 +14,20 @@ shown next to it rather than folded into it.
 
 from __future__ import annotations
 
-from array import array
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
-from PySide6.QtCore import QAbstractTableModel, QSize, Qt, Signal
+from PySide6.QtCore import (
+    QAbstractTableModel,
+    QModelIndex,
+    QObject,
+    QSize,
+    Qt,
+    Signal,
+    Slot,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -86,6 +96,70 @@ def _os_reason(error: OSError) -> str:
     return error.strerror or type(error).__name__
 
 
+class _Reader(QObject):
+    """Serialize all SQLite work, including connection teardown, off the GUI."""
+
+    page_ready = Signal(object, int, object, object)
+    entry_ready = Signal(object, object)
+    failed = Signal(object, object)
+
+    def __init__(self, memory):
+        super().__init__()
+        self.memory = memory
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tm-reader")
+        self.rows = None
+        self.cancel = Event()
+        self.selection = Event()
+
+    def reset(self):
+        self.cancel.set()
+        self.selection.set()
+        if self.rows is not None:
+            self.pool.submit(self.rows.close)
+            self.rows = None
+
+    @Slot()
+    def stop(self):
+        self.reset()
+        self.pool.shutdown(wait=False)
+
+    def search(self, *filters):
+        self.reset()
+        self.rows = tm.ManagerRows(self.memory)
+        self.cancel = Event()
+        self.pool.submit(self._read, self.rows, self.cancel, 0, filters)
+
+    def request(self, start):
+        if self.rows is not None:
+            self.pool.submit(self._read, self.rows, self.cancel, start)
+
+    def select(self, row):
+        self.selection.set()
+        if row is not None and self.rows is not None:
+            self.selection = Event()
+            self.pool.submit(self._read, self.rows, self.cancel, row, selection=self.selection)
+
+    def _read(self, rows, cancel, start, filters=None, selection=None):
+        if cancel.is_set() or (selection and selection.is_set()):
+            return
+        try:
+            with tm._sqlite_guard():
+                if selection:
+                    self.entry_ready.emit(selection, rows.detail(start))
+                    return
+                counts = None
+                if filters:
+                    counts = rows.load(*filters, cancel.is_set,
+                                       lambda page: self.page_ready.emit(rows, 0, page, (len(page), None, None)))
+                if not cancel.is_set():
+                    self.page_ready.emit(rows, start, rows.page(start), counts)
+        except (tm.TmError, OSError) as error:
+            rows.close()
+            if not cancel.is_set():
+                cancel.set()
+                self.failed.emit(rows, error)
+
+
 class _MemoryTable(QAbstractTableModel):
     headers = (
         strings.TM_TABLE_SOURCE, strings.TM_TABLE_TARGET, strings.TM_TABLE_DIRECTION,
@@ -94,12 +168,14 @@ class _MemoryTable(QAbstractTableModel):
 
     def __init__(self, memory: tm.TranslationMemory, parent: QWidget) -> None:
         super().__init__(parent)
-        self.memory = memory
-        self.ids = array("q")
-        self.page = {}
+        self.reader = _Reader(memory)
+        self.destroyed.connect(self.reader.stop)
+        self.count = 0
+        self.pages = OrderedDict()
+        self.pending = set()
 
     def rowCount(self, parent=None):
-        return 0 if parent is not None and parent.isValid() else len(self.ids)
+        return 0 if parent is not None and parent.isValid() else self.count
 
     def columnCount(self, parent=None):
         return 0 if parent is not None and parent.isValid() else len(self.headers)
@@ -113,23 +189,40 @@ class _MemoryTable(QAbstractTableModel):
         if not index.isValid() or role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
             return None
         row = index.row()
-        entry_id = self.ids[row]
-        if entry_id not in self.page:
-            start = max(0, row - 32)
-            window = self.ids[start:start + 96]
-            fetched = self.memory.manager_page(window)
-            self.page = {eid: fetched.get(eid) for eid in window}
-        entry = self.page[entry_id]
-        if entry is None:  # Deleted by another writer since the last filter change.
+        start = row - row % tm.ManagerRows.PAGE
+        if start not in self.pages:
+            if start not in self.pending:
+                self.pending.add(start)
+                self.reader.request(start)
+            return None
+        self.pages.move_to_end(start)
+        entry = self.pages[start][row - start]
+        if entry["id"] is None:
             return None
         return (entry["source_text"], entry["target_text"], direction_label(entry["direction"]),
                 str(entry["use_count"]), entry["note"])[index.column()]
 
-    def set_rows(self, ids: array) -> None:
+    def clear(self):
         self.beginResetModel()
-        self.ids = ids
-        self.page.clear()
+        self.count = 0
+        self.pages.clear()
+        self.pending.clear()
         self.endResetModel()
+
+    def receive(self, start, page, count):
+        growing = count is not None and count > self.count
+        if growing:
+            self.beginInsertRows(QModelIndex(), self.count, count - 1)
+            self.count = count
+        self.pending.discard(start)
+        if page:
+            self.pages[start] = page
+            if len(self.pages) > 4:
+                self.pages.popitem(last=False)
+        if growing:
+            self.endInsertRows()
+        elif page:
+            self.dataChanged.emit(self.index(start, 0), self.index(start + len(page) - 1, len(self.headers) - 1))
 
 
 class TranslationMemoryDialog(QDialog):
@@ -301,6 +394,13 @@ class TranslationMemoryDialog(QDialog):
         layout.addWidget(self.notice_label)
         layout.addLayout(footer)
 
+        self._reader = self._model.reader
+        self._reader.page_ready.connect(self._receive)
+        self._reader.entry_ready.connect(self._receive_entry)
+        self._reader.failed.connect(self._read_failed)
+        self.finished.connect(self._reader.stop)
+        self._selected = None
+        self._edit_pending = False
         self._reload_rows()
         self._show_file_state()
         self._set_mode(None)
@@ -348,26 +448,55 @@ class TranslationMemoryDialog(QDialog):
     def _reload_rows(self, select_id: int | None = None) -> None:
         direction = self.direction_filter.currentData()
         search = self.search_edit.text().strip()
-        ids, total = self._memory.manager_ids(search, direction)
-        self._model.set_rows(ids)
-        self.empty_label.setVisible(not ids)
-        self.count_label.setText(
-            strings.TM_FILTERED_COUNT.format(n=len(ids), total=total) if search or direction
-            else strings.TM_ENTRY_COUNT.format(n=total)
-        )
-        if select_id is not None and select_id in ids:
-            self.table.selectRow(ids.index(select_id))
+        self._model.clear()
+        self.empty_label.hide()
+        self.count_label.setText(strings.STATUS_LOADING)
         self._on_selection_changed()
+        self._reader.search(search, direction, select_id)
 
-    def _selected_id(self) -> int | None:
-        rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
-        if not rows:
-            return None
-        return self._model.ids[rows[0].row()]
+    @Slot(object, object)
+    def _read_failed(self, rows, error):
+        if rows is self._reader.rows:
+            self._reader.reset()
+            self._model.clear()
+            self._on_selection_changed()
+            self.count_label.setText(refusal_text(error))
+
+    @Slot(object, object)
+    def _receive_entry(self, selection, entry):
+        if selection.is_set():
+            return
+        self._show_entry(entry)
+        if self._edit_pending and entry:
+            self._edit_selected()
+
+    @Slot(object, int, object, object)
+    def _receive(self, rows, start, page, result):
+        if rows is not self._reader.rows:
+            return
+        count, total, selected = result or (None, None, None)
+        self._model.receive(start, page, count)
+        if total is not None:
+            self.empty_label.setVisible(not count)
+            filtered = self.search_edit.text().strip() or self.direction_filter.currentData()
+            self.count_label.setText(
+                strings.TM_FILTERED_COUNT.format(n=count, total=total) if filtered
+                else strings.TM_ENTRY_COUNT.format(n=total)
+            )
+            if selected is not None:
+                self.table.selectRow(selected)
+
+    def _selected_row(self):
+        rows = self.table.selectionModel().selectedRows()
+        return rows[0].row() if rows else None
 
     def _on_selection_changed(self) -> None:
-        entry_id = self._selected_id()
-        entry = self._memory.entry(entry_id) if entry_id is not None else None
+        self._edit_pending = False
+        self._show_entry(None)
+        self._reader.select(self._selected_row())
+
+    def _show_entry(self, entry):
+        self._selected = entry
         if entry is None:
             self.details_label.setText(strings.TM_DETAILS_NONE)
         else:
@@ -384,12 +513,15 @@ class TranslationMemoryDialog(QDialog):
         self._update_row_actions()
 
     def _update_row_actions(self) -> None:
-        has_selection = self._selected_id() is not None and self._memory.usable
+        has_selection = self._selected is not None and self._memory.usable
         self.edit_button.setEnabled(has_selection)
         self.remove_button.setEnabled(has_selection)
+        if self._editing is not None:
+            self.submit_button.setEnabled(has_selection and self._selected.id == self._editing)
 
     def _set_mode(self, entry_id: int | None) -> None:
         self._editing = entry_id
+        self.submit_button.setEnabled(self._memory.usable)
         editing = entry_id is not None
         self.form_title.setText(
             strings.TM_EDIT_TITLE.format(id=entry_id) if editing else strings.TM_ADD_TITLE)
@@ -454,7 +586,7 @@ class TranslationMemoryDialog(QDialog):
         self.form_error.clear()
 
     def _submit(self) -> None:
-        if not self._memory.usable:
+        if not self.submit_button.isEnabled():
             return
         values = self._read_form()
         if values is None:
@@ -491,8 +623,8 @@ class TranslationMemoryDialog(QDialog):
         self.changed.emit()
 
     def _edit_selected(self) -> None:
-        entry_id = self._selected_id()
-        entry = self._memory.entry(entry_id) if entry_id is not None else None
+        entry = self._selected
+        self._edit_pending = entry is None and self._selected_row() is not None
         if entry is None or not self._memory.usable:
             return
         self.source_edit.setText(entry.source_text)
@@ -510,12 +642,13 @@ class TranslationMemoryDialog(QDialog):
         self._set_mode(None)
 
     def _remove_selected(self) -> None:
-        entry_id = self._selected_id()
-        entry = self._memory.entry(entry_id) if entry_id is not None else None
+        entry = self._selected
         if entry is None or not self._memory.usable:
             return
         if not self._ask(strings.TM_REMOVE_CONFIRM.format(source=entry.source_text),
                          strings.TM_REMOVE, strings.TM_CLEAR_KEEP):
+            return
+        if entry is not self._selected or self._reader.rows is None:
             return
         try:
             self._memory.remove(entry.id)

@@ -13,7 +13,6 @@ import datetime
 import json
 import re
 import sqlite3
-from array import array
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
@@ -588,8 +587,8 @@ class TranslationMemory:
     """Confirmed translations in one local SQLite file.
 
     Every mutation is one transaction; a refused value or a failed write leaves
-    the previous state. Reads open a short-lived connection each time, so the
-    file can be copied or reopened while the application runs.
+    the previous state. The manager keeps its temporary row map on a dedicated
+    connection, with no read transaction open between page requests.
     """
 
     def __init__(self, path: Path | None = None, *, clock: Callable[[], str] = tm_now) -> None:
@@ -807,8 +806,8 @@ class TranslationMemory:
         )
         return [row[0] for row in rows]
 
-    def _search(self, db: sqlite3.Connection, columns: str, query: str, direction: str | None,
-                limit: int | None = None) -> sqlite3.Cursor:
+    def _search(self, columns: str, query: str, direction: str | None,
+                limit: int | None = None) -> tuple[str, dict]:
         """One ordered query for full entries and the manager's compact ID list."""
         needle = query.strip().casefold()
         base = f"SELECT {columns} FROM tm_entries e"
@@ -846,7 +845,7 @@ class TranslationMemory:
         if limit is not None:
             sql += " LIMIT :limit"
             params["limit"] = limit
-        return db.execute(sql, params)
+        return sql, params
 
     def entries(self, *, query: str | None = None, direction: str | None = None,
                 limit: int | None = None) -> list[TmEntry]:
@@ -865,28 +864,8 @@ class TranslationMemory:
         self._try_migrate_fts()
         with self._read_connection() as db:
             return [] if db is None else [
-                TmEntry(**row) for row in self._search(db, "e.*", query or "", direction, limit)
+                TmEntry(**row) for row in db.execute(*self._search("e.*", query or "", direction, limit))
             ]
-
-    def manager_ids(self, query: str, direction: str | None) -> tuple[array, int]:
-        """Stable row identities and both counts from one short-lived snapshot."""
-        self._try_migrate_fts()
-        with self._read_connection() as db:
-            if db is None:
-                return array("q"), 0
-            db.execute("BEGIN")
-            db.row_factory = None
-            rows = self._search(db, "e.id, e.updated_at" if query else "e.id", query, direction)
-            ids = array("q", (row[0] for row in rows))
-            total = db.execute("SELECT count(*) FROM tm_entries").fetchone()[0] if query or direction else len(ids)
-            return ids, total
-
-    def manager_page(self, ids: Sequence[int]) -> dict[int, sqlite3.Row]:
-        rows = self._rows(
-            "SELECT id, source_text, target_text, direction, use_count, note FROM tm_entries"
-            f" WHERE id IN ({','.join('?' for _ in ids)})", ids,
-        )
-        return {row["id"]: row for row in rows}
 
     # -- writing -----------------------------------------------------------
 
@@ -1469,6 +1448,72 @@ class TranslationMemory:
                 )
             _check_export(connection, self._clock())
         return result
+
+
+class ManagerRows:
+    """One filter generation. Only the reader thread touches its connection."""
+
+    PAGE = 96
+    _DISPLAY = "e.id, e.source_text, e.target_text, e.direction, e.use_count, e.note"
+
+    def __init__(self, memory: TranslationMemory):
+        self.memory = memory
+        self.db: sqlite3.Connection | None = None
+
+    def close(self) -> None:
+        if self.db is not None:
+            self.db.close()
+            self.db = None
+
+    def load(self, query: str, direction: str | None, select_id: int | None,
+             cancelled: Callable[[], bool], preview: Callable) -> tuple[int, int, int | None]:
+        # Do not retry schema writes from the reader. Pending migrations use
+        # the same casefold scan as other reads of a locked or read-only file.
+        if not self.memory.usable or not self.memory.path.exists():
+            return 0, 0, None
+        db = self.db = self.memory._connect()
+        db.set_progress_handler(cancelled, 2000)
+        db.execute("PRAGMA temp_store = MEMORY")
+        db.execute("BEGIN")
+        # Show matches from a bounded newest prefix while SQLite scans short
+        # substrings. The prefix and final order share this read snapshot.
+        if len(query.casefold()) < 3 and select_id is None and not self.memory._fts_pending:
+            sql, params = self.memory._search(self._DISPLAY, "", direction, self.PAGE)
+            needle = query.casefold()
+            head = [r for r in db.execute(sql, params)
+                    if needle in r["source_text"].casefold() or needle in r["target_text"].casefold()]
+            if head:
+                preview(head)
+
+        # CTAS assigns consecutive rowids in SELECT order. No full ID vector
+        # crosses into Python, and random seeks never re-run the concordance.
+        sql, params = self.memory._search("e.id, e.updated_at" if query else "e.id", query, direction)
+        db.execute(f"CREATE TEMP TABLE hits AS SELECT id FROM ({sql})", params)
+        count = db.execute("SELECT count(*) FROM hits").fetchone()[0]
+        total = db.execute("SELECT count(*) FROM tm_entries").fetchone()[0] if query or direction else count
+        selected = None
+        if select_id is not None:
+            row = db.execute("SELECT rowid - 1 FROM hits WHERE id = ?", (select_id,)).fetchone()
+            if row:
+                selected = row[0]
+        db.commit()
+        return count, total, selected
+
+    def page(self, start: int) -> list[sqlite3.Row]:
+        if self.db is None:
+            return []
+        # Keep holes when another writer deletes an entry. Never shift a
+        # different persistent ID under an existing selection.
+        return self.db.execute(
+            f"SELECT {self._DISPLAY} FROM hits h LEFT JOIN tm_entries e ON e.id = h.id"
+            " WHERE h.rowid BETWEEN ? AND ? ORDER BY h.rowid", (start + 1, start + self.PAGE),
+        ).fetchall()
+
+    def detail(self, index: int) -> TmEntry | None:
+        row = self.db.execute(
+            "SELECT e.* FROM hits h JOIN tm_entries e ON e.id = h.id WHERE h.rowid = ?", (index + 1,),
+        ).fetchone()
+        return TmEntry(**row) if row else None
 
 
 def _matches(entries: list[TmEntry], queries: list[dict]) -> list[list[TmMatch]]:

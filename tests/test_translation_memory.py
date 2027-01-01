@@ -16,7 +16,7 @@ import json
 import os
 import socket
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1445,6 +1445,16 @@ def test_concordance_fts5_cross_join_unicode_short_queries_and_false_positive_fi
         assert [e.target_text for e in store.entries(query=query)] == ["special syntax target"]
 
 
+def _manager_ids(store, query, direction=None):
+    with closing(tm.ManagerRows(store)) as rows:
+        head = []
+        count, total, _ = rows.load(query, direction, None, lambda: False, head.extend)
+        assert total == len(store)
+        ids = [r["id"] for start in range(0, count, rows.PAGE) for r in rows.page(start)]
+        assert len(ids) == count and ids[:len(head)] == [r["id"] for r in head]
+        return ids
+
+
 def test_concordance_keeps_uncased_typography_out_of_unicode_fallback(store):
     text = "“共鸣解放：”……——‘’·×÷～かなカナ\n下一行"
     entry = store.add(text, "“Black Shores” — it’s open…", "en")
@@ -1459,7 +1469,7 @@ def test_concordance_keeps_uncased_typography_out_of_unicode_fallback(store):
         assert not db.execute(f"SELECT id FROM tm_entries INDEXED BY tm_entries_unicode WHERE {predicate}").fetchall()
     with _trace_sql("FROM tm_fts f") as statements:
         for query in ("共鸣解放：", "”……——", "かなカナ\n下"):
-            assert list(store.manager_ids(query, None)[0]) == [entry.id]
+            assert _manager_ids(store, query) == [entry.id]
     assert len(statements) == 3
     assert all("tm_fts MATCH" in sql and "instr(" in sql and "UNION" not in sql for sql in statements)
 
@@ -1467,7 +1477,7 @@ def test_concordance_keeps_uncased_typography_out_of_unicode_fallback(store):
 def test_concordance_non_ascii_folding_still_finds_exceptional_rows(store):
     for source, query in (("µ", "μ"), ("Café", "CAFÉ"), ("İstanbul", "i\u0307stanbul"), ("ſong", "SONG")):
         entry = store.add(source, "译文", "en")
-        assert list(store.manager_ids(query, None)[0]) == [entry.id]
+        assert _manager_ids(store, query) == [entry.id]
 
 
 def test_concordance_special_unicode_casefold_expansions_and_limit_ordering(tmp_path):
@@ -1824,6 +1834,7 @@ def test_legacy_db_under_write_lock_or_readonly_stays_readable_and_migrates_when
         store = tm.TranslationMemory(locked_path, clock=lambda: STAMP)
         assert store.usable and store.error is None
         assert len(store) == 1
+        assert _manager_ids(store, "宝箱") == [1]
         assert [e.source_text for e in store.entries(query="宝箱")] == ["打开宝箱获得奖励"]
         refs = store.few_shot_batch(["请打开宝箱获得奖励"], "en", "r14", None)[0]
         assert refs and refs[0]["source"] == "打开宝箱获得奖励"
@@ -1846,6 +1857,7 @@ def test_legacy_db_under_write_lock_or_readonly_stays_readable_and_migrates_when
         try:
             ro_store = tm.TranslationMemory(ro_path, clock=lambda: STAMP)
             assert ro_store.usable and ro_store.error is None
+            assert _manager_ids(ro_store, "CHEST") == [1]
             assert [e.source_text for e in ro_store.entries(query="宝箱")] == ["打开宝箱获得奖励"]
             refs = ro_store.few_shot_batch(["请打开宝箱获得奖励"], "en", "r14", None)[0]
             assert refs and refs[0]["source"] == "打开宝箱获得奖励"
