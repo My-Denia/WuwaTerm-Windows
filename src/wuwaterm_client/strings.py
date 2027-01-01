@@ -727,7 +727,7 @@ MANUSCRIPT_RECONFIRM_NEEDED = "当前译文与疑点记录的位置不一致，�
 MANUSCRIPT_DECISIONS_FULL = "处理记录已满或稿件超过大小上限，这条决定没有记录；请先保存并整理稿件。"
 MANUSCRIPT_ALL_HANDLED = "所有疑点都已处理。"
 MANUSCRIPT_SEGMENTS_NOTE = "长稿按段检查，原文和译文每段各限 1,800 字。"
-MANUSCRIPT_SEGMENT_ITEM = "第 {number} 段 · {status}（原文 {source} 字，译文 {target} 字）"
+MANUSCRIPT_SEGMENT_ITEM = "第 {number} 段 · {status}\n（原文 {source} 字，译文 {target} 字）"
 MANUSCRIPT_SEGMENT_STATUS = {
     "reviewed": "已检查",
     "screened": "已筛查",

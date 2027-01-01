@@ -34,13 +34,10 @@ from .. import theme
 from . import review_states
 
 GROUP_ORDER_ROLE = int(Qt.ItemDataRole.UserRole) + 1
-# Entries in one delegate's size-hint cache. A 2000-segment manuscript has 4002
-# term-group rows, each measured once per row width and font: the old limit of 4096
-# sat just under that and an eviction wiped the whole table, so the next layout
-# re-measured everything. Sized to hold a 4000-row list twice over, and evicted
-# incrementally (oldest first) instead of all at once when it is finally exceeded.
-_MAX_SIZE_CACHE = 8192
-_SIZE_CACHE_EVICT = 512
+# Bounded size-hint cache for the few small word-wrapping lists. Large review
+# lists use ``setUniformItemSizes(True)`` and bypass per-row measurement.
+_MAX_SIZE_CACHE = 512
+_SIZE_CACHE_EVICT = 64
 
 
 @dataclass(frozen=True)
@@ -248,6 +245,9 @@ class ReviewFilterProxyModel(QSortFilterProxyModel):
         super().setSourceModel(sourceModel)
 
     def sort(self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder) -> None:
+        if column == self.sortColumn() and order == self.sortOrder() and self.dynamicSortFilter():
+            self._sorted = column >= 0
+            return
         self._sorted = column >= 0
         super().sort(column, order)
 
@@ -291,6 +291,7 @@ class CachedRowDelegate(QStyledItemDelegate):
         self._size_cache: dict[tuple[int, str, float, bool, str], QSize] = {}
         self._last_width = -1
         self._last_font_key: tuple[str, float] | None = None
+        self.min_uniform_lines = 0
 
     def clear_cache(self) -> None:
         self._size_cache.clear()
@@ -339,7 +340,12 @@ class CachedRowDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index: QModelIndex) -> QSize:  # noqa: N802
         view = self.parent()
         if not isinstance(view, QListView) or view.uniformItemSizes():
-            return super().sizeHint(option, index)
+            hint = super().sizeHint(option, index)
+            if self.min_uniform_lines > 0:
+                min_h = option.fontMetrics.lineSpacing() * self.min_uniform_lines + 14
+                if hint.height() < min_h:
+                    hint = QSize(hint.width(), min_h)
+            return hint
         text = index.data(Qt.ItemDataRole.DisplayRole)
         if not isinstance(text, str) or not text:
             return super().sizeHint(option, index)
@@ -391,6 +397,13 @@ class ModelListView(QListView):
         self.proxy_model.rowsInserted.connect(self._on_proxy_changed)
         self.proxy_model.modelReset.connect(self._on_proxy_changed)
         self.proxy_model.dataChanged.connect(self._on_proxy_data_changed)
+
+    def set_uniform_rows(self, *, lines: int = 0, elide: Qt.TextElideMode = Qt.TextElideMode.ElideRight) -> None:
+        """Enable O(1) uniform row sizing with clean single/fixed-line elision."""
+        self.row_delegate.min_uniform_lines = lines
+        self.setUniformItemSizes(True)
+        self.setWordWrap(False)
+        self.setTextElideMode(elide)
 
     def _is_identity_proxy(self) -> bool:
         return self.proxy_model.is_identity_mapping()

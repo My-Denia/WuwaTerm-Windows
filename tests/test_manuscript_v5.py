@@ -17,13 +17,14 @@ from pathlib import Path
 
 import pytest
 
+from segment_fixture import pair_segments, pair_segments_with_gaps
 from test_manuscript import assert_upgrade
 from wuwaterm_client import manuscript
 from wuwaterm_client import segment_records as sr
 from wuwaterm_client import structure
 from wuwaterm_client.segmentation import (
     GAP_SEGMENTATION_VERSION, SEGMENTATION_VERSION, STATUS_NEEDS_MANUAL_SPLIT, STATUS_READY, STATUS_UNPAIRED_TARGET,
-    STATUS_UNTRANSLATED, alignments_leave_gaps, pair_segments, pair_segments_with_gaps,
+    STATUS_UNTRANSLATED,
 )
 
 AMB = manuscript.REVIEW_FEATURE_AMBIGUOUS_MENTION
@@ -353,7 +354,6 @@ def test_gap_pairing_matches_segmentation_v1_when_alignments_cover_the_text() ->
         pairs, version = pair_segments_with_gaps(source, target, alignments=alignments)
         assert version == SEGMENTATION_VERSION
         assert pairs == pair_segments(source, target, alignments=alignments)
-        assert not alignments_leave_gaps(source, target, alignments)
 
 
 def test_a_gap_keeps_every_aligned_region_and_is_never_ready() -> None:

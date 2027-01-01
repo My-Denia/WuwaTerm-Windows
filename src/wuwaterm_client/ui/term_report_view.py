@@ -26,6 +26,7 @@ class TermReportMixin:
     """The terms tab: a report's findings, groups and status filters."""
 
     _review_position = (None, None, -1)
+    _term_rows_dirty = False
 
     def _reset_term_selection(self):
         self._review_position = (None, None, -1)
@@ -42,10 +43,16 @@ class TermReportMixin:
     def _report(self) -> dict | None:
         return self._terms.report if self._terms is not None else None
 
-    def _clear_term_rows(self) -> None:
+    def _clear_term_rows(self, *, force: bool = False) -> None:
         self._review_position = self._finding_position()
         self._terms = None
         self._term_summary = None
+        if not force and not self.terms_page.isVisibleTo(self) and self._payload.get("segments"):
+            # Retain the hidden model rows so reopening diffs incrementally
+            # via apply_rows() instead of cold-inserting and re-sorting every row.
+            self._term_rows_dirty = True
+            return
+        self._term_rows_dirty = False
         self._render_ambiguous()
         self.terms_page.findings.clear()
         self.terms_page.findings.hide()
@@ -113,23 +120,33 @@ class TermReportMixin:
         self._review_position = self._finding_position()
         self._terms = terms
         self._term_summary = terms.summary()
-        self._refresh_tm_panel()
+        if self.memory_scroll.isVisibleTo(self) or self.reference_scroll.isVisibleTo(self):
+            self._refresh_tm_panel()
         self._set_review_state(state, request_id=terms.report["request_id"])
 
         if quiet and empty:
+            if self.terms_page.findings.source_model.rowCount():
+                with QSignalBlocker(self.terms_page.findings):
+                    self.terms_page.findings.clear()
+                self.terms_page.findings.hide()
+                self.terms_page.term_toolbar.hide()
+            if self.terms_page.ambiguous_list.source_model.rowCount():
+                with QSignalBlocker(self.terms_page.ambiguous_list):
+                    self.terms_page.ambiguous_list.clear()
+                self._render_ambiguous()
+            self._term_rows_dirty = False
             # The edit already cleared both lists. Only the coverage and the
             # empty-state message can change when no findings survived.
             self._render_finding(-1)
         elif not self.terms_page.isVisibleTo(self) and (terms.places or terms.ambiguous):
-            # Save the selection, never a second copy of the report or a
-            # queued render. Reopening projects only the most recent review.
-            with QSignalBlocker(self.terms_page.findings), QSignalBlocker(self.terms_page.ambiguous_list):
-                self.terms_page.findings.clear()
-                self.terms_page.ambiguous_list.clear()
+            # Keep existing rows intact while hidden; reopening diffs into them
+            # once instead of resetting and re-sorting the whole model.
+            self._term_rows_dirty = True
         else:
             self._show_term_rows(quiet=quiet)
 
     def _show_term_rows(self, *, quiet: bool) -> None:
+        self._term_rows_dirty = False
         previous, ref, row = self._review_position
         terms = self._terms
         # The source model stays in manuscript order. Qt maps this same
@@ -166,6 +183,7 @@ class TermReportMixin:
                     user_data=fid, group=rank, filter_keys=keys, row_id=fid,
                 )
         with QSignalBlocker(self.terms_page.findings):
+            self.terms_page.findings.set_filter_key(self.terms_page.term_filter_combo.currentData())
             self.terms_page.findings.apply_rows(rows)
 
         # A segment refresh must not move the caret or scroll the editors.
@@ -204,7 +222,9 @@ class TermReportMixin:
         with QSignalBlocker(self.terms_page.term_view_combo), QSignalBlocker(listing):
             self.terms_page.term_view_combo.setCurrentIndex(self.terms_page.term_view_combo.findData(mode))
             listing.set_filter_key(self.terms_page.term_filter_combo.currentData())
-            listing.proxy_model.sort(0 if mode == "grouped" else -1)
+            target_col = 0 if mode == "grouped" else -1
+            if listing.proxy_model.sortColumn() != target_col:
+                listing.proxy_model.sort(target_col)
             if not self.select_finding_index(preferred_index) and listing.count():
                 listing.setCurrentRow(0)
             self.terms_page.term_toolbar.setVisible(bool(listing.source_model.rowCount()))

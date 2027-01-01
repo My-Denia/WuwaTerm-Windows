@@ -1253,3 +1253,53 @@ def test_unusable_neighbour_does_not_drop_other_matches_or_certify_a_boundary(st
     assert results[0] is None
     assert results[1].status == tm.TM_STATUS_EXACT_FRESH
     assert results[2].status == tm.TM_STATUS_UNMATCHED
+
+
+def test_single_line_writes_preserve_empty_legacy_cache_and_push_down_limit(store, monkeypatch):
+    """Single-line writes keep an empty legacy cache valid, the partial index serves
+    multiline lookups without a table scan, and entries(limit=N) pushes LIMIT to SQLite."""
+    for i in range(10):
+        store.add(f"原文{i}", f"Target {i}", "en", origin="human_confirmed")
+
+    # Warm lookup: empty legacy cache is populated.
+    count_out: list[int] = []
+    hits = store.lookup_segment("原文0", "en", count_out=count_out)
+    assert count_out == [10] and hits and hits[0].entry.target_text == "Target 0"
+    assert store._legacy_split_cache is not None and store._legacy_split_cache[1] == []
+
+    # Verify the partial index exists and SQLite uses it for the legacy query.
+    with store._read_connection() as conn:
+        plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT * FROM tm_entries WHERE direction = ?"
+            " AND instr(source_text, char(10)) > 0 AND instr(target_text, char(10)) > 0"
+            " ORDER BY use_count DESC, updated_at DESC, id DESC",
+            ("en",),
+        ).fetchall()
+    assert any("tm_entries_multiline" in str(row[-1]) for row in plan), plan
+
+    # Single-line add/update/remove preserve the empty legacy cache without rescanning.
+    added = store.add("原文10", "Target 10", "en", origin="human_confirmed")
+    assert store._legacy_split_cache is not None and store._legacy_split_cache[1] == []
+    store.update(added.id, "原文10", "Target 10 edited", "en", origin="human_confirmed")
+    assert store._legacy_split_cache is not None and store._legacy_split_cache[1] == []
+    store.remove(added.id)
+    assert store._legacy_split_cache is not None and store._legacy_split_cache[1] == []
+
+    # Multiline add invalidates the empty legacy cache and is found immediately.
+    store.add("甲段\n乙段", "Para A\nPara B", "en", origin="human_confirmed")
+    assert store._legacy_split_cache is None
+    virtual_hits = store.lookup_segment("乙段", "en", prev_source="甲段")
+    assert virtual_hits and virtual_hits[0].entry.target_text == "Para B"
+
+    # entries(limit=3) without query pushes LIMIT down to SQLite.
+    seen_sql: list[tuple[str, tuple]] = []
+    orig_rows = store._rows
+
+    def spy_rows(sql, parameters=()):
+        seen_sql.append((sql, tuple(parameters)))
+        return orig_rows(sql, parameters)
+
+    monkeypatch.setattr(store, "_rows", spy_rows)
+    limited = store.entries(limit=3)
+    assert len(limited) == 3
+    assert "LIMIT ?" in seen_sql[-1][0] and seen_sql[-1][1][-1] == 3

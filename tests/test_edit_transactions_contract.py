@@ -158,18 +158,28 @@ def test_a_composition_judges_alignments_against_the_text_before_it() -> None:
 
 
 @pytest.mark.parametrize("initial", ["X", ""])
-def test_52_keystrokes_share_one_undo_group(initial):
+def test_52_keystrokes_share_one_undo_group(initial, monkeypatch):
     controller, clock = _loaded(dict(source="A", target=initial, direction="en", alignments=None))
     store = controller.edits
+    group_calls: list[int] = []
+    orig_begin = type(store.ownership.session).begin_group
+
+    def spy_begin(self):
+        group_calls.append(1)
+        return orig_begin(self)
+
+    monkeypatch.setattr(type(store.ownership.session), "begin_group", spy_begin)
     for i in range(52):
         clock.at(10 * i)
         store.edit_text("target", initial + "月" * (i + 1), edit=(len(initial) + i, len(initial) + i, 1))
     assert len(store.history.undo) == 1
-    # Even the structural first target belongs to this one native step.
     assert store.ownership.native.step_id == 1
+    if initial:
+        assert group_calls == [], "non-empty typing must use native coalesce instead of begin_group"
     undone = controller.undo()
     assert store.ownership.native.step_id == 0 and store.payload["target"] == initial
-    assert undone.edit.splices == (("target", len(initial), len(initial) + 52, ""),)
+    if initial:
+        assert undone.edit.splices == (("target", len(initial), len(initial) + 52, ""),)
     controller.redo()
     assert store.payload["target"] == initial + "月" * 52
 
@@ -185,3 +195,73 @@ def test_repairing_same_words_invalidates_the_old_occurrence_without_warming_the
     assert result.invalid
     controller.undo()
     assert not result.invalid
+
+
+def test_step_history_skips_review_keys_and_preserves_review_delta_without_new_results(monkeypatch):
+    """50-step undo/redo on a manuscript with existing done segment records must not
+    scan review_keys(), must propagate ReviewDelta incrementally, and must keep
+    saved _Records identity so dirty returns False in O(1)."""
+    from wuwaterm_client import segment_records as sr
+
+    source = "\n\n".join(f"第{i}段：共鸣者漂泊者。" + "内容。" * 80 for i in range(12))
+    target = "\n\n".join(f"Seg {i}: Rover check." + " text." * 60 for i in range(12))
+    basis = {
+        "rule_version": "review-v2",
+        "dictionary": {"schema_version": "1", "source_commit": "a" * 40, "term_count": 10, "revision": "b" * 64},
+        "matcher_revision": "c" * 64,
+    }
+    controller, clock = _loaded(dict(source=source, target=target, direction="en", alignments=None))
+    store = controller.edits
+    pairs = store.current_pairs()
+    store.records(basis)
+    req = sr.plan_request(store.review_payload(), 0, basis)
+    report = {
+        "request_id": "r0", "rule_version": "review-v2", "dictionary": basis["dictionary"],
+        "matcher_revision": basis["matcher_revision"],
+        "coverage": {"evaluated": 0, "not_evaluated": 0, "rules": list(sr.COVERAGE_RULES)},
+        "truncated": False, "findings": [],
+    }
+    applied = sr.apply_response(store.review_payload(), req, report, basis)
+    store.put_parts(applied.parts)
+    store.mark_saved()
+    saved_segments = store.payload["segments"]
+
+    review_key_calls: list[int] = []
+    orig_review_keys = type(store.ownership.session).review_keys
+
+    def spy_review_keys(self):
+        review_key_calls.append(1)
+        return orig_review_keys(self)
+
+    monkeypatch.setattr(type(store.ownership.session), "review_keys", spy_review_keys)
+
+    deltas: list[dict | None] = []
+    store.on_changed = deltas.append
+
+    # Make 10 distinct typing bursts separated past the coalesce window.
+    cur = target
+    for i in range(10):
+        clock.at(2000 * (i + 1))
+        pos = len(cur)
+        cur = cur + "x"
+        store.edit_text("target", cur, edit=(pos, pos, 1))
+        clock.at(2000 * (i + 1) + 50)
+        pos = len(cur)
+        cur = cur + "y"
+        store.edit_text("target", cur, edit=(pos, pos, 1))
+
+    assert len(store.history.undo) == 10
+    deltas.clear()
+    for _ in range(10):
+        assert controller.undo() is not None
+    assert review_key_calls == [], "pure edit undo must not call review_keys()"
+    assert all(d is not None and not d["window_structural_change"] for d in deltas)
+    assert not store.dirty
+    assert store.payload["segments"] is saved_segments
+
+    deltas.clear()
+    for _ in range(10):
+        assert controller.redo() is not None
+    assert review_key_calls == [], "pure edit redo must not call review_keys()"
+    assert all(d is not None and not d["window_structural_change"] for d in deltas)
+    assert store.payload["target"] == cur

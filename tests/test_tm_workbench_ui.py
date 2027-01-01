@@ -4257,3 +4257,77 @@ def test_realign_over_interleaved_translation_preserves_unrelated_links(qapp, tm
 def _test_paragraphs(text):
     from wuwaterm_client.document.ownership import Document
     return [tuple(r["source"]) for r in Document.open(text, "").query("memory")]
+
+
+def test_target_only_edit_triggers_zero_tm_queries_and_fast_jumps_coalesce(qapp, memory, monkeypatch) -> None:
+    """Editing the target must not re-query SQLite TM, rapid Alt+Down jumps must
+    coalesce into one lookup, and one panel refresh must open only one SQLite connection."""
+    src_parts = [f"第{i}句源文。" for i in range(6)]
+    tgt_parts = [f"Line {i} target." for i in range(6)]
+    src = "\n\n".join(src_parts)
+    tgt = "\n\n".join(tgt_parts)
+    alignments = []
+    s_pos = t_pos = 0
+    for sp, tp in zip(src_parts, tgt_parts, strict=True):
+        alignments.append({
+            "source": {"start": s_pos, "end": s_pos + len(sp), "text": sp},
+            "target": {"start": t_pos, "end": t_pos + len(tp), "text": tp},
+        })
+        s_pos += len(sp) + 2
+        t_pos += len(tp) + 2
+    for sp, i in zip(src_parts, range(6), strict=True):
+        memory.add(sp, f"Line {i} memory.", "en", origin="human_confirmed")
+
+    view = ManuscriptView(ApiClient(None), translation_memory=memory)
+    try:
+        view.resize(1300, 800)
+        view.show()
+        view._open_inspector(view.memory_scroll)
+        view._replace_document(dict(empty_workfile(), source=src, target=tgt, direction="en", alignments=alignments))
+        qapp.processEvents()
+
+        connects: list[int] = []
+        orig_connect = memory._connect
+
+        def spy_connect():
+            connects.append(1)
+            return orig_connect()
+
+        lookups: list[str] = []
+        orig_lookup = memory.lookup_segment
+
+        def spy_lookup(source, *args, **kwargs):
+            lookups.append(source)
+            return orig_lookup(source, *args, **kwargs)
+
+        monkeypatch.setattr(memory, "_connect", spy_connect)
+        monkeypatch.setattr(memory, "lookup_segment", spy_lookup)
+
+        # Single panel refresh uses exactly one SQLite connection (count + lookup).
+        view.tm_panel.refresh()
+        assert len(lookups) == 1
+        assert len(connects) == 1
+
+        # Target-only edits trigger 0 SQLite lookups while keeping Confirm button accurate.
+        lookups.clear()
+        connects.clear()
+        view.target_edit.setFocus()
+        view.target_edit.set_raw_cursor_offset(0)
+        view.target_edit.textCursor().insertText("Edited ")
+        view._refresh_derived()
+        assert lookups == [] and connects == []
+        assert view.tm_panel.confirm_button.isEnabled() is True
+
+        # Rapid _jump_segment calls coalesce through the debounce timer into 1 lookup.
+        lookups.clear()
+        view.source_edit.setFocus()
+        view.source_edit.set_raw_cursor_offset(0)
+        view._caret_timer.stop()
+        for _ in range(5):
+            view._jump_segment(1)
+        assert lookups == [] and view._caret_timer.isActive()
+        view._follow_caret()
+        assert lookups == ["第5句源文。"]
+        assert view.tm_panel.matches and view.tm_panel.matches[0].entry.target_text == "Line 5 memory."
+    finally:
+        view.close()

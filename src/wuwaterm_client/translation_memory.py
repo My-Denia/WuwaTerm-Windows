@@ -403,6 +403,13 @@ _NORM_INDEX = "CREATE INDEX IF NOT EXISTS tm_entries_norm ON tm_entries (directi
 # Rank 3 compares sources with their numbers masked; the mask is derived from
 # ``source_text``, never exported, and indexed so a lookup is not a table scan.
 _MASK_INDEX = "CREATE INDEX IF NOT EXISTS tm_entries_masked ON tm_entries (direction, source_masked)"
+# Legacy multi-paragraph confirmations contain LF in both columns; a partial
+# index keeps the lookup off a full table scan when few or none exist.
+_MULTILINE_INDEX = (
+    "CREATE INDEX IF NOT EXISTS tm_entries_multiline ON tm_entries"
+    " (direction, use_count DESC, updated_at DESC, id DESC)"
+    " WHERE instr(source_text, char(10)) > 0 AND instr(target_text, char(10)) > 0"
+)
 
 
 def _candidate(connection: sqlite3.Connection, entry: dict, keys: dict) -> sqlite3.Row | None:
@@ -516,7 +523,9 @@ class TranslationMemory:
             connection.close()
 
     @contextlib.contextmanager
-    def _write_transaction(self) -> Iterator[sqlite3.Connection]:
+    def _write_transaction(self, *, preserve_empty_legacy: bool = False) -> Iterator[sqlite3.Connection]:
+        prior_cache = self._legacy_split_cache if preserve_empty_legacy else None
+        prior_rev = self.reference_revision() if prior_cache is not None else None
         self._legacy_split_cache = None
         self._write_version += 1
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -536,7 +545,12 @@ class TranslationMemory:
             connection.execute(_CANDIDATE_INDEX)
             connection.execute(_NORM_INDEX)
             connection.execute(_MASK_INDEX)
+            connection.execute(_MULTILINE_INDEX)
             yield connection
+        if prior_cache is not None:
+            (cached_dir, cached_rev), cached_entries = prior_cache
+            if not cached_entries and cached_rev == prior_rev:
+                self._legacy_split_cache = (cached_dir, self.reference_revision()), []
 
     @staticmethod
     def _schema_ready(connection: sqlite3.Connection) -> bool:
@@ -553,7 +567,7 @@ class TranslationMemory:
             # Older clients committed DDL before inserting metadata. Only finish
             # our own empty schema, never adopt foreign tables or unversioned data.
             known = {sql.strip().replace(" IF NOT EXISTS", "") for sql in (
-                _SCHEMA_TABLE, _ENTRIES_TABLE, _CANDIDATE_INDEX, _NORM_INDEX, _MASK_INDEX,
+                _SCHEMA_TABLE, _ENTRIES_TABLE, _CANDIDATE_INDEX, _NORM_INDEX, _MASK_INDEX, _MULTILINE_INDEX,
             )}
             if all(isinstance(sql, str) and sql.strip() in known for _, _, sql in objects) and (
                 "tm_entries" not in tables or not connection.execute("SELECT 1 FROM tm_entries LIMIT 1").fetchone()
@@ -632,11 +646,14 @@ class TranslationMemory:
         if limit is not None:
             _bounded_limit(limit)
         sql = "SELECT * FROM tm_entries"
-        parameters: tuple[object, ...] = ()
+        parameters: list[object] = []
         if direction is not None:
             sql += " WHERE direction = ?"
-            parameters = (direction,)
+            parameters.append(direction)
         sql += " ORDER BY updated_at DESC, id DESC"
+        if needle is None and limit is not None:
+            sql += " LIMIT ?"
+            parameters.append(limit)
         found = []
         for row in self._rows(sql, parameters):
             entry = TmEntry(**row)
@@ -644,7 +661,9 @@ class TranslationMemory:
                     and needle not in entry.target_text.casefold():
                 continue
             found.append(entry)
-        return found if limit is None else found[:limit]
+            if limit is not None and len(found) >= limit:
+                break
+        return found
 
     # -- writing -----------------------------------------------------------
 
@@ -672,7 +691,8 @@ class TranslationMemory:
         stamp = self._clock()
         entry = _dispatch("confirm_entry", candidate=candidate, stamp=stamp)
         keys = _keys(source_text)
-        with self._write_transaction() as connection:
+        single_line = "\n" not in source_text or "\n" not in target_text
+        with self._write_transaction(preserve_empty_legacy=single_line) as connection:
             row = _candidate(connection, entry, keys)
             if row is not None:
                 entry = _dispatch("confirm_entry", existing=_portable(row), candidate=candidate, stamp=stamp)
@@ -711,7 +731,8 @@ class TranslationMemory:
                                   origin, terms_db_revision, game_version, note)
         self._require_usable()
         entry_id = int(entry_id)
-        with self._write_transaction() as connection:
+        single_line = "\n" not in source_text or "\n" not in target_text
+        with self._write_transaction(preserve_empty_legacy=single_line) as connection:
             row = connection.execute("SELECT * FROM tm_entries WHERE id = ?", (entry_id,)).fetchone()
             if row is None:
                 raise KeyError(entry_id)
@@ -733,7 +754,7 @@ class TranslationMemory:
     def remove(self, entry_id: int) -> None:
         self._require_usable()
         entry_id = int(entry_id)
-        with self._write_transaction() as connection:
+        with self._write_transaction(preserve_empty_legacy=True) as connection:
             cursor = connection.execute("DELETE FROM tm_entries WHERE id = ?", (entry_id,))
             if cursor.rowcount == 0:
                 raise KeyError(entry_id)
@@ -741,7 +762,7 @@ class TranslationMemory:
     def clear(self) -> int:
         """Deletes every entry and returns how many were deleted."""
         self._require_usable()
-        with self._write_transaction() as connection:
+        with self._write_transaction(preserve_empty_legacy=True) as connection:
             count = int(connection.execute("SELECT COUNT(*) FROM tm_entries").fetchone()[0])
             connection.execute("DELETE FROM tm_entries")
             return count
@@ -760,6 +781,7 @@ class TranslationMemory:
         current_terms_db_revision: str | None = None,
         current_game_version: str | None = None,
         limit: int = 5,
+        count_out: list[int] | None = None,
     ) -> list[TmMatch]:
         query = {
             "source": source, "direction": direction, "limit": _bounded_limit(limit),
@@ -768,9 +790,9 @@ class TranslationMemory:
             "next_source": None if next_unhashable else next_source,
             "prev_unhashable": prev_unhashable, "next_unhashable": next_unhashable,
         }
-        return self._lookup([query], direction)[0]
+        return self._lookup([query], direction, count_out=count_out)[0]
 
-    def _lookup(self, queries: list[dict], direction: str) -> list[list[TmMatch]]:
+    def _lookup(self, queries: list[dict], direction: str, *, count_out: list[int] | None = None) -> list[list[TmMatch]]:
         if direction not in TM_DIRECTION_VALUES:
             raise TmError("tm_invalid_content", "direction")
         if not queries:
@@ -792,6 +814,8 @@ class TranslationMemory:
             if connection is not None:
                 revision = self.reference_revision()
                 connection.execute("BEGIN")
+                if count_out is not None:
+                    count_out.append(int(connection.execute("SELECT COUNT(*) FROM tm_entries").fetchone()[0]))
                 for column, values in (("source_norm", norms), ("source_masked", masks)):
                     for chunk in batched(values, 500):
                         rows = connection.execute(
@@ -802,6 +826,8 @@ class TranslationMemory:
                             found[row["id"]] = row
                 legacy = self._legacy_entries(connection, direction, revision)
             else:
+                if count_out is not None:
+                    count_out.append(0)
                 legacy = []
         entries = [TmEntry(**found[i]) for i in sorted(found)]
         # Real rows take priority over virtual copies of the same pair.

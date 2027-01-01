@@ -263,3 +263,45 @@ def test_mixed_line_ends_and_adjacent_astral_characters_keep_exact_selection(qap
         if "\r" in raw:
             split = raw.index("\n")
             assert not editor.select_raw_span({"start": split, "end": split + 1, "text": "\n"})
+
+
+def test_set_raw_text_applies_newline_and_multi_splices_without_to_plain_text(qapp, monkeypatch) -> None:
+    """Undo/redo splices containing plain LF or multiple sequential edits must apply
+    directly to QTextDocument without falling back to whole-document toPlainText()."""
+    editor = LosslessEditor()
+    try:
+        initial = "Alpha one.\n\nBeta two.\n\nGamma three."
+        editor.set_raw_text(initial)
+        plain_calls: list[int] = []
+        orig_plain = editor.toPlainText
+
+        def tracked_plain():
+            plain_calls.append(1)
+            return orig_plain()
+
+        monkeypatch.setattr(editor, "toPlainText", tracked_plain)
+
+        # Single splice with an ordinary newline.
+        with_nl = "Alpha one.\nExtra line.\n\nBeta two.\n\nGamma three."
+        editor.set_raw_text(with_nl, keep_view=True, splices=[(10, 10, "\nExtra line.")])
+        assert editor.raw_text() == with_nl
+        assert orig_plain() == with_nl
+        assert plain_calls == []
+
+        # Multiple sequential splices (e.g. multi-unit undo/redo).
+        multi = "Alpha 1.\nExtra line.\n\nBeta 2.\n\nGamma three."
+        after_first = with_nl[:6] + "1" + with_nl[9:]
+        two_at = after_first.index("two")
+        editor.set_raw_text(
+            multi,
+            keep_view=True,
+            splices=[
+                (6, 9, "1"),
+                (two_at, two_at + 3, "2"),
+            ],
+        )
+        assert editor.raw_text() == multi
+        assert orig_plain() == multi
+        assert plain_calls == []
+    finally:
+        editor.close()

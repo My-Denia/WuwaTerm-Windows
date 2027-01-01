@@ -740,9 +740,22 @@ class ReviewCoordinator:
             self._structure_plan_revision = pairs.revision
         return self._plan
 
+    def structure_counts(self, pairs: Sequence[Any] | None = None) -> tuple[int, int]:
+        resolved = self._edits.current_pairs() if pairs is None else pairs
+        return structure.count_checkable(resolved, self._edits.payload["source"])
+
     def has_structure_batches(self) -> bool:
         pairs = self._edits.cached_pairs()
-        return pairs is not None and self._structure_plan_revision is pairs.revision and bool(self._plan[1])
+        if pairs is None:
+            return False
+        if self._structure_plan_revision is pairs.revision:
+            return bool(self._plan[1])
+        source = self._edits.payload["source"]
+        for i in range(len(pairs)):
+            pair = pairs[i]
+            if structure.checkable(pair, source) and not structure.pair_over_side_limit(pair):
+                return True
+        return False
 
     @property
     def revision(self):

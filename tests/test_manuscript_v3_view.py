@@ -930,10 +930,10 @@ def test_a_row_clicked_before_the_list_follows_an_edit_is_the_selected_segment_a
     asyncio.run(scenario())
 
 
-def test_a_segment_row_wraps_instead_of_ending_in_an_ellipsis(qapp) -> None:
-    """A row carries the segment's state and both lengths. At 150% scaling the
-    one-line form is wider than the inspector, and the list elided it - the
-    counts the owner needs were replaced by an ellipsis."""
+def test_a_segment_row_uses_two_uniform_lines_so_counts_stay_visible(qapp) -> None:
+    """A row carries the segment's state on line 1 and both lengths on line 2,
+    using uniformItemSizes(True) so large segment lists stay O(1) while keeping
+    the character counts readable at 150% scaling without word-wrap measurement."""
     view = make_view(Core())
     try:
         view.resize(1280, 800)
@@ -942,14 +942,14 @@ def test_a_segment_row_wraps_instead_of_ending_in_an_ellipsis(qapp) -> None:
         view._refresh_segments()
         qapp.processEvents()
         listing = view.segments_page.segment_list
-        assert listing.wordWrap()
-        assert listing.textElideMode() == Qt.TextElideMode.ElideNone
-        assert not listing.uniformItemSizes()
-        assert listing.resizeMode() == QListView.ResizeMode.Adjust
+        assert not listing.wordWrap()
+        assert listing.textElideMode() == Qt.TextElideMode.ElideRight
+        assert listing.uniformItemSizes()
         item = listing.model().index(0, 0)
-        assert item.isValid() and "（原文" in item.data()
-        wrapped = listing.visualRect(item).height()
-        assert wrapped > listing.fontMetrics().height() * 2, (wrapped, item.data())
+        assert item.isValid() and "\n（原文" in item.data()
+        assert item.data() in (item.data(Qt.ItemDataRole.ToolTipRole) or "")
+        height = listing.visualRect(item).height()
+        assert height >= listing.fontMetrics().lineSpacing() * 2, (height, item.data())
     finally:
         view.close()
 

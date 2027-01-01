@@ -96,10 +96,10 @@ def pair_core(pair):
 class Windows(Sequence):
     """Index the native review table without materializing every pair on a read."""
 
-    def __init__(self, doc, previous=None):
+    def __init__(self, doc, previous=None, review=None):
         self.doc = doc
         self.revision = doc.revision  # Local approvals keep these same review windows.
-        review = doc.step.get("review")
+        review = doc.step.get("review") if review is None else review
         if previous is not None and review and not review["window_structural_change"]:
             self.version, self.total = previous.version, review["window_count"]
             self.explicit = previous.explicit
@@ -200,6 +200,8 @@ class _Records(Sequence):
         return len(self.rows)
 
     def __eq__(self, other):
+        if self is other:
+            return True
         return isinstance(other, Sequence) and len(self) == len(other) and all(a == b for a, b in zip(self, other))
 
     def __getitem__(self, index):

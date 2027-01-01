@@ -1325,7 +1325,7 @@ def test_delayed_review_cannot_leave_busy_state_or_overwrite_new_state(qapp, ope
 
 
 def test_my377_double_enter_normalises_to_lf_and_creates_segmentation_paragraph_split(qapp) -> None:
-    from wuwaterm_client.segmentation import pair_segments
+    from segment_fixture import pair_segments
     from wuwaterm.segmentation import segment_text
 
     editor = LosslessEditor()
@@ -3710,7 +3710,8 @@ def test_opening_sparse_long_manuscript_remaps_selected_segment_and_roundtrips(q
 
     src = "\n\n".join(f"第{i+1}段。" + "甲" * 1000 for i in range(520))
     tgt = "\n\n".join(f"Para {i+1}. " + "a" * 1000 for i in range(520))
-    pairs = seg.pair_segments(src, tgt)
+    from segment_fixture import pair_segments
+    pairs = pair_segments(src, tgt)
     assert len(pairs) == 520
     cur_idx, done_idx = 510, 517
     p_cur, p_done = pairs[cur_idx], pairs[done_idx]

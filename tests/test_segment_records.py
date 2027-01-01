@@ -12,10 +12,10 @@ import json
 
 import pytest
 
+from segment_fixture import pair_segments
 from wuwaterm_client import manuscript
 from wuwaterm_client import segment_records as sr
 from wuwaterm_client import semantic_session as sessions
-from wuwaterm_client.segmentation import pair_segments
 from wuwaterm_client.document.edit_store import DocumentEditStore
 from wuwaterm_client.document.ownership import Document
 

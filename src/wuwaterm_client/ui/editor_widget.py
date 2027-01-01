@@ -189,14 +189,17 @@ class LosslessEditor(QPlainTextEdit):
         self.verticalScrollBar().setValue(state["vertical"])
         self.horizontalScrollBar().setValue(state["horizontal"])
 
-    def _simple_splice(self, start: int, end: int, inserted: str) -> bool:
-        # Keep Qt's full verification for composition, rewritten characters
-        # and breaks that may fold across either boundary.
-        around = self._raw[max(0, start - 1):end + 1]
-        return (not self._ime_active and "\r" not in around and "\n" not in around
-                and "\r" not in inserted and "\n" not in inserted
+    @staticmethod
+    def _safe_local_splice(raw: str, start: int, end: int, inserted: str) -> bool:
+        around = raw[max(0, start - 1):end + 1]
+        return ("\r" not in around and "\r" not in inserted
                 and _FAST_SAFE_CHARS.fullmatch(around) is not None
                 and _FAST_SAFE_CHARS.fullmatch(inserted) is not None)
+
+    def _simple_splice(self, start: int, end: int, inserted: str) -> bool:
+        # Keep Qt's full verification for composition, rewritten characters
+        # and CR breaks that may fold across either boundary; plain LF is 1:1.
+        return not self._ime_active and self._safe_local_splice(self._raw, start, end, inserted)
 
     def can_display(self, raw: str, *, splice: tuple[int, int, str] | None = None) -> bool:
         """Check whether Qt represents ``raw`` losslessly without building a widget."""
@@ -215,7 +218,77 @@ class LosslessEditor(QPlainTextEdit):
         doc.clear()
         return ok
 
-    def set_raw_text(self, raw: str, *, keep_view: bool = False, changes=()) -> None:
+    def _try_apply_sequential_splices(self, raw: str, splices: Sequence[tuple[int, int, str]]) -> bool:
+        """Apply sequential native splices directly to QTextDocument when all are local-safe."""
+        if not splices or self._ime_active:
+            return False
+        if len(splices) == 1:
+            a, b, inserted = splices[0]
+            if (not (0 <= a <= b <= len(self._raw))
+                    or not self._safe_local_splice(self._raw, a, b, inserted)
+                    or len(self._raw) - (b - a) + len(inserted) != len(raw)
+                    or raw[a:a + len(inserted)] != inserted):
+                return False
+            cursor = self.textCursor()
+            anchor, head = map(self.raw_offset_at_position, (cursor.anchor(), cursor.position()))
+            top = self.raw_offset_at_top()
+            ranges = [(min(anchor, head), max(anchor, head)), (top, top)]
+            if (mark := self.bookmark) is not None:
+                ranges.append(mark)
+            mapped = [move_span(span, [(a, b, len(inserted))]) for span in ranges]
+            cursor.setPosition(self.position_of_raw_offset(a))
+            cursor.setPosition(self.position_of_raw_offset(b), QTextCursor.MoveMode.KeepAnchor)
+            cursor.insertText(inserted)
+            self._update_raw(raw, a, b)
+            self._restore_mapped_view(cursor, anchor, head, mapped)
+            return True
+        if len(splices) > 32:
+            return False
+        # Validate all sequential splices on intermediate states before touching Qt.
+        steps: list[tuple[int, int, str, str]] = []
+        cur = self._raw
+        for a, b, inserted in splices:
+            if not (0 <= a <= b <= len(cur)) or not self._safe_local_splice(cur, a, b, inserted):
+                return False
+            cur = cur[:a] + inserted + cur[b:]
+            steps.append((a, b, inserted, cur))
+        if cur != raw:
+            return False
+        cursor = self.textCursor()
+        anchor, head = map(self.raw_offset_at_position, (cursor.anchor(), cursor.position()))
+        top = self.raw_offset_at_top()
+        ranges = [(min(anchor, head), max(anchor, head)), (top, top)]
+        if (mark := self.bookmark) is not None:
+            ranges.append(mark)
+        mapped = ranges
+        for a, b, inserted, _ in steps:
+            mapped = [move_span(span[:2], [(a, b, len(inserted))]) for span in mapped]
+        cursor.beginEditBlock()
+        try:
+            for a, b, inserted, next_raw in steps:
+                cursor.setPosition(self.position_of_raw_offset(a))
+                cursor.setPosition(self.position_of_raw_offset(b), QTextCursor.MoveMode.KeepAnchor)
+                cursor.insertText(inserted)
+                self._update_raw(next_raw, a, b)
+        finally:
+            cursor.endEditBlock()
+        self._restore_mapped_view(cursor, anchor, head, mapped)
+        return True
+
+    def _restore_mapped_view(self, cursor: QTextCursor, anchor: int, head: int, mapped: list) -> None:
+        (start, end, _), (top, _, _), *rest = mapped
+        if rest:
+            self.bookmark = tuple(rest[0][:2])
+        if anchor == head:
+            start = end
+        elif anchor > head:
+            start, end = end, start
+        cursor.setPosition(self.position_of_raw_offset(start))
+        cursor.setPosition(self.position_of_raw_offset(end), QTextCursor.MoveMode.KeepAnchor)
+        self.setTextCursor(cursor)
+        self.scroll_to_raw_offset(top)
+
+    def set_raw_text(self, raw: str, *, keep_view: bool = False, changes=(), splices=()) -> None:
         """Show ``raw``. ``keep_view`` is for an edit of the open document: only
         what differs is replaced, so the reading position and the caret stay."""
         if not keep_view:
@@ -227,6 +300,8 @@ class LosslessEditor(QPlainTextEdit):
         local = False
         self._setting = True
         try:
+            if keep_view and splices and self._try_apply_sequential_splices(raw, splices):
+                return
             mapped = change = None
             if keep_view and changes and not self._ime_active:
                 # One document mutation, even when hundreds of passages change.
@@ -262,17 +337,7 @@ class LosslessEditor(QPlainTextEdit):
             else:
                 self._update_raw(raw, *change[:2])
             if mapped:
-                (start, end, _), (top, _, _), *rest = mapped
-                if rest:
-                    self.bookmark = tuple(rest[0][:2])
-                if anchor == head:
-                    start = end
-                elif anchor > head:
-                    start, end = end, start
-                cursor.setPosition(self.position_of_raw_offset(start))
-                cursor.setPosition(self.position_of_raw_offset(end), QTextCursor.MoveMode.KeepAnchor)
-                self.setTextCursor(cursor)
-                self.scroll_to_raw_offset(top)
+                self._restore_mapped_view(cursor, anchor, head, mapped)
         finally:
             self._setting = False
 

@@ -17,7 +17,7 @@ from PySide6.QtCore import QSize  # noqa: E402
 from PySide6.QtWidgets import QListView  # noqa: E402
 
 from wuwaterm_client import manuscript, segment_records as sr  # noqa: E402
-from wuwaterm_client.segmentation import pair_segments  # noqa: E402
+from segment_fixture import pair_segments  # noqa: E402
 from wuwaterm_client.ui import review_models, review_states  # noqa: E402
 from wuwaterm_client.ui.review_models import (  # noqa: E402
     _SIZE_CACHE_EVICT,
@@ -25,37 +25,34 @@ from wuwaterm_client.ui.review_models import (  # noqa: E402
 )
 
 
-def test_delegate_size_cache_holds_a_2000_segment_document_and_evicts_incrementally(
+def test_delegate_size_cache_evicts_incrementally_at_lightweight_cap(
     qapp,
 ) -> None:
-    """2000 segments produce 4002 rows; the cache must hold them without a wipe.
-
-    A full clear re-measured every row on the next layout, which is the stall the
-    old 4096-entry ceiling produced just past that size.
-    """
+    """Large review lists use uniformItemSizes(True), so the wrapping delegate
+    cache stays lightweight and evicts oldest entries incrementally."""
     view = QListView()
     delegate = review_models.CachedRowDelegate(view)
     view.resize(320, 480)
     view.show()
     qapp.processEvents()
     try:
-        assert review_models._MAX_SIZE_CACHE >= 8192
+        cap = review_models._MAX_SIZE_CACHE
+        assert cap <= 1024
         model = review_models.ReviewListModel(view)
-        model.set_rows([ReviewRow(text=f"row {i}", state=review_states.VERIFIED) for i in range(4002)])
+        model.set_rows([ReviewRow(text=f"row {i}", state=review_states.VERIFIED) for i in range(cap)])
         view.setModel(model)
         metrics = view.fontMetrics()
         font_key = (view.font().family(), float(view.font().pointSizeF()))
 
-        # Measure a distinct text per row: 4002 entries, none evicted.
-        for i in range(4002):
+        for i in range(cap):
             delegate._measure(view, metrics, font_key, f"row {i}", False)
-        assert len(delegate._size_cache) == 4002
+        assert len(delegate._size_cache) == cap
 
         # Past the ceiling only the oldest entries go, and the newest survive.
-        overflow = review_models._MAX_SIZE_CACHE + _SIZE_CACHE_EVICT
-        for i in range(4002, overflow):
+        overflow = cap + _SIZE_CACHE_EVICT
+        for i in range(cap, overflow):
             delegate._measure(view, metrics, font_key, f"row {i}", False)
-        assert 0 < len(delegate._size_cache) <= review_models._MAX_SIZE_CACHE
+        assert 0 < len(delegate._size_cache) <= cap
         newest_key = (view.viewport().width(), font_key[0], font_key[1], False, f"row {overflow - 1}")
         assert delegate._size_cache.get(newest_key) is not None
         assert isinstance(delegate._size_cache[newest_key], QSize)
@@ -428,3 +425,194 @@ def test_hidden_term_review_waits_for_the_track_or_navigation(qapp, monkeypatch)
         assert view._terms is None and len(calls) == 2
     finally:
         view.close()
+
+
+def test_reopening_hidden_inspector_avoids_reset_double_sort_structure_plan_and_hidden_tm(
+    qapp, monkeypatch,
+) -> None:
+    """Re-expanding the review panel after a hidden edit must diff into the retained
+    findings model, skip structure.plan()/batches(), skip redundant sort(0) and
+    skip hidden TM refreshes."""
+    from wuwaterm_client import structure
+    from wuwaterm_client.api import ApiClient
+    from wuwaterm_client.ui.manuscript_view import TRACK_TERMS, ManuscriptView
+
+    payload, basis = _build_populated_payload(20)
+    view = ManuscriptView(ApiClient(None))
+    view.resize(1280, 760)
+    view.show()
+    qapp.processEvents()
+    findings_spy = _ModelSignalSpy(view.terms_page.findings)
+    try:
+        # Large review lists all use O(1) uniform row sizing.
+        for listing in (
+            view.segments_page.segment_list,
+            view.segments_page.segment_choices,
+            view.layers_card.l1_list,
+            view.terms_page.ambiguous_list,
+            view.terms_page.findings,
+        ):
+            assert listing.uniformItemSizes()
+
+        view._controller.reviews.capabilities = frozenset()
+        view._term_basis = basis
+        view._replace_document(payload)
+        view._controller.edits.records(view._term_basis)
+        view._show_track(TRACK_TERMS)
+        all_idx = view.terms_page.term_filter_combo.findData("all")
+        if all_idx >= 0:
+            view.terms_page.term_filter_combo.setCurrentIndex(all_idx)
+        view._show_segment_term_report()
+        qapp.processEvents()
+        initial_rows = view.terms_page.findings.source_model.rowCount()
+        assert initial_rows > 0
+
+        plan_calls: list[int] = []
+        orig_plan = structure.plan
+
+        def tracked_plan(*args, **kwargs):
+            plan_calls.append(1)
+            return orig_plan(*args, **kwargs)
+
+        sort_calls: list[int] = []
+        proxy = view.terms_page.findings.proxy_model
+        orig_super_sort = type(proxy).mro()[1].sort
+
+        def tracked_sort(self, column, order=None):
+            if self is proxy:
+                sort_calls.append(column)
+            return orig_super_sort(self, column) if order is None else orig_super_sort(self, column, order)
+
+        tm_calls: list[int] = []
+        orig_tm = view._refresh_tm_panel
+
+        def tracked_tm(*args, **kwargs):
+            tm_calls.append(1)
+            return orig_tm(*args, **kwargs)
+
+        monkeypatch.setattr(structure, "plan", tracked_plan)
+        monkeypatch.setattr(view, "_refresh_tm_panel", tracked_tm)
+        # Count actual QSortFilterProxyModel.sort invocations on findings proxy.
+        orig_proxy_sort = proxy.sort
+
+        def spy_sort(column, order=None):
+            before = (proxy.sortColumn(), proxy.sortOrder(), proxy.dynamicSortFilter())
+            res = orig_proxy_sort(column) if order is None else orig_proxy_sort(column, order)
+            if not (column == before[0] and (order is None or order == before[1]) and before[2]):
+                sort_calls.append(column)
+            return res
+
+        monkeypatch.setattr(proxy, "sort", spy_sort)
+
+        findings_spy.reset()
+        view.set_inspector_visible(False)
+        qapp.processEvents()
+        # Edit one segment while the inspector is hidden.
+        view.target_edit.textCursor().insertText("!")
+        view._refresh_derived()
+        qapp.processEvents()
+
+        # Model was NOT reset/cleared while hidden.
+        assert findings_spy.snapshot()["model_reset_count"] == 0
+        assert view.terms_page.findings.source_model.rowCount() == initial_rows
+
+        # Re-expand the inspector.
+        tm_calls.clear()
+        view.set_inspector_visible(True)
+        qapp.processEvents()
+
+        snap = findings_spy.snapshot()
+        assert snap["model_reset_count"] == 0
+        assert snap["touched_ratio"] < 0.25, snap
+        assert plan_calls == [], "render_structure must not call structure.plan()"
+        assert sort_calls == [], "already-sorted proxy must not re-run sort(0)"
+        assert tm_calls == [], "_show_review must not refresh hidden TM panel"
+    finally:
+        findings_spy.close()
+        view._derived_timer.stop()
+        view._caret_timer.stop()
+        view._recovery_timer.stop()
+        view.confirm_discard = lambda: True
+        view.close()
+        view.deleteLater()
+        qapp.processEvents()
+
+
+def test_deferred_consistency_lqa_runs_off_thread_and_guards_stale_revisions(
+    qapp, tmp_path, monkeypatch,
+) -> None:
+    """When an asyncio loop is active, expanding the terms track offloads full-document
+    LQA scan via asyncio.to_thread and drops results superseded by a newer edit."""
+    import asyncio
+    import threading
+    from wuwaterm_client import consistency_lqa as clqa, strings, termbase as tb
+    from wuwaterm_client.api import ApiClient
+    from wuwaterm_client.document.ownership import Document
+    from wuwaterm_client.ui.manuscript_view import ManuscriptView
+
+    async def scenario() -> None:
+        store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2027-01-01T00:00:00Z")
+        view = ManuscriptView(ApiClient(None), termbase_store=store)
+        try:
+            src_parts = ["秧秧：请看这里。", "秧秧：快跟我来。", "秧秧：等等我。"]
+            tgt_parts = ["Yangyang: Look over here.", "Yanyang: Follow me quickly.", "Yanyang: Wait for me."]
+            src = "\n\n".join(src_parts)
+            tgt = "\n\n".join(tgt_parts)
+            alignments = []
+            s_at = t_at = 0
+            for sp, tp in zip(src_parts, tgt_parts, strict=True):
+                alignments.append({
+                    "source": {"start": s_at, "end": s_at + len(sp), "text": sp},
+                    "target": {"start": t_at, "end": t_at + len(tp), "text": tp},
+                })
+                s_at += len(sp) + 2
+                t_at += len(tp) + 2
+            payload = manuscript.empty_workfile()
+            payload.update(source=src, target=tgt, direction="en", alignments=alignments)
+            view.set_inspector_visible(False)
+            view._replace_document(payload, None, Document.reopen(src, tgt, alignments=alignments))
+
+            started = asyncio.Event()
+            release = threading.Event()
+            threads: list[int] = []
+            real_scan = clqa.scan_consistency_lqa
+            loop = asyncio.get_running_loop()
+
+            def gated_scan(*args, **kwargs):
+                threads.append(threading.get_ident())
+                loop.call_soon_threadsafe(started.set)
+                assert release.wait(timeout=5)
+                return real_scan(*args, **kwargs)
+
+            monkeypatch.setattr(clqa, "scan_consistency_lqa", gated_scan)
+
+            # Expand inspector: returns immediately while scan runs in worker thread.
+            view.set_inspector_visible(True)
+            assert view._consistency_scan_task is not None
+            await asyncio.wait_for(started.wait(), timeout=5)
+            assert threads and threads[-1] != threading.get_ident()
+            release.set()
+            await view._consistency_scan_task
+            assert view.layers_card.consistency_overview.text() == strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT.format(n=1)
+
+            # Supersede an in-flight scan with an edit before release: stale scan is dropped.
+            started.clear()
+            release.clear()
+            view.set_inspector_visible(False)
+            view.target_edit.textCursor().insertText(" ")
+            view._refresh_derived()
+            view.set_inspector_visible(True)
+            stale_task = view._consistency_scan_task
+            assert stale_task is not None
+            await asyncio.wait_for(started.wait(), timeout=5)
+            rev_before_edit = view._controller.consistency_revision
+            view.target_edit.textCursor().insertText("!")
+            assert view._controller.consistency_revision != rev_before_edit
+            release.set()
+            await stale_task
+            assert view.consistency_card.rendered_revision != rev_before_edit
+        finally:
+            view.cancel_background_work(clear_recovery_draft=True)
+            view.close()
+
+    asyncio.run(scenario())
