@@ -71,7 +71,8 @@ def ownership_of(value: Mapping[str, Any], *, key=None) -> Document:
                 for i in (value.get("progress") or {}).get("completed", ())
                 if i < len(records) and sr.content_current(records[i], value)]
     return Document.open(value["source"], value["target"], key=key, alignments=value.get("alignments"),
-                         confirmed=finished).restore(value.get("paragraph_protection"))
+                         confirmed=finished, format_envelope=value.get("format_envelope")).restore(
+                             value.get("paragraph_protection"))
 
 
 def _splices(side: str, before: str, after: str, edits: list[tuple[Any, ...]] | None):
@@ -154,7 +155,8 @@ class DocumentEditStore:
         saved = "translation_state" in payload
         state = payload.pop("translation_state", None)
         if saved:
-            read = decode(state, value["source"], value["target"], value.get("paragraph_protection"))
+            read = decode(state, value["source"], value["target"], value.get("paragraph_protection"),
+                          format_envelope=value.get("format_envelope"))
         if read and (read.source, read.target) != (value["source"], value["target"]):
             read = None
         self.ownership = read or ownership_of(payload)

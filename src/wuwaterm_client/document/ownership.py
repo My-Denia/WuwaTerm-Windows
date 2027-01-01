@@ -85,12 +85,12 @@ class Document:
         return cls(source, target, session, {"step_id": session.step_id})
 
     @classmethod
-    def reopen(cls, source, target, alignments=None, confirmed=()):
-        return cls.open(source, target, alignments=alignments, confirmed=confirmed)
+    def reopen(cls, source, target, alignments=None, confirmed=(), *, format_envelope=None):
+        return cls.open(source, target, alignments=alignments, confirmed=confirmed, format_envelope=format_envelope)
 
     @classmethod
-    def seed(cls, source, target="", units=()):
-        return cls.open(source, target, units=units)
+    def seed(cls, source, target="", units=(), *, format_envelope=None):
+        return cls.open(source, target, units=units, format_envelope=format_envelope)
 
     def fork(self):
         """Isolate a speculative replacement from the visible document."""

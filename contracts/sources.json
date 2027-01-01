@@ -1,10 +1,10 @@
 {
   "core": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "0661025de3e740ba0eebfe816f75948262aaf4ce",
+    "commit": "f1b79505a89b5b0d76c3fd9f558cb917d7725831",
     "files": {
       "src/wuwaterm_api/__init__.py": "899c04b074cc81c315c5d97c951bc26046d23abd10d0fb0f7ebb3dfed0dc47c6",
-      "docs/api/openapi.json": "f6322ac34766095288f871b97147906aad54fa3c8ce80d51ef8187e463097bff",
+      "docs/api/openapi.json": "ebf2d776b68786c0fd72b6c87be54f3e75c553e2df21a94fd23eb3f95bb4a8b4",
       "contracts/established-renderings-v1.json": "0ad431f3fd22ea6171c8e3bba1a32c306f02368ee1654eb70772b1d22f6fd787",
       "contracts/segmentation-v1.json": "23886d22236e69ac44c2d824ac95d0c0d24a137596015fa3715b9567a425ab8a",
       "contracts/structured-formats-v1/cases.json": "632804d84fc340dd7162e618925d288c2ce993226d53862b29d2cc188f955d16",
@@ -34,13 +34,13 @@
   },
   "web": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "67e823d0c912a9f662a3663a4dfb4659b8d91e97",
+    "commit": "3118d5c61fadd6edfa80dfad1335fae0e545e857",
     "subdirectory": "web",
     "files": {
       "contracts/workbench-state/cases.json": "226368210e557d061f02fbb0fb1a48e215d050668a5cdb2fa42329c4af71e8c2",
       "contracts/workbench-state/duplicate-attribution.json": "9b8d6211a4bb9fc10c17b4ba0ee419397810a4410263e95f7d1e97fe9be1d2f4",
-      "package.json": "ba7b5889dddb215592cb7c7f4f2805a19b6764b396017972670d63e0db711271",
-      "package-lock.json": "e06d3cdde60075d1f249fb96e9160ba4cb2c757236064c5af5fcdd1275c6b5fe",
+      "package.json": "a7fc74d0d437bc8c2d121c7360a2e10559364b841c0200dc9f6d2c5333546cce",
+      "package-lock.json": "287998c182f505c4424ca8440b7a7d70fe54a545bea418a9899b256be9679bf0",
       "lib/manuscript.js": "ef0003ff4675f2d5d45ba3370852506330a9ada8ece4559b6aab85b315598ffb",
       "lib/direction.js": "f8af9ecc19e8fa792c873985efa38c958de7f1a0f3d61d85b3549edf4090e0d7",
       "lib/review-report.js": "fc2b5ab5c5b47c0739fe8317dd754626f628a3950cc8b972f1562d24dc774fd9",
@@ -260,7 +260,7 @@
       "contracts/manuscript-v6/valid-v6-json-bigint.json": "4387256bbeef10ab02495f517edc2c3b5ea7380da9420fd49412ff1ee4173512",
       "contracts/manuscript-v6/valid-v6-protected.json": "ed752b6ba9bb729e8bdcc337c0388ba1cc72df222ca8dbd4d57e656f0b513649",
       "contracts/manuscript-v6/valid-v6-srt-bom-crlf.json": "63e97b2f245f5c148df4fa5bfe509b11eacae89792e636096c14f4de87aec7e2",
-      "lib/workbench-protection.ts": "ee9f9b99245af6f87e3b371a126ef3ae73cbb7bf32e69e98c91f2a1cbf464425",
+      "lib/workbench-protection.ts": "bb5959e279ed005039f23641dee75e579fcc3993dc45e9b22c4149b89a9cf335",
       "contracts/manuscript-v7/SPEC.md": "529fccfb94da758ba37ed2bc89cdf1ecb602bf76ba3f017b7b2c2628bff1d33f",
       "contracts/manuscript-v7/cases.json": "9f620d96bdfa839ee85cd8bb63e498a7a2aa0412f4e1e459141e1ce178261d46",
       "contracts/manuscript-v7/invalid-escaped-v7-format-duplicate.json": "32e15627e3925c0edf0066ff1981bda304a859012dc52273099fee25fe661f7a",
@@ -305,8 +305,8 @@
       "contracts/manuscript-v8/valid-v8-state-unreadable.json": "df5be03cea45008aefcfb701729951dc7d38d2f8d6cc4b55e38891efbccc8d13",
       "contracts/manuscript-v8/valid-v8-wide-characters.json": "de0b721ff5f5e0054350d32ea99d2fdc2e45b10b96d509cebcdc84543d33eb98",
       "contracts/manuscript-v8/valid-v8-with-v6-v7-fields.json": "546fb77b934f3837118910f41a25d53cfc50dd3929b1428aebd68bb8bf139123",
-      "lib/ownership.ts": "e7c6bf2b9d166b77aafe3d287c13a2409048cf01ed97fea41b8a33699b028d49",
-      "lib/ownership-state.ts": "94f520e99f9d396ca167a2b33a515aeff0a9e53dfbf1f0d4bed37ca17c3f61d1",
+      "lib/ownership.ts": "19429d994d92dfa2bcc850576aa58cc21f356090b9c9376370abff6d92fd5a63",
+      "lib/ownership-state.ts": "d829650c79a6873ed0e3f817189785b98b5a84fdbb28495646ce7f19497fe7e5",
       "lib/text-offsets.js": "99ab19b8d51d85ac3ee413632c70e76dbad313dcbf5cada287658b0f75f911d1"
     }
   }

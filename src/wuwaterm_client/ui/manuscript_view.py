@@ -4610,11 +4610,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.documentOpened.emit(name)
         return True
 
-    def _restore_structure(self) -> tuple[sf.StructuredEnvelope | None, str | None]:
+    def _restore_structure(self, stored: dict) -> tuple[sf.StructuredEnvelope | None, str]:
         """Only keep a reproducible skeleton alongside the two editable texts."""
-        stored = self._payload.get("format_envelope")
-        if stored is None:
-            return None, None
         parsed, _reason = restore_structured_envelope(stored)
         if parsed is None or not (self.source_edit.can_display(parsed.source)
                                   and self.target_edit.can_display(parsed.target)):
@@ -4623,7 +4620,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             # in every later save (the Web does the same). The original file on
             # disk still holds it, and the bilingual source and target stay
             # untouched.
-            self._payload["format_envelope"] = None
             return None, strings.MANUSCRIPT_SKELETON_REJECTED
         return parsed.envelope, strings.MANUSCRIPT_SKELETON_RESTORED
 
@@ -4670,15 +4666,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._path = path
         self._disk_baseline = (path, disk_digest) if path is not None else None
         edits = self._controller.edits
+        structure, notice = imported, None
+        if imported is None and value.get("format_envelope") is not None:
+            structure, notice = self._restore_structure(value["format_envelope"])
+            if structure is None:
+                value = dict(value, format_envelope=None)
         unreadable = edits.open_document(value, read)
+        self._structured = replace(imported, import_revision=edits.ownership.revision) if imported else structure
         self._show_payload(keep_view=False)
         self._controller.reviews.restore_semantic()
-        if imported is not None:
-            self._structured = replace(imported, import_revision=edits.ownership.revision)
-            self._payload["format_envelope"] = format_envelope_payload(imported)
-            notice = None
-        else:
-            self._structured, notice = self._restore_structure()
 
         # Resolve sparse progress before showing the new rows. The programmatic
         # caret move at offset zero is not a change of the user's reading place.
@@ -4893,8 +4889,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             target=parsed.target,
             direction=self._payload["direction"],
             alignments=parsed.alignments,
+            format_envelope=format_envelope_payload(parsed.envelope),
         )
-        cells = Document.seed(parsed.source, parsed.target, parsed.cell_pairs) if parsed.cell_pairs else None
+        cells = None
+        if parsed.cell_pairs:
+            cells = Document.seed(parsed.source, parsed.target, parsed.cell_pairs,
+                                  format_envelope=value["format_envelope"])
         self._replace_document(value, None, cells, imported=parsed.envelope)
         self.status_label.setText(notice)
         return True

@@ -1497,7 +1497,8 @@ def _encode_v8_workfile(payload: Mapping[str, Any], *, isolate: bool = True) -> 
             from .document.state import decode, encode
 
             key = hashlib.sha256(content.encode()).hexdigest()[:32]
-            doc = decode(state, validated["source"], validated["target"], validated["paragraph_protection"], key=key)
+            doc = decode(state, validated["source"], validated["target"], validated["paragraph_protection"],
+                         key=key, format_envelope=validated["format_envelope"])
             written["translation_state"] = encode(doc or ownership_of(validated, key=key), draft=False)
         return content, _isolate_written_workfile(validated) if isolate and from_memory else validated
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
