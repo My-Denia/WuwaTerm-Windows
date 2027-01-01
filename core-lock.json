@@ -2,31 +2,31 @@
   "schema": 1,
   "kind": "github-release",
   "repository": "My-Denia/WuwaTerm",
-  "version": "1.0.28",
-  "tag": "v1.0.28",
-  "source_commit": "f1b79505a89b5b0d76c3fd9f558cb917d7725831",
-  "filename": "wuwaterm-1.0.28-py3-none-any.whl",
-  "sha256": "3c94ae033257ba59b4bb3d1bbd58df3085a41c783bfcddea10ac1a3889d52c9e",
-  "url": "https://github.com/My-Denia/WuwaTerm/releases/download/v1.0.28/wuwaterm-1.0.28-py3-none-any.whl",
+  "version": "1.0.29",
+  "tag": "v1.0.29",
+  "source_commit": "4c6b93dd3b138f845628afcc82be63844e04778b",
+  "filename": "wuwaterm-1.0.29-py3-none-any.whl",
+  "sha256": "ff4362922d00ab6659dfb450dfbe49a394ed21500e8f813fab9185bac3985ed0",
+  "url": "https://github.com/My-Denia/WuwaTerm/releases/download/v1.0.29/wuwaterm-1.0.29-py3-none-any.whl",
   "kernel_version": "0.4.0",
-  "kernel_wheel_version": "0.4.31",
+  "kernel_wheel_version": "0.4.32",
   "native_kernels": {
     "win_amd64": {
-      "filename": "wuwaterm_text_kernel-0.4.31-cp311-abi3-win_amd64.whl",
-      "sha256": "116183ce1670a10a2731161868a432d902b33ffa0d745aa584eddb1a1b405082",
-      "url": "https://github.com/My-Denia/WuwaTerm/releases/download/v1.0.28/wuwaterm_text_kernel-0.4.31-cp311-abi3-win_amd64.whl"
+      "filename": "wuwaterm_text_kernel-0.4.32-cp311-abi3-win_amd64.whl",
+      "sha256": "e47693233c7ec9bdf804a3dfd69f7f5fb1903ccc5d28fc9025e2492b023a14f7",
+      "url": "https://github.com/My-Denia/WuwaTerm/releases/download/v1.0.29/wuwaterm_text_kernel-0.4.32-cp311-abi3-win_amd64.whl"
     },
     "manylinux": {
-      "filename": "wuwaterm_text_kernel-0.4.31-cp311-abi3-manylinux_2_34_x86_64.whl",
-      "sha256": "e49fedfe252110cca5480637a06b103b0f1d41b5cb913d24fb5fb2a0bcf8784f",
-      "url": "https://github.com/My-Denia/WuwaTerm/releases/download/v1.0.28/wuwaterm_text_kernel-0.4.31-cp311-abi3-manylinux_2_34_x86_64.whl"
+      "filename": "wuwaterm_text_kernel-0.4.32-cp311-abi3-manylinux_2_34_x86_64.whl",
+      "sha256": "a8a212461758c4433da0ffd50c24dde5078303e2672b7640e5225363c934bae0",
+      "url": "https://github.com/My-Denia/WuwaTerm/releases/download/v1.0.29/wuwaterm_text_kernel-0.4.32-cp311-abi3-manylinux_2_34_x86_64.whl"
     }
   },
   "windows_bundle": {
-    "filename": "wuwaterm-core-1.0.28-windows-x64.zip",
-    "sha256": "48ad4bf5220afefbca00707f37d14a48d8a25c55fb8f5c59888b2346b9143c2e",
-    "size": 24833620,
+    "filename": "wuwaterm-core-1.0.29-windows-x64.zip",
+    "sha256": "895231fcfed223bd6a42837baaee80d616548e6de1c355ff9e547d61ff13900a",
+    "size": 24835775,
     "entrypoint": "wuwaterm-core.exe",
-    "web_version": "1.1.22"
+    "web_version": "1.1.23"
   }
 }

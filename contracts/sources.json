@@ -1,10 +1,10 @@
 {
   "core": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "f1b79505a89b5b0d76c3fd9f558cb917d7725831",
+    "commit": "4c6b93dd3b138f845628afcc82be63844e04778b",
     "files": {
       "src/wuwaterm_api/__init__.py": "899c04b074cc81c315c5d97c951bc26046d23abd10d0fb0f7ebb3dfed0dc47c6",
-      "docs/api/openapi.json": "ebf2d776b68786c0fd72b6c87be54f3e75c553e2df21a94fd23eb3f95bb4a8b4",
+      "docs/api/openapi.json": "2b701cbea7727f285a47a1c91d37b79a411fb5647ec0e42f17f696e7d3464bab",
       "contracts/established-renderings-v1.json": "0ad431f3fd22ea6171c8e3bba1a32c306f02368ee1654eb70772b1d22f6fd787",
       "contracts/segmentation-v1.json": "23886d22236e69ac44c2d824ac95d0c0d24a137596015fa3715b9567a425ab8a",
       "contracts/structured-formats-v1/cases.json": "632804d84fc340dd7162e618925d288c2ce993226d53862b29d2cc188f955d16",
@@ -34,13 +34,13 @@
   },
   "web": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "3118d5c61fadd6edfa80dfad1335fae0e545e857",
+    "commit": "906577a96ea21a08ea13e40ba3c2305471aa5d9b",
     "subdirectory": "web",
     "files": {
       "contracts/workbench-state/cases.json": "226368210e557d061f02fbb0fb1a48e215d050668a5cdb2fa42329c4af71e8c2",
       "contracts/workbench-state/duplicate-attribution.json": "9b8d6211a4bb9fc10c17b4ba0ee419397810a4410263e95f7d1e97fe9be1d2f4",
-      "package.json": "a7fc74d0d437bc8c2d121c7360a2e10559364b841c0200dc9f6d2c5333546cce",
-      "package-lock.json": "287998c182f505c4424ca8440b7a7d70fe54a545bea418a9899b256be9679bf0",
+      "package.json": "bf5fa3e130d2beb7913be46118672184a30836822b5ade1e536ef5de34079755",
+      "package-lock.json": "fb0b05a51d56293d797f10fefa4d8ab9054d8d9928016a8d245dab92723bf0ce",
       "lib/manuscript.js": "ef0003ff4675f2d5d45ba3370852506330a9ada8ece4559b6aab85b315598ffb",
       "lib/direction.js": "f8af9ecc19e8fa792c873985efa38c958de7f1a0f3d61d85b3549edf4090e0d7",
       "lib/review-report.js": "fc2b5ab5c5b47c0739fe8317dd754626f628a3950cc8b972f1562d24dc774fd9",
