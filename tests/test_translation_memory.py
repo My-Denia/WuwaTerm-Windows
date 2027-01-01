@@ -1633,6 +1633,32 @@ def test_few_shot_stratified_trigrams_prevent_rare_clause_starvation(tmp_path):
     )
     assert {ref["source"] for ref in refs_with_short_and_2k} == {base_text + "。", base_text + "！"}
 
+    # Even when pass 1 hits a valid but lower-similarity fresh short entry
+    # (query[:32], Jaccard ~0.394) alongside a stale r0 exact entry, one extra
+    # higher-df stratified pass still recovers both higher-scoring long entries
+    # (~0.584) ahead of the short hit for both limit=3 and limit=1.
+    one_char_edits = ("倀", "倂", "倄", "倆", "倈", "倊", "倌", "倎")
+    one_char_query = "".join(blk[:4] + ed + blk[5:] for blk, ed in zip(base_blocks, one_char_edits, strict=True))
+    short_prefix = one_char_query[:32]
+    low_score_store = tm.TranslationMemory(tmp_path / "tm_low_score_short.sqlite3", clock=lambda: STAMP)
+    low_score_store.add(base_text + "。", "Long A", "en", terms_db_revision="r1", game_version="4.0")
+    low_score_store.add(base_text + "！", "Long B", "en", terms_db_revision="r1", game_version="4.0")
+    low_score_store.add(short_prefix, "Short prefix ref", "en", terms_db_revision="r1", game_version="4.0")
+    low_score_store.add(one_char_query, "Stale exact r0", "en", terms_db_revision="r0", game_version="3.0")
+
+    refs_limit3 = low_score_store.select_tm_few_shot_references(
+        one_char_query, "en", current_terms_db_revision="r1", current_game_version="4.0", limit=3,
+    )
+    assert [ref["source"] for ref in refs_limit3] == [
+        base_text + "。",
+        base_text + "！",
+        short_prefix,
+    ]
+    refs_limit1 = low_score_store.select_tm_few_shot_references(
+        one_char_query, "en", current_terms_db_revision="r1", current_game_version="4.0", limit=1,
+    )
+    assert [ref["source"] for ref in refs_limit1] == [base_text + "。"]
+
 
 def test_few_shot_chunked_dispatch_preserves_stronger_provenance_across_10k_boundary():
     """Chunking past MAX_TM_ENTRIES (10,000 -> 10,001) must keep a verified,

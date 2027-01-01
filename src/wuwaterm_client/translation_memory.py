@@ -1671,9 +1671,11 @@ class TranslationMemory:
 
             # Rank each unique query strictly against its own candidates. If Rust
             # returns zero valid references while unqueried source_text trigrams
-            # remain, query them in stratified FTS5 batches of 16 (jumping past
-            # failed df floors first) until a valid reference is found or all
-            # remaining trigrams are exhausted — zero full-table scans or temp sorts.
+            # remain, keep querying remaining trigrams in stratified FTS5 batches
+            # of 16 (jumping past failed df floors first). If pass 1 returned only
+            # similar hits without exhausting limit (or with higher-df trigrams
+            # remaining), run one extra higher-df/stratified pass so a lower-score
+            # short hit cannot hide higher-overlap references.
             for text in unique_sources:
                 query = {
                     "source": text,
@@ -1686,7 +1688,20 @@ class TranslationMemory:
                 hits = self._dispatch_few_shot_single([rows_by_id[rid] for rid in sorted(seen_ids)], query)
                 remaining = per_source_remaining[text]
                 prev_max_df = per_source_max_df[text]
-                while not hits and eff_limit > 0 and remaining:
+                extra_pass_done = False
+                while eff_limit > 0 and remaining and (
+                    not hits
+                    or (
+                        not extra_pass_done
+                        and all(hit["match_kind"] == "similar" for hit in hits)
+                        and (
+                            len(hits) < eff_limit
+                            or any(df_cache[t] > prev_max_df for t in remaining)
+                        )
+                    )
+                ):
+                    if hits:
+                        extra_pass_done = True
                     higher_df = [t for t in remaining if df_cache[t] > prev_max_df]
                     pool = higher_df if higher_df else remaining
                     next_tris = _select_stratified_trigrams(pool, df_cache)
