@@ -738,29 +738,31 @@ class TermsView(QWidget):
     def _is_a_sentence(raw: str) -> bool:
         return "\n" in raw or "\r" in raw or len(raw.strip()) > MAX_TERM_LENGTH
 
-    def _start_lookup(self, coro: Awaitable[Any], on_result: Callable[[Any], None]) -> None:
+    def _start_lookup(self, request: Callable[[], Awaitable[Any]], on_result: Callable[[Any], None]) -> None:
         generation = self._bump_request_generation()
         if self._manuscript_context is not None:
             self._manuscript_context_generation = generation
         self._begin_loading()
-        self._task = asyncio.ensure_future(self._run_lookup(generation, coro, on_result))
+        self._task = asyncio.ensure_future(self._run_lookup(generation, request, on_result))
 
     def _start_search(self, query: str) -> None:
-        self._start_lookup(self._api_client.lookup_terms(query), self._render_result)
+        self._start_lookup(lambda: self._api_client.lookup_terms(query), self._render_result)
 
     def _start_localized_search(self, query: str, source_lang: str) -> None:
-        coro = (
-            self._api_client.lookup_localized_terms(query, source_lang, limit=LOCALIZED_TERM_LIMIT, match="candidates")
-            if self._localized_candidates_available()
-            else self._api_client.lookup_localized_terms(query, source_lang, limit=LOCALIZED_TERM_LIMIT)
-        )
-        self._start_lookup(coro, self._render_localized_result)
+        def request() -> Awaitable[Any]:
+            if self._localized_candidates_available():
+                return self._api_client.lookup_localized_terms(
+                    query, source_lang, limit=LOCALIZED_TERM_LIMIT, match="candidates"
+                )
+            return self._api_client.lookup_localized_terms(query, source_lang, limit=LOCALIZED_TERM_LIMIT)
+
+        self._start_lookup(request, self._render_localized_result)
 
     async def _run_lookup(
-        self, generation: int, coro: Awaitable[Any], on_result: Callable[[Any], None]
+        self, generation: int, request: Callable[[], Awaitable[Any]], on_result: Callable[[Any], None]
     ) -> None:
         try:
-            result = await coro
+            result = await request()
         except ClientError as exc:
             if exc.code == ERROR_CANCELLED:
                 if generation == self._manuscript_context_generation:
