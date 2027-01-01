@@ -20,11 +20,13 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ## 版本与接口兼容
 
-本仓库的 Windows 客户端版本为 **1.1.17**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
+本仓库的 Windows 客户端版本为 **1.1.18**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
 
-### [1.1.17 的变化](releases/1.1.17.md)
+### [1.1.18 的变化](releases/1.1.18.md)
 
-原稿被其他窗口或程序改动后，保存前会提示你另存或确认覆盖。恢复草稿后首次保存到原路径时也会提示。从 CSV 或 TSV 导入后，补写空白译文时，工作台会根据可核验的表格行自动配对。普通稿件中分别新增的原文和译文需手动配对。只有手动确认的译文才会写入翻译记忆。清空从 CSV 或 TSV 导入的译文后，导出的单元格会保持为空。
+普通稿件中分别新增的原文和译文不会自动配对，可在「对照检查」中手动配对。补写 CSV 或 TSV 的空白译文时，工作台能核验原表行与空位的对应关系才会自动配对。要把译文写入翻译记忆，仍需点击「确认当前段存入记忆」。
+
+审校列表局部刷新时会保留仍在列表中的选中项。翻译记忆管理窗口按页加载搜索结果。
 
 [各版更新说明](releases/) · [历史版本与下载](https://github.com/My-Denia/WuwaTerm-Windows/releases)
 
@@ -51,11 +53,11 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 可从 [WuwaTerm Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载便携压缩包及同次发布的 `SHA256SUMS`；也可按[开发与构建文档](docs/development.md#构建与测试)自行构建。
 
-1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.1.17-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
+1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.1.18-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
 2. 核对校验和，再解压：
 
 ```powershell
-Get-FileHash .\WuwaTerm-1.1.17-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\WuwaTerm-1.1.18-windows-x64.zip -Algorithm SHA256
 ```
 
    将输出与 `SHA256SUMS` 中该文件的哈希比对，不一致时不要解压。
