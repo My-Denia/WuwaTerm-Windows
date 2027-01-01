@@ -66,7 +66,6 @@ _FEW_SHOT_STRATA: Final = 8
 _FEW_SHOT_PER_STRATUM: Final = 2
 _FEW_SHOT_MAX_TRIGRAMS: Final = _FEW_SHOT_STRATA * _FEW_SHOT_PER_STRATUM
 _FEW_SHOT_CANDIDATE_LIMIT: Final = 50
-_FEW_SHOT_FALLBACK_SCAN_LIMIT: Final = 2_000
 _FEW_SHOT_MAX_TOTAL_SCALARS: Final = 1_200
 _SPECIAL_CASEFOLD_MERGE_CAP: Final = 512
 _FEW_SHOT_ELIGIBLE: Final = (
@@ -1299,6 +1298,25 @@ class TranslationMemory:
         return tuple(self.few_shot_batch([source], direction, current_terms_db_revision,
                                          current_game_version, limit)[0])
 
+    @staticmethod
+    def _fts_few_shot_ids(
+        connection: sqlite3.Connection,
+        trigrams: Sequence[str],
+        direction: str,
+        sql_terms: str | None,
+        sql_game: str | None,
+    ) -> list[int]:
+        expr = "source_text : (" + " OR ".join(_fts_quote(t) for t in trigrams) + ")"
+        return [
+            row[0]
+            for row in connection.execute(
+                f"SELECT f.rowid FROM tm_fts f CROSS JOIN tm_entries e ON e.id = f.rowid"
+                f" WHERE tm_fts MATCH ? AND e.direction = ? AND {_FEW_SHOT_ELIGIBLE_E}"
+                f" ORDER BY bm25(tm_fts) LIMIT ?",
+                (expr, direction, sql_terms, sql_terms, sql_game, sql_game, _FEW_SHOT_CANDIDATE_LIMIT),
+            )
+        ]
+
     def _few_shot_candidates(
         self,
         connection: sqlite3.Connection,
@@ -1308,12 +1326,12 @@ class TranslationMemory:
         game: str | None,
         df_cache: dict[str, int],
         special_source_ids: tuple[int, ...],
-    ) -> tuple[list[int], bool]:
+    ) -> tuple[list[int], list[str], int]:
         keys = _keys(source)
         norm = keys["source_norm"]
         masked = keys["source_masked"]
         if not norm:
-            return [], False
+            return [], [], 0
         norm_cf = norm.casefold()
         sql_terms = terms if isinstance(terms, str) else None
         sql_game = game if isinstance(game, str) else None
@@ -1369,7 +1387,7 @@ class TranslationMemory:
         # able to reach the 0.35 Jaccard threshold inside LIMIT.
         if len(norm_cf) < 3:
             if len(norm_cf) < 2:
-                return sorted(set(exact_ids + special_ids)), False
+                return sorted(set(exact_ids + special_ids)), [], 0
             if norm_cf.isascii() or _is_caseless_non_ascii(norm_cf):
                 pattern = f"%{_escape_like(norm_cf)}%"
                 like_ids = [
@@ -1395,7 +1413,7 @@ class TranslationMemory:
                         like_ids.append(rid)
                         if len(like_ids) >= _FEW_SHOT_CANDIDATE_LIMIT:
                             break
-            return sorted(set(exact_ids + special_ids + like_ids)), False
+            return sorted(set(exact_ids + special_ids + like_ids)), [], 0
 
         # 3. Repeated-char queries of length >= 3 (e.g. "好好好" -> 2 unique grams) can
         # match a 2-char stored entry ("好好", 1 bigram, Jaccard = 0.50 >= 0.35) that
@@ -1444,7 +1462,7 @@ class TranslationMemory:
                     seen_tri.add(t)
                     trigrams.append(t)
         if not trigrams:
-            return sorted(set(exact_ids + special_ids + bigram_ids)), False
+            return sorted(set(exact_ids + special_ids + bigram_ids)), [], 0
         missing = [t for t in trigrams if t not in df_cache]
         for chunk in batched(missing, 500):
             placeholders = ",".join("?" for _ in chunk)
@@ -1458,78 +1476,13 @@ class TranslationMemory:
                 df_cache[t] = found_df.get(t, 0)
         present = [t for t in trigrams if df_cache[t] > 0]
         if not present:
-            return sorted(set(exact_ids + special_ids + bigram_ids)), False
+            return sorted(set(exact_ids + special_ids + bigram_ids)), [], 0
         chosen = _select_stratified_trigrams(present, df_cache)
-        fts_sql = (
-            f"SELECT f.rowid FROM tm_fts f CROSS JOIN tm_entries e ON e.id = f.rowid"
-            f" WHERE tm_fts MATCH ? AND e.direction = ? AND {_FEW_SHOT_ELIGIBLE_E}"
-            f" ORDER BY bm25(tm_fts) LIMIT ?"
-        )
-        expr = "source_text : (" + " OR ".join(_fts_quote(t) for t in chosen) + ")"
-        fts_ids = [
-            row[0]
-            for row in connection.execute(
-                fts_sql,
-                (expr, direction, sql_terms, sql_terms, sql_game, sql_game, _FEW_SHOT_CANDIDATE_LIMIT),
-            )
-        ]
-        # Bounded second pass if the first stratified batch yielded fewer than 3
-        # eligible hits (e.g. chosen low-df trigrams belonged to stale or
-        # other-direction rows) and additional present trigrams remain unqueried.
-        if len(fts_ids) < TM_FEW_SHOT_MAX_REFERENCES and len(chosen) < len(present):
-            chosen_set = set(chosen)
-            remaining = [t for t in present if t not in chosen_set]
-            # If pass 1 returned zero eligible rows (e.g. a stale r0 exact entry
-            # monopolized all doc=1 trigrams), jump past that df floor first.
-            if not fts_ids:
-                max_failed_df = max(df_cache[t] for t in chosen)
-                higher_df = [t for t in remaining if df_cache[t] > max_failed_df]
-                second_pool = higher_df if higher_df else remaining
-            else:
-                second_pool = remaining
-            second = _select_stratified_trigrams(second_pool, df_cache)
-            if second:
-                expr2 = "source_text : (" + " OR ".join(_fts_quote(t) for t in second) + ")"
-                fts_ids.extend(
-                    row[0]
-                    for row in connection.execute(
-                        fts_sql,
-                        (expr2, direction, sql_terms, sql_terms, sql_game, sql_game, _FEW_SHOT_CANDIDATE_LIMIT),
-                    )
-                )
-        return sorted(set(exact_ids + special_ids + bigram_ids + fts_ids)), True
-
-    def _few_shot_fallback_candidates(
-        self,
-        connection: sqlite3.Connection,
-        source: str,
-        direction: str,
-        terms: str | None,
-        game: str | None,
-    ) -> list[int]:
-        """Bounded non-stale scan used only when Rust returns zero valid references
-        from FTS5 candidates despite query trigrams existing in the index."""
-        norm = _keys(source)["source_norm"]
-        q_grams = _casefold_grams(norm)
-        if not q_grams:
-            return []
-        sql_terms = terms if isinstance(terms, str) else None
-        sql_game = game if isinstance(game, str) else None
-        scored_fb: list[tuple[float, int]] = []
-        for rid, cand_norm in connection.execute(
-            f"SELECT id, source_norm FROM tm_entries"
-            f" WHERE direction = ? AND {_FEW_SHOT_ELIGIBLE}"
-            f" ORDER BY use_count DESC, updated_at DESC, id ASC LIMIT ?",
-            (direction, sql_terms, sql_terms, sql_game, sql_game, _FEW_SHOT_FALLBACK_SCAN_LIMIT),
-        ):
-            c_grams = _casefold_grams(cand_norm)
-            inter = len(q_grams & c_grams)
-            if inter:
-                score = inter / (len(q_grams) + len(c_grams) - inter)
-                if score >= 0.35:
-                    scored_fb.append((score, rid))
-        scored_fb.sort(key=lambda item: (-item[0], item[1]))
-        return [rid for _score, rid in scored_fb[:_FEW_SHOT_CANDIDATE_LIMIT]]
+        fts_ids = self._fts_few_shot_ids(connection, chosen, direction, sql_terms, sql_game)
+        chosen_set = set(chosen)
+        remaining = [t for t in present if t not in chosen_set]
+        max_df = max(df_cache[t] for t in chosen)
+        return sorted(set(exact_ids + special_ids + bigram_ids + fts_ids)), remaining, max_df
 
     @staticmethod
     def _dispatch_few_shot_single(entries: list[dict[str, Any]], query: dict[str, Any]) -> list[dict]:
@@ -1688,14 +1641,16 @@ class TranslationMemory:
                 special_ids = special_by_dir.get(direction, ())
             df_cache: dict[str, int] = {}
             per_source_ids: dict[str, list[int]] = {}
-            per_source_has_present: dict[str, bool] = {}
+            per_source_remaining: dict[str, list[str]] = {}
+            per_source_max_df: dict[str, int] = {}
             union_ids: set[int] = set()
             for text in unique_sources:
-                cands, has_present = self._few_shot_candidates(
+                cands, remaining, max_df = self._few_shot_candidates(
                     connection, text, direction, terms, game, df_cache, special_ids,
                 )
                 per_source_ids[text] = cands
-                per_source_has_present[text] = has_present
+                per_source_remaining[text] = remaining
+                per_source_max_df[text] = max_df
                 union_ids.update(cands)
             rows_by_id: dict[int, dict[str, Any]] = {}
 
@@ -1711,9 +1666,14 @@ class TranslationMemory:
 
             load_rows(union_ids)
 
-            # Rank each unique query strictly against its own candidates. Only if
-            # Rust returns zero valid references despite query trigrams existing
-            # in the index do we run the bounded non-stale fallback scan.
+            sql_terms = terms if isinstance(terms, str) else None
+            sql_game = game if isinstance(game, str) else None
+
+            # Rank each unique query strictly against its own candidates. If Rust
+            # returns zero valid references while unqueried source_text trigrams
+            # remain, query them in stratified FTS5 batches of 16 (jumping past
+            # failed df floors first) until a valid reference is found or all
+            # remaining trigrams are exhausted — zero full-table scans or temp sorts.
             for text in unique_sources:
                 query = {
                     "source": text,
@@ -1722,14 +1682,26 @@ class TranslationMemory:
                     "current_game_version": game,
                     "limit": eff_limit,
                 }
-                cands = per_source_ids[text]
-                hits = self._dispatch_few_shot_single([rows_by_id[rid] for rid in cands], query)
-                if not hits and eff_limit > 0 and per_source_has_present[text]:
-                    fb_ids = self._few_shot_fallback_candidates(connection, text, direction, terms, game)
-                    if fb_ids:
-                        load_rows(fb_ids)
-                        merged_ids = sorted(set(cands) | set(fb_ids))
-                        hits = self._dispatch_few_shot_single([rows_by_id[rid] for rid in merged_ids], query)
+                seen_ids = set(per_source_ids[text])
+                hits = self._dispatch_few_shot_single([rows_by_id[rid] for rid in sorted(seen_ids)], query)
+                remaining = per_source_remaining[text]
+                prev_max_df = per_source_max_df[text]
+                while not hits and eff_limit > 0 and remaining:
+                    higher_df = [t for t in remaining if df_cache[t] > prev_max_df]
+                    pool = higher_df if higher_df else remaining
+                    next_tris = _select_stratified_trigrams(pool, df_cache)
+                    next_set = set(next_tris)
+                    remaining = [t for t in remaining if t not in next_set]
+                    prev_max_df = max(df_cache[t] for t in next_tris)
+                    more_ids = self._fts_few_shot_ids(connection, next_tris, direction, sql_terms, sql_game)
+                    new_ids = [rid for rid in more_ids if rid not in seen_ids]
+                    if new_ids:
+                        seen_ids.update(new_ids)
+                        load_rows(new_ids)
+                        hits = self._dispatch_few_shot_single(
+                            [rows_by_id[rid] for rid in sorted(seen_ids)],
+                            query,
+                        )
                 results_by_source[text] = hits
         return [list(results_by_source[text]) for text in sources]
 

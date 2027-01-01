@@ -1485,7 +1485,7 @@ def test_concordance_special_unicode_casefold_expansions_and_limit_ordering(tmp_
     assert [e.id for e in store.entries(query="ss", limit=1)] == [newer_ss.id]
 
 
-def test_few_shot_isolation_source_column_df_bigrams_and_special_casefold(store, monkeypatch):
+def test_few_shot_isolation_source_column_df_bigrams_and_special_casefold(store):
     # 1. Single-query vs batched call isolation + 2-char bigram recall ("好好" vs "好好好").
     store.add("好好", "Good good", "en", terms_db_revision="r1")
     single = store.few_shot_batch(["好好好"], "en", "r1", None)
@@ -1493,10 +1493,9 @@ def test_few_shot_isolation_source_column_df_bigrams_and_special_casefold(store,
     assert single[0] == [{"source": "好好", "target": "Good good", "match_kind": "similar"}]
     assert batched_res[1] == single[0]
 
-    # 2. target_text-only rare trigrams (never appearing in source_text) must not
-    # crowd out source_text matches in fts5vocab(col). Assert the FTS5 stage alone
-    # recalls all 3 valid references without invoking the fallback scan (so reverting
-    # to row-mode vocab fails immediately).
+    # 2. target_text-only rare trigrams (never appearing in source_text) must be
+    # excluded by fts5vocab(tm_fts, col) WHERE col = 'source_text' so they never
+    # enter the FTS5 MATCH expression (reverting to row-mode vocab fails immediately).
     store.clear()
     base_blocks = [
         "星声共鸣协议甲乙丙丁",
@@ -1519,13 +1518,23 @@ def test_few_shot_isolation_source_column_df_bigrams_and_special_casefold(store,
     assert len(target_only_trigrams) >= 32
     for idx, tok in enumerate(target_only_trigrams):
         store.add(f"无关干扰原句编号{idx:03d}", f"target-only {tok} noise", "en", terms_db_revision="r1")
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            store,
-            "_few_shot_fallback_candidates",
-            lambda *args, **kwargs: pytest.fail("col='source_text' FTS5 recall must not need fallback"),
-        )
+
+    traced_fts_sql: list[str] = []
+    orig_connect = store._connect
+
+    def tracing_connect():
+        conn = orig_connect()
+        conn.set_trace_callback(lambda sql: traced_fts_sql.append(sql) if "tm_fts MATCH" in sql else None)
+        return conn
+
+    store._connect = tracing_connect
+    try:
         refs = store.select_tm_few_shot_references(query_text, "en", current_terms_db_revision="r1")
+    finally:
+        store._connect = orig_connect
+
+    assert len(traced_fts_sql) == 1, f"expected single FTS5 pass, got {len(traced_fts_sql)}"
+    assert not any(tok in traced_fts_sql[0] for tok in target_only_trigrams), traced_fts_sql[0]
     assert len(refs) == 3
     assert {ref["source"] for ref in refs} == {base_text + "。", base_text + "！", base_text + "？"}
 
@@ -1590,12 +1599,39 @@ def test_few_shot_stratified_trigrams_prevent_rare_clause_starvation(tmp_path):
     assert {ref["source"] for ref in refs} == {base_text + "。", base_text + "！"}
 
     # Adding a short fresh entry that matches FTS5 trigrams but falls below Rust's
-    # 0.35 Jaccard threshold must NOT suppress fallback when Rust returns 0 valid hits.
+    # 0.35 Jaccard threshold — PLUS 2,000 unrelated use_count=2 distractors —
+    # must still recall both r1 references via FTS5 remaining-trigram batches.
     stale_store.add(long_query[:8], "Short ref", "en", terms_db_revision="r1", game_version="4.0")
-    refs_with_short = stale_store.select_tm_few_shot_references(
+    with stale_store._write_transaction() as conn:
+        conn.execute("DROP TRIGGER tm_entries_ai")
+        for idx in range(2_000):
+            src = f"无关高频干扰条目编号{idx:04d}，用于测试回退不被挤出。"
+            conn.execute(
+                tm._INSERT,
+                {
+                    "direction": "en",
+                    "source_text": src,
+                    "target_text": f"Unrelated distractor {idx}",
+                    "prev_source_hash": None,
+                    "next_source_hash": None,
+                    "origin": "human_confirmed",
+                    "terms_db_revision": "r1",
+                    "game_version": "4.0",
+                    "note": "",
+                    "use_count": 2,
+                    "created_at": STAMP,
+                    "updated_at": STAMP,
+                    "source_hash": f"d{idx:063x}",
+                    "source_norm": src,
+                    "source_masked": "无关高频干扰条目编号\0，用于测试回退不被挤出。",
+                },
+            )
+        conn.execute(tm._FTS_TRIGGER_AI)
+        conn.execute("INSERT INTO tm_fts(tm_fts) VALUES('rebuild')")
+    refs_with_short_and_2k = stale_store.select_tm_few_shot_references(
         long_query, "en", current_terms_db_revision="r1", current_game_version="4.0",
     )
-    assert {ref["source"] for ref in refs_with_short} == {base_text + "。", base_text + "！"}
+    assert {ref["source"] for ref in refs_with_short_and_2k} == {base_text + "。", base_text + "！"}
 
 
 def test_few_shot_chunked_dispatch_preserves_stronger_provenance_across_10k_boundary():
