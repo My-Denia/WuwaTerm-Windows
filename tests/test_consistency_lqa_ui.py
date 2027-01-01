@@ -1505,6 +1505,18 @@ def test_hidden_inspector_defers_its_cards_until_opened(
         view.set_inspector_visible(False)
         view.set_inspector_visible(True)
         assert len(calls) == 1
+
+        view.segments_track_button.click()
+        assert not view.consistency_card.isVisibleTo(view)
+        view.target_edit.selectAll()
+        view.target_edit.insertPlainText(tgt.replace("Yanyang", "Yangyang"))
+        view._refresh_derived()
+        assert len(calls) == 1
+        view.terms_track_button.click()
+        assert calls[-1] == (src, view.target_edit.raw_text())
+        assert not view._consistency_scan.issues
+        view._refresh_derived()
+        assert len(calls) == 2
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()

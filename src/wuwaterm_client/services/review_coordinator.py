@@ -7,6 +7,7 @@ helpers shared by the Qt Model/View layer.
 from __future__ import annotations
 
 import asyncio
+import bisect
 import copy
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -77,11 +78,8 @@ def issue_pair_index(issue: sessions.LiveIssue, pairs: Sequence[Any]) -> int | N
     span, side = (issue.source_span, "source") if issue.source_span is not None else (issue.target_span, "target")
     if span is None:
         return None
-    for pair in pairs:
-        region = getattr(pair, side)
-        if region.core_start <= span["start"] and span["end"] <= region.core_end:
-            return pair.index
-    return None
+    i = bisect.bisect_left(pairs, span["end"], key=lambda pair: getattr(pair, side).core_end)
+    return i if i < len(pairs) and getattr(pairs[i], side).core_start <= span["start"] else None
 
 
 @dataclass(frozen=True)
@@ -163,7 +161,7 @@ class ReviewCoordinator:
     def targeted_repair_available(self) -> bool:
         return self.capabilities is not None and tr.CAPABILITY_TARGETED_REPAIR in self.capabilities
 
-    def segment_records(self) -> list[dict[str, Any]] | None:
+    def segment_records(self) -> Sequence[dict[str, Any]] | None:
         """Browsing should not create a check for every segment of a long file."""
         payload = self._edits.payload
         if payload.get("segments") or payload.get("segment_choice_history"):
@@ -730,14 +728,15 @@ class ReviewCoordinator:
         return self.structure_task is not None and not self.structure_task.done()
 
     def structure_plan(self) -> tuple[list[Any], list[dict[str, Any]], list[str]]:
-        doc = self._edits.ownership
-        if self._structure_plan_revision is not doc.revision:
-            self._plan = structure.plan(self._edits.current_pairs(), doc.source, doc.target)
-            self._structure_plan_revision = doc.revision
+        pairs = self._edits.current_pairs()
+        if self._structure_plan_revision is not pairs.revision:
+            self._plan = structure.plan(pairs, pairs.doc.source, pairs.doc.target)
+            self._structure_plan_revision = pairs.revision
         return self._plan
 
     def has_structure_batches(self) -> bool:
-        return self._edits.cached_pairs() is not None and bool(self.structure_plan()[1])
+        pairs = self._edits.cached_pairs()
+        return pairs is not None and self._structure_plan_revision is pairs.revision and bool(self._plan[1])
 
     @property
     def revision(self):
@@ -767,15 +766,17 @@ class ReviewCoordinator:
         if not issues:
             return [], 0
         pairs = self._edits.cached_pairs()
-        views = self.structure_views(pairs) if pairs and self.structure.results else ()
+        views = {}
         index = self._edits.decision_index()
         source, target = self._edits.payload["source"], self._edits.payload["target"]
         listed = []
         for issue in issues:
             state = sessions.state_of(issue, index, source, target)
-            if views and state in sessions.UNHANDLED:
+            if pairs and self.structure.results and state in sessions.UNHANDLED:
                 position = issue_pair_index(issue, pairs)
-                view = views[position] if position is not None and position < len(views) else None
+                if position is not None and position not in views:
+                    views[position], = self.structure_views([pairs[position]])
+                view = views.get(position)
                 if structure.covered_by(issue.issue["category"], issue.source_span, issue.target_span, view):
                     continue
             listed.append((issue, state))
@@ -1242,9 +1243,7 @@ class ReviewCoordinator:
     def file_payload(self, segment_cursor: int | None = None) -> dict[str, Any]:
         """One projection for saving and recovery, including a run still in progress."""
         edits = self._edits
-        if edits.payload.get("segments"):
-            edits.records(self.term_basis)
-        payload = dict(edits.payload)
+        payload = dict(edits.payload, segments=list(edits.payload["segments"]))
         if segment_cursor is not None and edits.long_now() and 0 <= segment_cursor < len(edits.current_pairs()):
             parts = sr.parts_of(payload)
             if not parts.segments:

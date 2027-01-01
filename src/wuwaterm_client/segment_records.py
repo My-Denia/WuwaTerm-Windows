@@ -13,6 +13,7 @@ from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
+from itertools import accumulate
 import json
 import re
 from typing import Any, NamedTuple
@@ -162,15 +163,46 @@ class Windows(Sequence):
         self.keys()
         return self._positions
 
-    def project(self, records):
-        """Attach current ranges when the caller requests a whole report or file."""
-        projected = []
-        for row, pair in zip(records, self, strict=True):
-            (a, b), (c, d) = core = pair_core(pair)
-            if _cores(row) != core:
-                row = dict(row, source_start=a, source_end=b, target_start=c, target_end=d)
-            projected.append(row)
-        return projected
+
+class _Records(Sequence):
+    """Share window shifts across immutable rows, including undo checkpoints.
+
+    A structural edit needs the old source spans after its native step has
+    expired. Keep one displacement per edited boundary, independent of the
+    session. Repeated typing at the same boundary just changes its delta.
+    """
+
+    def __init__(self, previous, batches):
+        self.rows = list(previous.rows if isinstance(previous, _Records) else previous)
+        self.shifts = previous.shifts.copy() if isinstance(previous, _Records) else {}
+        for side, edits in batches.items():
+            deltas = self.shifts[side][0].copy() if side in self.shifts else Counter()
+            for a, b, n in edits:
+                if a + n != b:
+                    first = bisect.bisect_left(previous, b, key=lambda row: row[side + "_start"])
+                    deltas[first] += a + n - b
+            cuts = sorted(deltas)
+            self.shifts[side] = deltas, cuts, list(accumulate(map(deltas.get, cuts), initial=0))
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __eq__(self, other):
+        return isinstance(other, Sequence) and len(self) == len(other) and all(a == b for a, b in zip(self, other))
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        return self.shift(self.rows[index], 1)
+
+    def shift(self, row, sign):
+        fields = {}
+        for side, (_, cuts, offsets) in self.shifts.items():
+            delta = offsets[bisect.bisect_right(cuts, row["index"])]
+            if delta:
+                for key in (side + "_start", side + "_end"):
+                    fields[key] = row[key] + sign * delta
+        return {**row, **fields} if fields else row
 
 
 def request_links(payload, record):
@@ -352,8 +384,12 @@ def _unconfirmed(choice: dict) -> dict:
 
 
 def _replace(parts: Parts, index: int, record: dict) -> Parts:
-    segments = list(parts.segments)
-    segments[index] = record
+    if isinstance(parts.segments, _Records):
+        segments = _Records(parts.segments, {})
+        segments.rows[index] = segments.shift(record, -1)
+    else:
+        segments = list(parts.segments)
+        segments[index] = record
     return parts._replace(segments=segments)
 
 
@@ -624,12 +660,13 @@ def apply_response(payload: Mapping[str, Any], request: Request, report: Mapping
     new_basis = basis_of(report)
     current = basis if same_basis(basis, new_basis) else new_basis
     parts = parts_of(payload)
-    segments = list(parts.segments)
+    segments = parts.segments
     if not same_basis(basis, new_basis):
+        segments = list(segments)
         for i, record in enumerate(segments):
             if record["status"] == "done" and not same_basis(record["basis"], current):
                 segments[i] = {**record, "status": "stale"}
-    parts = parts._replace(segments=segments)
+        parts = parts._replace(segments=segments)
     if request.index >= len(segments) or not _matches(segments[request.index], payload, request):
         return Applied(parts, current, "discarded")
     record = segments[request.index]
@@ -827,21 +864,20 @@ def rebuild(payload, pairs, basis=None, *, check_limits=True, version=SEGMENTATI
 
 
 def update_windows(parts, windows, review, batches):
-    """Refresh only dirty evidence. Unchanged absolute positions come from the native table."""
+    """Refresh the native cores and fingerprints of changed windows only."""
     changed = review["changed_windows"]
-    if not changed:
-        return parts
-    records, moved = list(parts.segments), []
+    records, moved = _Records(parts.segments, batches), []
     for i in changed:
         pair, = windows[i:i + 1]
         hashes, = windows.doc.native.review_hashes(i, i + 1)
         windows.hashes[i] = hashes
-        row = records[i]
-        fresh = new_record(i, pair_core(pair), hashes, windows.version)
-        choices = moved_choices(row, batches.get("source"), fresh["source_start"], moved)
+        row = parts.segments[i]
+        choices = moved_choices(row, batches.get("source"), pair.source.core_start, moved)
         target_only = not batches.get("source") and hashes[0] == row["source_hash"]
-        records[i] = _pending(row, choices, target_only=target_only,
-                              **{k: v for k, v in fresh.items() if k.startswith(("source_", "target_"))})
+        (a, b), (c, d) = pair_core(pair)
+        current = _pending(row, choices, target_only=target_only, source_start=a, source_end=b,
+                           target_start=c, target_end=d, source_hash=hashes[0], target_hash=hashes[1])
+        records.rows[i] = records.shift(current, -1)
     completed = [i for i in parts.progress["completed"] if i not in changed]
     return Parts(records, parts.history + moved if moved else parts.history, {**parts.progress, "completed": completed})
 

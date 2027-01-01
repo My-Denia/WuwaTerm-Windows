@@ -240,6 +240,30 @@ def test_layer_two_folds_low_confidence_and_leaves_out_what_layer_one_shows(qapp
     asyncio.run(scenario())
 
 
+def test_new_document_clears_hidden_review_counts(qapp, monkeypatch) -> None:
+    async def scenario():
+        server = Server(capabilities=("semantic-review-v1", STRUCTURE), issues=layered_issues)
+        view = make_view(server, NUMBER_SOURCE, NUMBER_TARGET)
+        view._start_review()
+        await settle(view)
+        view.layers_card.l1_run_button.click()
+        await settle(view)
+        assert view.layers_card.l1_list.count() and view.layers_card.l2_overview.text()
+        assert view.semantic_track_button.accessibleName() == strings.MANUSCRIPT_TRACK_SEMANTIC.format(count=2)
+        monkeypatch.setattr(view, "confirm_discard", lambda: True)
+        assert view.new_document()
+        assert view._controller.edits.cached_pairs() is None
+        for visible in (False, True):
+            view.set_inspector_visible(visible)
+            assert view.layers_card.l2_overview.text() == ""
+            assert view.semantic_track_button.text() == view.semantic_track_button.accessibleName() == (
+                strings.MANUSCRIPT_TRACK_SEMANTIC.format(count=0))
+            assert view.layers_card.l1_run_button.text() == strings.MANUSCRIPT_L1_RUN.format(count=0)
+        view.close()
+
+    asyncio.run(scenario())
+
+
 def test_one_edit_renders_the_layer_two_rows_once(qapp) -> None:
     """A keystroke rebuilt Layer 2 twice when both layers held results.
 

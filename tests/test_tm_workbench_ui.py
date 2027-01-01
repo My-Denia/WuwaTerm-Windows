@@ -210,6 +210,7 @@ def test_review_rescans_after_confirmation_in_memory_without_text_changes(qapp, 
     assert current.revision[1] == before.revision[1]
     view._open_inspector(view.inspector_scroll)
     assert view._consistency_scan.snapshot == current
+    assert view.layers_card.l1_run_button.isEnabled()
 
 
 def test_nothing_is_stored_until_the_person_confirms_the_segment(qapp, memory) -> None:

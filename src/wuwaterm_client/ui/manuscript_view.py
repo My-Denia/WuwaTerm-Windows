@@ -640,6 +640,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
             self.track_group.addButton(button, index)
         self.terms_track_button.setChecked(True)
+        self.segments_track_button.setToolTip(strings.MANUSCRIPT_SEGMENTS_NOTE)
         self.semantic_track_button.setToolTip(strings.MANUSCRIPT_SEMANTIC_EXPERIMENTAL_NOTE)
         self.semantic_track_button.hide()
         self.track_group.idClicked.connect(self._show_track)
@@ -692,29 +693,21 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._controller.reviews.note_structure_progress(strings.MANUSCRIPT_L1_RUNNING)
 
     def _render_structure(self, *, text_changed: bool = False, refresh_progress: bool = True) -> None:
-        """The Layer 1 card from the controller's session state. Results follow
-        the text: one whose cores changed is no longer listed, and while the
-        pairing of a fresh edit is pending nothing old is shown."""
-        controller = self._controller
-        state = controller.reviews.structure
-        # Both lists read the same current session. Changes to coverage also
-        # affect folded semantic issues, even without a visible row.
-        # Clear the old list once when its last result goes away. Normal
-        # typing in an unchecked draft has no semantic rows to remap.
+        """Clear stale rows immediately. Plan structure batches only after typing settles."""
+        review, card = self._controller.reviews, self.layers_card
         if self._session.results or (text_changed and self.semantic_page.has_rendered_summary):
             self._refresh_semantic(refresh_progress=refresh_progress)
-        elif self.inspector_scroll.isVisibleTo(self):
+        elif card.l2_overview.text():
             self._render_layer_overview()
-        pairs = self._controller.edits.cached_pairs()
-        if pairs is None and self.layers_card.l1_list.count():
-            self.layers_card.l1_list.clear()
-            self.layers_card.l1_list.hide()
-        if not self.inspector_scroll.isVisibleTo(self) and not state.results:
+        pending = text_changed and self._derived_timer.isActive()
+        if pending or not self.inspector_scroll.isVisibleTo(self):
+            if text_changed and card.l1_list.count():
+                card.l1_list.clear()
+                card.l1_list.hide()
+            if not self._payload["source"] or not self._payload["target"]:
+                card.l1_run_button.setText(strings.MANUSCRIPT_L1_RUN.format(count=0))
             return
-        if pairs is None:
-            self._derived_timer.start()
-            return
-        self.layers_card.render_structure(controller.reviews, pairs, self.composing or self._translating())
+        card.render_structure(review, self._controller.edits.current_pairs(), self.composing or self._translating())
 
     def _select_l1_row(self, row: int) -> None:
         """Locate a Layer 1 finding: its span, or the whole segment when the
@@ -740,7 +733,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _render_layer_overview(self) -> None:
         """The card's Layer 2 line: high and medium issues listed, low folded."""
         summary = self._controller.reviews.summary
-        if not self._semantic_available() and not (summary.pending or summary.covered or summary.handled):
+        if not (summary.pending or summary.covered or summary.handled):
+            self.layers_card.l2_overview.clear()
             self.layers_card.l2_overview.hide()
             return
         text = strings.MANUSCRIPT_L2_OVERVIEW.format_map(summary.pending)
@@ -1015,32 +1009,24 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         return self._controller.reviews.issue_state(issue)
 
     def _refresh_derived(self) -> None:
-        self._derived_timer.stop()  # this is that refresh, however it was reached
+        follow = self._caret_timer.isActive() or self._derived_timer.isActive() or self.sender() is self._derived_timer
+        self._derived_timer.stop()
         self.find_bar.refresh_pending()
-        # The editor and the status bar already have their own document
-        # positions. Only a visible list or an existing check needs review
-        # windows. Creating blank records here makes every future key move them.
-        edits = self._controller.edits
-        if self.inspector_scroll.isVisibleTo(self) or self._controller.reviews.structure.results \
-                or self._session.results or self._semantic_state != "none":
-            edits.current_pairs()
-        if self._payload.get("segments"):
-            edits.records(self._term_basis)
-        # Restore surviving findings before updating controls, so progress
-        # and the list share one pass over the segment states.
+        if self._session.results or self._semantic_state != "none":
+            self._controller.edits.current_pairs()
         restored = False
         if self._report is None and self._review_state in ("none", "history", "stale", "saved", "current"):
             restored = self._show_segment_term_report()
-        states = self._refresh_segments(follow_caret=self._caret_timer.isActive()) if self._showing_segments() else None
+        states = self._refresh_segments(follow_caret=follow) if self._showing_segments() else None
         self._render_structure(refresh_progress=False)
-        self._refresh_my_terms()
+        self._refresh_my_terms(derived=True)
         self._refresh_subtitle_qa()
         if restored:
             self._update_controls(states=states)
         else:
             self._update_tracks()
             self._render_semantic_progress(states)
-        if self._caret_timer.isActive():
+        if follow:
             self._caret_timer.stop()
             self._follow_caret()
         else:
@@ -1113,7 +1099,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._update_tracks()
 
     def _render_semantic_progress(self, states: list[str] | None = None) -> None:
-        # The button and the status card describe the same review, including deferred edits.
+        if self._derived_timer.isActive() and states is None:
+            return
         semantic = self._semantic_available()
         running = self._semantic_running()
         has_results = self._has_results()
@@ -1662,32 +1649,19 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                     editor.set_raw_cursor_offset(editor.raw_cursor_offset())
                     editor.setExtraSelections([])
 
-    def _segments_track_text(self) -> str:
-        pairs = self._controller.edits.cached_pairs()
-        if pairs is None:
-            return strings.MANUSCRIPT_TRACK_SEGMENTS.format(count="").strip()
-        return strings.MANUSCRIPT_TRACK_SEGMENTS.format(count=len(pairs))
-
     def _update_tracks(self) -> None:
+        pairs = self._controller.edits.cached_pairs()
+        segments = strings.MANUSCRIPT_TRACK_SEGMENTS.format(count=len(pairs) if pairs is not None else "").strip()
         term_total = len(self._report["findings"]) if self._report is not None else 0
+        pending = self._controller.reviews.summary.pending_count if self.inspector_scroll.isVisibleTo(self) else 0
         for button, text in (
+            (self.semantic_track_button, strings.MANUSCRIPT_TRACK_SEMANTIC.format(count=pending)),
             (self.terms_track_button, strings.MANUSCRIPT_TRACK_TERMS.format(count=term_total)),
-            (self.segments_track_button, self._segments_track_text()),
+            (self.segments_track_button, segments),
         ):
-            button.setText(text)
-            button.setAccessibleName(text)
-        if self.inspector_scroll.isVisibleTo(self):
-            pending = self._controller.reviews.summary.pending_count
-            text = strings.MANUSCRIPT_TRACK_SEMANTIC.format(count=pending)
-            self.semantic_track_button.setText(text)
-            self.semantic_track_button.setAccessibleName(text)
-        self.segments_track_button.setToolTip(strings.MANUSCRIPT_SEGMENTS_NOTE)
-        # Semantic review is an experimental server option, off by default.
-        # Without it the track would only ever be empty; it appears once the
-        # server offers it, or when the manuscript already carries its data.
-        offered = self._capabilities is not None and bool(
-            {semantic.CAPABILITY_SEMANTIC_REVIEW, semantic.CAPABILITY_TRANSLATION_CONTEXT} & self._capabilities)
-        self.precedents_check.setVisible(offered)
+            if button.text() != text:
+                button.setText(text)
+                button.setAccessibleName(text)
         show_semantic = self._semantic_available() or bool(self.semantic_page.semantic_list.count()) or bool(self._decisions())
         self.semantic_track_button.setVisible(show_semantic)
         if not show_semantic and self.track_group.checkedId() == TRACK_SEMANTIC:
@@ -1759,18 +1733,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if (self._terms is not None and not self.terms_page.findings.source_model.rowCount()
                 and (self._terms.places or (self._terms.ambiguous and not self.terms_page.ambiguous_list.count()))):
             self._show_term_rows(quiet=True)
-        if self.layers_card.rendered_revision != self._controller.reviews.revision:
-            self._controller.edits.current_pairs()
-            self._render_structure()
-        else:
-            self.layers_card.set_busy(self.composing or self._translating(), self._controller.reviews)
+        self._render_structure()
         if self.semantic_page.rendered_revision != self._controller.reviews.revision:
             self._refresh_semantic()
         self._update_tracks()
         if self._showing_segments():
             self._refresh_segments()
-        if self.consistency_card.rendered_revision != self._controller.consistency_revision:
-            self._refresh_consistency_lqa()
+        self._refresh_consistency_lqa()
 
     def _update_inspector_button(self) -> None:
         showing = not self.inspector.isHidden()
@@ -2087,7 +2056,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         elif self.delivery_banner is not None and self.delivery_banner.is_showing():
             self.delivery_banner.clear()
 
-    def _update_controls(self, *, states: list[str] | None = None) -> None:
+    def _update_controls(self, *, states: list[str] | None = None, editing: bool = False) -> None:
         self._sync_translation()
         self._sync_primary_cta()
         busy = self._busy()
@@ -2096,12 +2065,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         composing = self.composing
         valid = self._payload["source"] and self._payload["target"]
         self.review_button.setEnabled(bool(self._api_client.is_configured and valid and not busy and not composing))
-        self.review_button.setVisible(not busy)
         self.check_screened_button.setEnabled(self.review_button.isEnabled())
-        self.cancel_button.setEnabled(busy)
-        self.cancel_button.setVisible(busy)
-        self.cancel_button.setText(strings.MANUSCRIPT_REVIEW_PAUSE if self._semantic_running() or self._translating()
-                                   else strings.CANCEL_BUTTON)
         ready = self._translate_ready()
         self.translate_button.setEnabled(not busy and not composing and (
             self._controller.edits.ownership.needs_pairing or ready
@@ -2109,31 +2073,38 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         ))
         self.copy_result_button.setEnabled(bool(self._payload["target"]) and not composing)
         self._render_delivery_hint(ready, busy or composing)
-        self.retrieval_bar.set_busy(busy)
         self._render_translate_offer()
         doc = self._controller.edits.ownership
         self.pair_button.setVisible(doc.needs_pairing or doc.info["count"] > 1)
-        self.pair_button.setEnabled(not busy and not composing)
-        self.pair_action.setEnabled(not busy and not composing)
-        self.inspect_button.setEnabled(not composing)
-        self.promote_editor_button.setEnabled(not composing)
         if self.find_bar.isVisible():
             self.find_bar.update_controls()
         self._update_replacement()
         self.undo_button.setEnabled(self._controller.edits.can_undo() and not composing)
         self.redo_button.setEnabled(self._controller.edits.can_redo() and not composing)
+        self._update_segment_actions()
+        if self.inspector_scroll.isVisibleTo(self):
+            self.layers_card.set_busy(composing or self._translating(), self._controller.reviews)
+        self._sync_review_changed_button()
+        if editing:
+            return
+        self.retrieval_bar.set_busy(busy)
+        self.review_button.setVisible(not busy)
+        self.cancel_button.setEnabled(busy)
+        self.cancel_button.setVisible(busy)
+        self.cancel_button.setText(strings.MANUSCRIPT_REVIEW_PAUSE if self._semantic_running() or self._translating()
+                                   else strings.CANCEL_BUTTON)
+        self.pair_button.setEnabled(not busy and not composing)
+        self.pair_action.setEnabled(not busy and not composing)
+        self.inspect_button.setEnabled(not composing)
+        self.promote_editor_button.setEnabled(not composing)
         if self.conflict_list is not None:
             self.resolve_conflicts_save_button.setEnabled(not composing and not busy)
             self.export_prose_button.setEnabled(not composing)
         self.entity_profiles_button.setEnabled(not composing and not self._translating())
         self._update_term_actions()
-        self._update_segment_actions()
-        if self.inspector_scroll.isVisibleTo(self):
-            self.layers_card.set_busy(composing or self._translating(), self._controller.reviews)
         self._update_tracks()
         self._update_semantic_actions()
         self._render_semantic_progress(states)
-        self._sync_review_changed_button()
 
     def _render_document_labels(self) -> None:
         source_language, target_language = (("EN", "ZH") if self._payload["direction"] == "zh" else ("ZH", "EN"))
@@ -2149,7 +2120,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _document_changed(self, review=None) -> None:
         self.segments_page.document_changed(review)
-        self._render_document_labels()
+        if review is None:
+            self._render_document_labels()
         dirty = self.document_dirty
         self.document_label.set_full_text(self.document_title + (" *" if dirty else ""))
         # Later edits must not postpone the first recoverable snapshot.
@@ -2246,21 +2218,20 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._consistency_feedback = ""
         self._changed_review = None
         self.consistency_card.invalidate_actions()
-        self.consistency_card.set_review_changed_action(0)
         if self._structured is not None and self._structured.kind == "srt":
             self.subtitle_qa_card.invalidate()
         if outcome.semantic_cleared:
             self.status_label.setText(strings.MANUSCRIPT_SEMANTIC_DIRECTION_CHANGED)
+        plain = not (self._report or self._session.results or self.semantic_page.has_rendered_summary
+                     or self._busy() or self.composing or outcome.semantic_cleared)
         if outcome.review_inputs_changed:
             self._invalidate_report(update_controls=False)
         if self._conflict_mode:
             self._refresh_conflicts()
+        self._derived_timer.start()
         self._render_structure(text_changed=True, refresh_progress=False)
         self.find_bar.invalidate()
-        self._derived_timer.start()
-        self._update_controls()
-        # The status bar's counts follow on the next pause, not every keystroke.
-        self._caret_timer.start()
+        self._update_controls(editing=plain)
         if self.tm_panel.summary:
             self.tm_panel.clear_reuse()
         if not self._translating():
@@ -3036,9 +3007,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         schedule_lookup: bool = True,
         force: bool = False,
     ) -> None:
-        if not force and not self.inspector_scroll.isVisibleTo(self):
-            self._consistency_scan = clqa.EMPTY_CONSISTENCY_SCAN
-            self.consistency_card.rendered_revision = None
+        if not force and (not self.terms_page.isVisibleTo(self) or
+                          self.consistency_card.rendered_revision == self._controller.consistency_revision):
             return
         self.consistency_card.rendered_revision = self._controller.consistency_revision
         personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
@@ -3050,12 +3020,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             snapshot, personal_terms=personal_entries, official_terms=official, previous=self._consistency_scan,
         ) if snapshot else clqa.EMPTY_CONSISTENCY_SCAN
         self._consistency_scan = scan
-        if hasattr(self, "layers_card"):
-            self.layers_card.consistency_overview.setText(
-                strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT.format(n=len(scan.issues))
-                if scan.issues
-                else strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_NONE
-            )
+        self.layers_card.consistency_overview.setText(
+            strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT.format(n=len(scan.issues))
+            if scan.issues else strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_NONE)
         self.consistency_card.render_scan(
             scan,
             on_unify=self._open_consistency_preview,
@@ -3315,6 +3282,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         )
         if refresh is not None:
             return preview
+        self.terms_track_button.setChecked(True)
         self._open_inspector(self.inspector_scroll, self.consistency_card)
         if preview.official_collision is not None:
             self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=source_label))
@@ -3368,8 +3336,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._open_consistency_preview(fresh_request, preview.source_label, preview.target_label)
 
     def _cancel_active_consistency_preview(self) -> None:
-        if hasattr(self, "consistency_card"):
-            self.consistency_card.clear_preview()
+        self.consistency_card.clear_preview()
 
     def _goto_official_term_finding(self, source_term: str) -> None:
         self._show_track(TRACK_TERMS)
@@ -3487,7 +3454,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         )
         return True
 
-    def _refresh_my_terms(self, *, completed=False) -> None:
+    def _refresh_my_terms(self, *, completed=False, derived=False) -> None:
         """The person's own terms found in the source text now on screen."""
         official = self._collect_official_terms()
         self.my_terms.set_context_and_official_terms(self._payload["source"], self._payload["direction"], official)
@@ -3496,6 +3463,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.provenance.check_terms(queries)
         if self._active_termbase_dialog is not None:
             self._active_termbase_dialog.set_official_terms(official)
+        if not derived:
+            self.consistency_card.rendered_revision = None
         if completed or not self._derived_timer.isActive():
             self._refresh_consistency_lqa(official=official)
 
@@ -3608,6 +3577,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _on_capabilities_updated(self, capabilities: frozenset[str] | None) -> None:
         if hasattr(self, "retrieval_bar"):
             self.retrieval_bar.set_capabilities(capabilities)
+            self.precedents_check.setVisible(bool(capabilities and {
+                semantic.CAPABILITY_SEMANTIC_REVIEW, semantic.CAPABILITY_TRANSLATION_CONTEXT} & capabilities))
         if hasattr(self, "knowledge_panel"):
             self.knowledge_panel.set_capabilities(capabilities)
         if hasattr(self, "prompt_references_panel"):
@@ -3717,7 +3688,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _active_segment_context(self, *, settle: bool = False) -> ActiveSegment | None:
         """Read the unit, its neighbours and its write identity together."""
-        if settle and self._caret_timer.isActive():
+        if settle and (self._caret_timer.isActive() or self._derived_timer.isActive()):
             self._caret_timer.stop()
             self._follow_caret()
             return self.tm_panel.active
@@ -4404,9 +4375,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.status_label.setText("")
         self._document_token += 1
         self._changed_review = None
-        if hasattr(self, "consistency_card"):
-            self.consistency_card.clear_preview()
-            self.consistency_card.set_review_changed_action(0)
+        self._consistency_scan = clqa.EMPTY_CONSISTENCY_SCAN
+        self.consistency_card.clear_preview()
+        self.layers_card.l1_run_button.setText(strings.MANUSCRIPT_L1_RUN.format(count=0))
         self._pending_issue_id = None
         self._restore_serial += 1
         self._invalidate_report(update_controls=False)
@@ -4445,8 +4416,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.segments_page.segment_list.clear()
         cursor = edits.restore_progress(self._term_basis)
         self._bookmark_segment(cursor)
-        if self.inspector_scroll.isVisibleTo(self):
-            edits.current_pairs()
         states = None
         if self._showing_segments() or cursor is not None:
             states = self._refresh_segments()
