@@ -322,6 +322,57 @@ def test_pausing_during_piece_three_keeps_pieces_one_and_two_and_continue_resume
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(("delay", "attempts"), [(0.001, 4), (0.04, 2)])
+def test_stalled_rate_limit_pauses_then_resumes_only_missing_units(qapp, monkeypatch, delay, attempts):
+    from wuwaterm_client import api
+
+    # Keep the real SSE parser, retry loop and controller. Scale the time budget
+    # down so both the count and the cumulative deadline can be exercised.
+    monkeypatch.setattr(api, "_MAX_RATE_WAIT", 0.06)
+    source = "甲" * 1000 + "\n\n" + "乙" * 1000
+    pieces = segment_text(source)
+    requests = []
+
+    def respond(request):
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"api_version": "v1", "capabilities": ["document-translation-v1"],
+                                             "request_id": "caps"})
+        requests.append(json.loads(request.content))
+        number = len(requests)
+        assert number <= attempts + 3
+        stream = ds.begin(2 if number <= 2 else 1)
+        if number in (2, attempts + 3):
+            piece = pieces[0 if number == 2 else 1]
+            unit = {k: getattr(piece, k) for k in ("start", "end", "core_start", "core_end")}
+            stream += ds.frame("unit", **unit)
+            stream += ds.frame("segment", **unit, text="A" if number == 2 else "B", kind="llm", dictionary_miss=False)
+        if number == attempts + 3:
+            stream += ds.complete(1)
+        else:
+            stream += ds.frame("complete", status="partial", reason="rate_limited",
+                               retry_after=delay, usage={"model_calls": int(number == 2)})
+        return httpx.Response(200, content=stream)
+
+    async def scenario():
+        view = make_view(respond, source)
+        try:
+            view._translate()
+            await settle(view)
+            assert view._translate_state == "paused" and len(requests) == attempts + 2
+            assert view._payload["target"].strip() == "A"
+            assert requests[2]["done"] and all(r["done"] == requests[2]["done"] for r in requests[2:])
+            assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_CONTINUE
+            view.translate_button.click()
+            await settle(view)
+            assert requests[-1]["done"] == requests[2]["done"]
+            assert view._payload["target"].split() == ["A", "B"]
+        finally:
+            await view._api_client.aclose()
+            view.close()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("code", ["rate_limited", "llm_budget_exhausted"])
 def test_a_quota_answer_pauses_instead_of_failing(qapp, code) -> None:
     async def scenario():
