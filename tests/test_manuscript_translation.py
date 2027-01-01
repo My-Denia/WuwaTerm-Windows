@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from contextlib import asynccontextmanager
+from unittest.mock import patch
 
 import document_stream as ds
 import httpx
@@ -13,7 +15,7 @@ from manuscript_ui import save_manuscript_as
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QInputMethodEvent, QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
 from segment_fixture import alignment_rows
 from wuwaterm.segmentation import segment_text
 
@@ -42,6 +44,12 @@ def failure(code: str = "internal", status: int = 500) -> httpx.Response:
     return httpx.Response(status, json={"error": {"code": code, "message": "x"}, "request_id": "e"})
 
 
+def capabilities():
+    return httpx.Response(200, json={
+        "api_version": "v1", "request_id": "caps", "capabilities": ["document-translation-v1"],
+    })
+
+
 class Transport:
     """Answers capabilities and translations. ``fail`` maps the nth translation
     request (1-based) to an error; ``gate`` to an event it waits on first."""
@@ -55,8 +63,7 @@ class Transport:
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/capabilities":
-            return httpx.Response(200, json={"api_version": "v1", "capabilities": ["document-translation-v1"],
-                                             "request_id": "caps"})
+            return capabilities()
         assert request.url.path == "/v1/documents/translations"
         body = json.loads(request.content)
         self.requests.append(body)
@@ -99,7 +106,7 @@ class Transport:
         raise AssertionError(f"request {number} was never sent")
 
 
-def make_view(transport: Transport, source: str = SOURCE, target: str = "", alignments=None) -> ManuscriptView:
+def make_view(transport, source: str = SOURCE, target: str = "", alignments=None, *, document=None) -> ManuscriptView:
     client = ApiClient("https://example.invalid", token_provider=lambda: "test-token",
                        _test_transport=httpx.MockTransport(transport))
     view = ManuscriptView(client)
@@ -107,9 +114,40 @@ def make_view(transport: Transport, source: str = SOURCE, target: str = "", alig
     value.update(source=source, target=target, direction="en")
     if alignments is not None:
         value["alignments"] = alignments
-    view._replace_document(value)
+    view._replace_document(value, read=document)
     view._update_controls()
     return view
+
+
+@asynccontextmanager
+async def workbench(*args, **kwargs):
+    """Keep the stream client and the editing session alive through the last reply."""
+    view = make_view(*args, **kwargs)
+    try:
+        yield view, view._controller.edits
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+        await view._api_client.aclose()
+
+
+def draft_end_visible(preview):
+    highlight, = preview.extraSelections()
+    cursor = preview.textCursor()
+    cursor.setPosition(highlight.cursor.selectionEnd())
+    return preview.viewport().rect().contains(preview.cursorRect(cursor).center())
+
+
+def translated(piece):
+    # Every word differs so a line of text identifies its position.
+    return " ".join(f"w{piece}.{i}" for i in range(250))
+
+
+def top_text(pane, length=40):
+    from PySide6.QtCore import QPoint
+
+    start = pane.cursorForPosition(QPoint(1, 1)).position()
+    return pane.toPlainText()[start:start + length]
 
 
 async def settle(view: ManuscriptView) -> None:
@@ -165,29 +203,28 @@ def test_whole_retranslation_is_atomic_even_on_late_failure_and_retry(qapp):
     async def scenario():
         transport = Transport(fail={3: failure()})
         old = "Edited first.\n\nEdited ending."
-        view = make_view(transport, target=old)
-        view._confirm_retranslate_protected = lambda _: True
-        store = view._controller.edits
-        before = store.ownership
-        view.source_edit.translateRequested.emit(True)
-        await settle(view)
-        assert view._translate_state == "failed"
-        assert store.ownership is before and view.target_edit.raw_text() == old
-        assert not view.undo_button.isEnabled()
-        assert "原译文已保留" in view.status_label.text()
-        view.translate_button.click()
-        await settle(view)
-        assert [item["text"] for item in transport.sent] == CORES[:3] + CORES[2:]
-        first, resumed = transport.preferences
-        assert re.fullmatch("retranslate=[0-9a-f]{32}", first) and resumed == first
-        assert transport.requests[-1]["scope"][0]["start"] == PIECES[2].start
-        assert view.target_edit.raw_text() == written(4)
-        view.undo_button.click()
-        assert not view.undo_button.isEnabled()
-        assert store.ownership is before and view.target_edit.raw_text() == old
-        view.redo_button.click()
-        assert store.ownership.target == view.target_edit.raw_text() == written(4)
-        view.close()
+        async with workbench(transport, target=old) as (view, store):
+            with patch.object(QMessageBox, "exec", return_value=QMessageBox.StandardButton.Ok) as prompted:
+                before = store.ownership
+                view.source_edit.translateRequested.emit(True)
+                await settle(view)
+                assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RETRY
+                assert store.ownership is before and view.target_edit.raw_text() == old
+                assert not view.undo_button.isEnabled()
+                assert "原译文已保留" in view.status_label.text()
+                view.translate_button.click()
+                await settle(view)
+                assert [item["text"] for item in transport.sent] == CORES[:3] + CORES[2:]
+                first, resumed = transport.preferences
+                assert re.fullmatch("retranslate=[0-9a-f]{32}", first) and resumed == first
+                assert transport.requests[-1]["scope"][0]["start"] == PIECES[2].start
+                assert view.target_edit.raw_text() == written(4)
+                view.undo_button.click()
+                assert not view.undo_button.isEnabled()
+                assert store.ownership is before and view.target_edit.raw_text() == old
+                view.redo_button.click()
+                assert store.ownership.target == view.target_edit.raw_text() == written(4)
+            prompted.assert_called_once()
     asyncio.run(scenario())
 
 
@@ -296,29 +333,30 @@ def test_pausing_during_piece_three_keeps_pieces_one_and_two_and_continue_resume
         reference, _ = await uninterrupted()
         resumed = asyncio.Event()
         transport = Transport(gate={3: asyncio.Event(), 4: resumed})
-        view = make_view(transport)
-        view.translate_button.click()
-        await transport.reached(3)
-        assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATING.format(index=3, total=4)
-        assert view.cancel_button.text() == strings.MANUSCRIPT_REVIEW_PAUSE and not view.cancel_button.isHidden()
-        view.cancel_button.click()
-        # The cancelled task has not unwound yet. Its group must already be closed.
-        session = view._controller.edits.ownership.native
-        session.begin_group()
-        session.end_group()
-        assert view.target_edit.raw_text() == written(2)
-        assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_PAUSED.format(done=2, total=4)
-        assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_CONTINUE
-        # Continue at once, before the cancelled request has unwound.
-        view.translate_button.click()
-        await transport.reached(4)
-        for _ in range(3):
-            await asyncio.sleep(0)  # the cancelled request unwinds meanwhile
-        assert view._translate_state == "waiting" and view._translating(), "the old task's end must not stop the new run"
-        resumed.set()
-        await settle(view)
-        assert [b["text"] for b in transport.sent] == CORES[:3] + CORES[2:]
-        assert view.target_edit.raw_text() == reference
+        async with workbench(transport) as (view, edits):
+            view.translate_button.click()
+            await transport.reached(3)
+            assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATING.format(index=3, total=4)
+            assert view.cancel_button.text() == strings.MANUSCRIPT_REVIEW_PAUSE and not view.cancel_button.isHidden()
+            view.cancel_button.click()
+            # The cancelled task has not unwound yet. Its group must already be closed.
+            session = edits.ownership.native
+            session.begin_group()
+            session.end_group()
+            assert view.target_edit.raw_text() == written(2)
+            assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_PAUSED.format(done=2, total=4)
+            assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_CONTINUE
+            # Continue at once, before the cancelled request has unwound.
+            view.translate_button.click()
+            await transport.reached(4)
+            for _ in range(3):
+                await asyncio.sleep(0)  # the cancelled request unwinds meanwhile
+            assert not view.cancel_button.isHidden() and not view.translate_button.isEnabled()
+            assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATING.format(index=3, total=4)
+            resumed.set()
+            await settle(view)
+            assert [b["text"] for b in transport.sent] == CORES[:3] + CORES[2:]
+            assert view.target_edit.raw_text() == reference
     asyncio.run(scenario())
 
 
@@ -335,8 +373,7 @@ def test_stalled_rate_limit_pauses_then_resumes_only_missing_units(qapp, monkeyp
 
     def respond(request):
         if request.url.path == "/v1/capabilities":
-            return httpx.Response(200, json={"api_version": "v1", "capabilities": ["document-translation-v1"],
-                                             "request_id": "caps"})
+            return capabilities()
         requests.append(json.loads(request.content))
         number = len(requests)
         assert number <= attempts + 3
@@ -354,8 +391,7 @@ def test_stalled_rate_limit_pauses_then_resumes_only_missing_units(qapp, monkeyp
         return httpx.Response(200, content=stream)
 
     async def scenario():
-        view = make_view(respond, source)
-        try:
+        async with workbench(respond, source) as (view, _):
             view.translate_button.click()
             await settle(view)
             assert len(requests) == attempts + 2
@@ -366,9 +402,6 @@ def test_stalled_rate_limit_pauses_then_resumes_only_missing_units(qapp, monkeyp
             await settle(view)
             assert requests[-1]["done"] == requests[2]["done"]
             assert view.target_edit.raw_text().split() == ["A", "B"]
-        finally:
-            await view._api_client.aclose()
-            view.close()
 
     asyncio.run(scenario())
 
@@ -491,44 +524,32 @@ def test_editing_after_a_failure_recomputes_remaining_paragraphs(qapp, side) -> 
     asyncio.run(scenario())
 
 
-def test_failure_or_pause_after_source_edit_keeps_real_reason_and_continues_on_edited_text(qapp) -> None:
+@pytest.mark.parametrize("pause, edit", [(False, "丁"), (True, "戊")], ids=["failure", "pause"])
+def test_failure_or_pause_after_source_edit_keeps_real_reason_and_continues_on_edited_text(qapp, pause, edit):
     async def scenario():
-        # 1. Server error after an in-flight source edit preserves the real failure state & message, and Retry finishes.
         gate = asyncio.Event()
-        transport = Transport(fail={3: failure()}, gate={3: gate})
-        view = make_view(transport)
-        view.translate_button.click()
-        await transport.reached(3)
-        view.source_edit.moveCursor(QTextCursor.MoveOperation.End)
-        view.source_edit.insertPlainText("丁")
-        gate.set()
-        await settle(view)
-        assert view.target_edit.raw_text() == written(2) and len(view._controller.edits.history.undo) == 2
-        assert view.status_label.text() == failed_text(3, 2)
-        view.translate_button.click()
-        await settle(view)
-        assert view._translate_state == "idle"
-        assert view.target_edit.raw_text() == written(4)[:-1] + "丁]"
-        await view._api_client.aclose()
-        view.close()
+        transport = Transport(fail={} if pause else {3: failure()}, gate={3: gate})
+        async with workbench(transport) as (view, edits):
+            view.translate_button.click()
+            await transport.reached(3)
+            view.source_edit.moveCursor(QTextCursor.MoveOperation.End)
+            view.source_edit.insertPlainText(edit)
+            if pause:
+                view.cancel_button.click()
+                assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_PAUSED.format(done=2, total=4)
+                gate.set()
+            else:
+                gate.set()
+                await settle(view)
+                assert view.status_label.text() == failed_text(3, 2)
+                assert len(edits.history.undo) == 2
+            assert view.target_edit.raw_text() == written(2)
+            view.translate_button.click()
+            await settle(view)
+            assert view.translate_button.isEnabled() and view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
+            assert view.target_edit.raw_text() == written(4)[:-1] + edit + "]"
+            assert [part["text"] for part in transport.sent] == CORES[:3] + [CORES[2], CORES[3] + edit]
 
-        # 2. Pausing after an in-flight source edit preserves the paused state and Continue finishes on edited text.
-        gate2 = asyncio.Event()
-        transport2 = Transport(gate={3: gate2})
-        view2 = make_view(transport2)
-        view2.translate_button.click()
-        await transport2.reached(3)
-        view2.source_edit.moveCursor(QTextCursor.MoveOperation.End)
-        view2.source_edit.insertPlainText("戊")
-        view2.cancel_button.click()
-        assert view2.status_label.text() == strings.MANUSCRIPT_TRANSLATE_PAUSED.format(done=2, total=4)
-        gate2.set()
-        view2.translate_button.click()
-        await settle(view2)
-        assert view2._translate_state == "idle"
-        assert view2.target_edit.raw_text() == written(4)[:-1] + "戊]"
-        await view2._api_client.aclose()
-        view2.close()
     asyncio.run(scenario())
 
 
@@ -546,7 +567,9 @@ def test_a_failed_single_segment_is_offered_again(qapp) -> None:
         transport = Transport(fail={1: failure()})
         view = make_view(transport, source, target, alignments)
         view.segments_track_button.click()
-        view.segments_page.segment_list.setCurrentRow([p.status for p in view._controller.edits.current_pairs()].index("untranslated"))
+        listing = view.segments_page.segment_list
+        assert strings.MANUSCRIPT_SEGMENT_STATUS["untranslated"] in listing.model().index(1, 0).data()
+        listing.setCurrentRow(1)
         view.segments_page.translate_segment_button.click()
         await settle(view)
         assert view.target_edit.raw_text() == target
@@ -559,7 +582,7 @@ def test_a_failed_single_segment_is_offered_again(qapp) -> None:
         assert view.target_edit.raw_text() == "A.\n\n[乙。]\n\nC."
         # The review service now groups all three sentences. The completed
         # middle sentence must not select that larger retranslation scope.
-        assert view._current_segment() is None
+        assert listing.currentRow() == -1
         assert view.segments_page.translate_segment_button.isHidden()
         assert view.segments_page.translate_segment_button.text() == strings.MANUSCRIPT_TRANSLATE_SEGMENT
     asyncio.run(scenario())
@@ -573,125 +596,75 @@ def test_review_splits_a_long_answer_without_changing_its_source_unit(qapp) -> N
     p2 = ("椿静静站在红椿蕊树下，" * 60) + "等候今州来信。" + ("声骸的频率仍在回响，" * 60) + "夜色渐深。"
     source = f"{p1}\n\n{p2}"
 
-    class MismatchTransport:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        async def __call__(self, request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["document-translation-v1"], "request_id": "caps"})
-            return ds.answer(request, "Jinhsi presided over the council in Jinzhou. " * 15 + "\n\n"
-                + "Camellya stood quietly beneath the Red Camellia tree, " * 22 + "waiting for word. "
-                + "A second sentence was added here by the model. "
-                + "The Echoes resonated across the courtyard, " * 22 + "as night deepened.")
+    async def respond(request):
+        if request.url.path == "/v1/capabilities":
+            return capabilities()
+        return ds.answer(request, "Jinhsi presided over the council in Jinzhou. " * 15 + "\n\n"
+            + "Camellya stood quietly beneath the Red Camellia tree, " * 22 + "waiting for word. "
+            + "A second sentence was added here by the model. "
+            + "The Echoes resonated across the courtyard, " * 22 + "as night deepened.")
 
     async def scenario():
-        client = ApiClient("https://example.invalid", token_provider=lambda: "test-token",
-                           _test_transport=httpx.MockTransport(MismatchTransport()))
-        view = ManuscriptView(client)
-        view.resize(1280, 800)
-        view.show()
-        try:
-            value = empty_workfile()
-            value.update(source=source, target="", direction="en")
-            view._replace_document(value)
-            view._update_controls()
+        async with workbench(respond, source) as (view, edits):
+            view.resize(1280, 800)
+            view.show()
             view.translate_button.click()
             await settle(view)
             qapp.processEvents()
 
-            pairs = view._controller.edits.current_pairs()
+            pairs = edits.current_pairs()
             assert len(pairs) > 2 and all(p.status == "ready" for p in pairs)
             assert all(p.source.core_end - p.source.core_start <= SEGMENT_LIMIT and
                        p.target.core_end - p.target.core_start <= SEGMENT_LIMIT for p in pairs)
-            owned = view._controller.edits.ownership
+            owned = edits.ownership
             assert len(owned.planned.done) == 1 and not owned.planned.unresolved
             assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATED
-        finally:
-            view.close()
-            await client.aclose()
 
     asyncio.run(scenario())
 
 
-def test_a_resumed_run_does_not_report_pairs_it_cannot_judge_yet(qapp) -> None:
-    """A paused stream retains exact completed and pending ranges."""
+@pytest.mark.parametrize("fail", [False, True], ids=["resume", "failure-before-first-write"])
+def test_resumed_pair_status_tracks_only_completed_writes(qapp, fail):
     async def scenario():
-        pause, resume = asyncio.Event(), asyncio.Event()
-        transport = Transport(gate={2: pause, 3: resume})
-        view = make_view(transport)
-        view.resize(1280, 800)
-        view.show()
-        view.segments_track_button.click()
-        try:
+        resume = asyncio.Event()
+        transport = Transport(fail={3: failure()} if fail else {}, gate={2: asyncio.Event(), 3: resume})
+        async with workbench(transport) as (view, edits):
+            view.resize(1280, 800)
+            view.show()
+            view.segments_track_button.click()
             view.translate_button.click()
             await transport.reached(2)
             view.cancel_button.click()
             assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_CONTINUE
+            assert view.translate_button.isEnabled() and view.cancel_button.isHidden()
             assert view.target_edit.raw_text() == written(1)
-            assert not view._translating()
-            assert [p.status for p in view._controller.edits.current_pairs()] == ["ready"] + ["untranslated"] * 3
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["untranslated"] in view.segments_page.segment_list.model().index(1, 0).data()
+            partial = ["ready"] + ["untranslated"] * 3
+            assert [p.status for p in edits.current_pairs()] == partial
+            listing = view.segments_page.segment_list
+            model = listing.model()
+            translating = strings.MANUSCRIPT_SEGMENT_STATUS["translating"]
+            untranslated = strings.MANUSCRIPT_SEGMENT_STATUS["untranslated"]
+            assert untranslated in model.index(1, 0).data()
 
             view.translate_button.click()
             await transport.reached(3)
-            assert view._translating()
-            pairs = view._controller.edits.current_pairs()
-            assert [pair.status for pair in pairs] == ["ready"] + ["untranslated"] * 3
-            model = view.segments_page.segment_list.model()
-            translating = strings.MANUSCRIPT_SEGMENT_STATUS["translating"]
+            assert not view.cancel_button.isHidden() and not view.translate_button.isEnabled()
+            assert [p.status for p in edits.current_pairs()] == partial
             assert [translating in model.index(i, 0).data() for i in range(4)] == [False, True, True, True]
-            view.segments_page.segment_list.setCurrentRow(2)
+            listing.setCurrentRow(2)
             qapp.processEvents()
             assert view.segments_page.segment_hint.text() == strings.MANUSCRIPT_SEGMENT_HINT["translating"]
-
             resume.set()
             await settle(view)
             qapp.processEvents()
-            # The run finished, so the pairing is judged again for real.
-            pairs = view._controller.edits.current_pairs()
-            assert [pair.status for pair in pairs] == ["ready", "ready", "ready", "ready"]
             assert all(translating not in model.index(i, 0).data() for i in range(4))
-        finally:
-            view.close()
-
-    asyncio.run(scenario())
-
-
-def test_a_failed_run_that_writes_nothing_puts_the_real_verdict_back(qapp) -> None:
-    """A failure before the first finished piece writes nothing, so nothing
-    else would rebuild the rows: they used to keep "翻译中，等待配对" for good.
-    """
-    async def scenario():
-        pause = asyncio.Event()
-        transport = Transport(fail={3: failure()}, gate={2: pause})
-        view = make_view(transport)
-        view.resize(1280, 800)
-        view.show()
-        view.segments_track_button.click()
-        try:
-            view.translate_button.click()
-            await transport.reached(2)
-            view.cancel_button.click()
-            assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_CONTINUE
-            before = view.target_edit.raw_text()
-            assert before == written(1)
-
-            view.translate_button.click()
-            await settle(view)
-            qapp.processEvents()
-
-            assert view._translate_state == "failed"
-            assert view.target_edit.raw_text() == before, "the failed piece wrote nothing"
-            pairs = view._controller.edits.current_pairs()
-            assert [pair.status for pair in pairs] == ["ready"] + ["untranslated"] * 3
-            model = view.segments_page.segment_list.model()
-            for i in range(1, 4):
-                row = model.index(i, 0).data()
-                assert strings.MANUSCRIPT_SEGMENT_STATUS["untranslated"] in row
-                assert strings.MANUSCRIPT_SEGMENT_STATUS["translating"] not in row
-        finally:
-            view.close()
+            if fail:
+                assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RETRY
+                assert view.target_edit.raw_text() == written(1)
+                assert [p.status for p in edits.current_pairs()] == partial
+                assert all(untranslated in model.index(i, 0).data() for i in range(1, 4))
+            else:
+                assert [p.status for p in edits.current_pairs()] == ["ready"] * 4
 
     asyncio.run(scenario())
 
@@ -892,8 +865,7 @@ class InterruptedDraft(httpx.AsyncByteStream):
 
     def __call__(self, request):
         if request.url.path == "/v1/capabilities":
-            return httpx.Response(200, json={"api_version": "v1", "request_id": "caps",
-                                             "capabilities": ["document-translation-v1"]})
+            return capabilities()
         body = json.loads(request.content)
         self.units = list(ds.spans(body))
         if self.units[0]["start"] == 0:
@@ -906,35 +878,31 @@ class InterruptedDraft(httpx.AsyncByteStream):
 def test_interrupted_second_piece_keeps_only_checked_prefix(qapp, pause) -> None:
     first = "First line.\n" * 60
     stream = InterruptedDraft()
-    view = make_view(stream, source="\n\n".join(CORES[:2]))
-    view.resize(900, 600)
-    view.show()
 
     async def run():
-        view.translate_button.click()
-        await asyncio.wait_for(stream.visible.wait(), 2)
-        qapp.processEvents()
-        assert view.preview.isVisible() and view.preview.toPlainText().endswith("Still translating")
-        assert view.preview.viewport().rect().intersects(view.preview.cursorRect())
-        highlight, = view.preview.extraSelections()
-        assert highlight.cursor.selectedText() == "Still translating"
-        if pause:
-            view.cancel_button.click()
-        else:
-            stream.fail.set()
-        await settle(view)
-        await view._api_client.aclose()
+        async with workbench(stream, source="\n\n".join(CORES[:2])) as (view, _):
+            view.resize(900, 600)
+            view.show()
 
-    try:
-        asyncio.run(run())
-        assert view.preview.isHidden() and view.target_edit.isVisible()
-        assert view.target_edit.toPlainText().strip() == first.strip()
-        expected = (strings.MANUSCRIPT_TRANSLATE_PAUSED.format(done=1, total=2) if pause else
-                    strings.MANUSCRIPT_TRANSLATE_FAILED.format(index=2, total=2, done=1, reason=strings.ERROR_MSG_INTERNAL))
-        assert view.status_label.text() == expected
-    finally:
-        view.cancel_background_work(clear_recovery_draft=True)
-        view.close()
+            view.translate_button.click()
+            await asyncio.wait_for(stream.visible.wait(), 2)
+            qapp.processEvents()
+            assert view.preview.isVisible() and view.preview.toPlainText().endswith("Still translating")
+            assert view.preview.viewport().rect().intersects(view.preview.cursorRect())
+            highlight, = view.preview.extraSelections()
+            assert highlight.cursor.selectedText() == "Still translating"
+            if pause:
+                view.cancel_button.click()
+            else:
+                stream.fail.set()
+            await settle(view)
+            assert view.preview.isHidden() and view.target_edit.isVisible()
+            assert view.target_edit.toPlainText().strip() == first.strip()
+            expected = (strings.MANUSCRIPT_TRANSLATE_PAUSED.format(done=1, total=2) if pause else
+                        strings.MANUSCRIPT_TRANSLATE_FAILED.format(index=2, total=2, done=1, reason=strings.ERROR_MSG_INTERNAL))
+            assert view.status_label.text() == expected
+
+    asyncio.run(run())
 
 
 def test_late_retranslation_respects_the_live_occurrence_and_fresh_approval(qapp):
@@ -949,10 +917,7 @@ def test_late_retranslation_respects_the_live_occurrence_and_fresh_approval(qapp
         doc = Document.seed(source, target, [
             {"start": a, "end": a + 5, "left": x, "right": x + 12, "drafted": True} for a, x in [(0, 0), (7, 14)]
         ])
-        view = make_view(transport)
-        view._replace_document(dict(empty_workfile(), source=source, target=target, direction="en"), None, doc)
-        store = view._controller.edits
-        try:
+        async with workbench(transport, source, target, document=doc) as (view, store):
             if action == "whole":
                 view.source_edit.translateRequested.emit(True)
             else:
@@ -990,11 +955,6 @@ def test_late_retranslation_respects_the_live_occurrence_and_fresh_approval(qapp
             else:
                 assert store.ownership is before
                 assert view.target_edit.raw_text() == target
-        finally:
-            gate.set()
-            view.cancel_background_work(clear_recovery_draft=True)
-            view.close()
-            await view._api_client.aclose()
 
     for action in ("elsewhere", "source", "target", "undo", "confirm", "whole"):
         asyncio.run(scenario(action))
@@ -1006,34 +966,29 @@ def test_failed_segment_retranslation_reveals_original_without_undo(qapp) -> Non
     src = "\n\n".join(CORES[:2])
     from wuwaterm_client.document.ownership import Document
     from wuwaterm_client.segmentation import _core, _paragraph_ranges
-    view = make_view(stream, source=src, target=original)
     doc = Document.seed(src, original, [
         {"start": a, "end": b, "left": x, "right": y, "drafted": True}
         for s, t in zip(_paragraph_ranges(src), _paragraph_ranges(original))
         for a, b in [_core(src, *s)] for x, y in [_core(original, *t)]])
-    view._replace_document(dict(empty_workfile(), source=src, target=original, direction="en"), None, doc)
-    view.show()
 
     async def run():
-        view.segments_track_button.click()
-        view.segments_page.segment_list.setCurrentRow(1)
-        view.segments_page.translate_segment_button.click()
-        await asyncio.wait_for(stream.visible.wait(), 2)
-        assert view.preview.isVisible() and "Still translating" in view.preview.toPlainText()
-        stream.fail.set()
-        await settle(view)
-        await view._api_client.aclose()
+        async with workbench(stream, src, original, document=doc) as (view, _):
+            view.show()
 
-    try:
-        asyncio.run(run())
-        assert view.preview.isHidden() and view.target_edit.isVisible()
-        assert view.target_edit.toPlainText() == original
-        assert view.status_label.text() == strings.MANUSCRIPT_RETRANSLATE_FAILED.format(
-            reason=strings.ERROR_MSG_INTERNAL)
-        assert not view.undo_button.isEnabled()
-    finally:
-        view.cancel_background_work(clear_recovery_draft=True)
-        view.close()
+            view.segments_track_button.click()
+            view.segments_page.segment_list.setCurrentRow(1)
+            view.segments_page.translate_segment_button.click()
+            await asyncio.wait_for(stream.visible.wait(), 2)
+            assert view.preview.isVisible() and "Still translating" in view.preview.toPlainText()
+            stream.fail.set()
+            await settle(view)
+            assert view.preview.isHidden() and view.target_edit.isVisible()
+            assert view.target_edit.toPlainText() == original
+            assert view.status_label.text() == strings.MANUSCRIPT_RETRANSLATE_FAILED.format(
+                reason=strings.ERROR_MSG_INTERNAL)
+            assert not view.undo_button.isEnabled()
+
+    asyncio.run(run())
 
 
 def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(qapp) -> None:
@@ -1273,8 +1228,6 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
 
 
 def test_reading_earlier_draft_lines_keeps_the_first_visible_text_across_pieces(qapp) -> None:
-    from PySide6.QtCore import QPoint
-
     view = make_view(Transport())
     view.resize(900, 600)
     view.show()
@@ -1291,18 +1244,14 @@ def test_reading_earlier_draft_lines_keeps_the_first_visible_text_across_pieces(
         bar.setSliderPosition(bar.maximum() // 2)
         qapp.processEvents()
 
-        def top_text():
-            start = preview.cursorForPosition(QPoint(1, 1)).position()
-            return preview.toPlainText()[start:start + 60]
-
-        before = top_text()
+        before = top_text(preview, 60)
         preview.display(pieces[5], prefix="".join(pieces[:5]))
         qapp.processEvents()
-        assert top_text() == before
+        assert top_text(preview, 60) == before
         # A blank translation leaves the editor under the drafts empty: a source scroll moves nothing there.
         view.source_edit.verticalScrollBar().setSliderPosition(2)
         qapp.processEvents()
-        assert top_text() == before
+        assert top_text(preview, 60) == before
         bar.setSliderPosition(bar.maximum())
         preview.display("Next", prefix="".join(pieces))
         qapp.processEvents()
@@ -1313,18 +1262,12 @@ def test_reading_earlier_draft_lines_keeps_the_first_visible_text_across_pieces(
 
 @pytest.mark.parametrize("scrolled", ["translation", "source"])  # sync is on: either pane chooses the place
 def test_batch_fill_keeps_the_reading_place_between_drafts(qapp, scrolled: str) -> None:
-    from PySide6.QtCore import QPoint
-
-    def translated(piece: int) -> str:  # every word differs, so a line of text names its place
-        return " ".join(f"w{piece}.{i}" for i in range(250))
-
     requests: asyncio.Queue = asyncio.Queue()
 
-    class Held(httpx.AsyncByteStream):
+    class Held:
         """One streamed segment: the test releases its draft, then its checked text."""
 
-        def __init__(self, text: str) -> None:
-            self.length, self.text = len(text), translated(CORES.index(text))
+        def __init__(self) -> None:
             self.draft, self.drafted, self.land = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     class Frames(httpx.AsyncByteStream):
@@ -1334,7 +1277,7 @@ def test_batch_fill_keeps_the_reading_place_between_drafts(qapp, scrolled: str) 
                 unit = {"start": p.core_start, "end": p.core_end, "core_start": p.core_start, "core_end": p.core_end}
                 yield ds.frame("unit", **unit)
                 text = translated(i)
-                stream = Held(CORES[i])
+                stream = Held()
                 requests.put_nowait(stream)
                 await stream.draft.wait()
                 yield ds.frame("draft", start=unit["start"], text=text)
@@ -1345,101 +1288,80 @@ def test_batch_fill_keeps_the_reading_place_between_drafts(qapp, scrolled: str) 
 
     async def handler(request):
         if request.url.path == "/v1/capabilities":
-            return httpx.Response(200, json={"api_version": "v1", "request_id": "caps",
-                                             "capabilities": ["document-translation-v1"]})
+            return capabilities()
         return httpx.Response(200, stream=Frames())
 
     # The first paragraph is translated; the other three are the blanks to fill.
     alignments = [{"source": {"start": p.core_start, "end": p.core_end, "text": core}, "target": None}
                   for p, core in zip(PIECES, CORES)]
     alignments[0]["target"] = {"start": 0, "end": len(translated(0)), "text": translated(0)}
-    view = make_view(handler, target=translated(0), alignments=alignments)
-    view.resize(900, 600)
-    view.show()
-
-    def shown():
-        return view.preview if view.preview.isVisible() else view.target_edit
-
-    def top_text(pane=None):
-        pane = shown() if pane is None else pane
-        start = pane.cursorForPosition(QPoint(1, 1)).position()
-        return pane.toPlainText()[start:start + 40]
-
-    def draft_on_screen():
-        highlight, = view.preview.extraSelections()
-        cursor = view.preview.textCursor()
-        cursor.setPosition(highlight.cursor.selectionEnd())
-        return view.preview.viewport().rect().contains(view.preview.cursorRect(cursor).center())
-
-    async def next_request():
-        stream = await asyncio.wait_for(requests.get(), 2)
-        qapp.processEvents()
-        return stream
-
-    async def show_draft(stream):
-        stream.draft.set()
-        await asyncio.wait_for(stream.drafted.wait(), 2)
-        for _ in range(3):
-            await asyncio.sleep(0)
-            qapp.processEvents()
 
     async def run():
-        view.translate_button.click()
-        first = await next_request()
-        await show_draft(first)
-        assert draft_on_screen()
-        reading = top_text()
-        first.land.set()
-        second = await next_request()
-        assert view.preview.isHidden() and top_text() == reading
-        await show_draft(second)
-        assert draft_on_screen()
+        async with workbench(handler, target=translated(0), alignments=alignments) as (view, _):
+            view.resize(900, 600)
+            view.show()
 
-        bar = (view.preview if scrolled == "translation" else view.source_edit).verticalScrollBar()
-        bar.setSliderPosition(2)
-        for _ in range(3):
-            await asyncio.sleep(0)
+            def shown():
+                return view.preview if view.preview.isVisible() else view.target_edit
+
+            async def next_request():
+                stream = await asyncio.wait_for(requests.get(), 2)
+                qapp.processEvents()
+                return stream
+
+            async def show_draft(stream):
+                stream.draft.set()
+                await asyncio.wait_for(stream.drafted.wait(), 2)
+                for _ in range(3):
+                    await asyncio.sleep(0)
+                    qapp.processEvents()
+
+            view.translate_button.click()
+            first = await next_request()
+            await show_draft(first)
+            assert draft_end_visible(view.preview)
+            reading = top_text(shown())
+            first.land.set()
+            second = await next_request()
+            assert view.preview.isHidden() and top_text(shown()) == reading
+            await show_draft(second)
+            assert draft_end_visible(view.preview)
+
+            bar = (view.preview if scrolled == "translation" else view.source_edit).verticalScrollBar()
+            bar.setSliderPosition(2)
+            for _ in range(3):
+                await asyncio.sleep(0)
+                qapp.processEvents()
+            reading = top_text(shown())
+            if scrolled == "source":  # the draft pane shows the place sync gave the editor under it
+                assert reading == top_text(view.target_edit)
+            second.land.set()
+            third = await next_request()
+            assert top_text(shown()) == reading
+            await show_draft(third)
+            assert view.preview.isVisible() and top_text(shown()) == reading
+            third.land.set()
+            await settle(view)
             qapp.processEvents()
-        reading = top_text()
-        if scrolled == "source":  # the draft pane shows the place sync gave the editor under it
-            assert reading == top_text(view.target_edit)
-        second.land.set()
-        third = await next_request()
-        assert top_text() == reading
-        await show_draft(third)
-        assert view.preview.isVisible() and top_text() == reading
-        third.land.set()
-        await settle(view)
-        qapp.processEvents()
-        assert top_text() == reading
-        await view._api_client.aclose()
+            assert top_text(shown()) == reading
 
-    try:
-        asyncio.run(run())
-    finally:
-        view.cancel_background_work(clear_recovery_draft=True)
-        view.close()
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("ending", ["finish", "pause"])
 def test_a_blank_translation_keeps_the_reading_line_when_it_is_written(qapp, ending: str, preserve_theme) -> None:
-    from PySide6.QtCore import QPoint
-
     from wuwaterm_client import theme
 
     # A wider draft heading used to squeeze the source pane, triggering scroll
     # sync again when the preview handed its place back to the editor.
     theme.apply_theme(qapp, "light", zoom=150 if ending == "pause" else 100)
 
-    def translated(piece: int) -> str:  # every word differs, so a line of text names its place
-        return " ".join(f"w{piece}.{i}" for i in range(250))
-
     held, release = asyncio.Event(), asyncio.Event()
 
     class Frames(httpx.AsyncByteStream):
         async def __aiter__(self):
-            yield ds.begin(len(CORES)-0)
-            for i, p in enumerate(PIECES[0:], 0):
+            yield ds.begin(len(CORES))
+            for i, p in enumerate(PIECES):
                 unit = {"start": p.start, "end": p.end, "core_start": p.core_start, "core_end": p.core_end}
                 yield ds.frame("unit", **unit)
                 text = translated(i)
@@ -1452,53 +1374,44 @@ def test_a_blank_translation_keeps_the_reading_line_when_it_is_written(qapp, end
 
     async def handler(request):
         if request.url.path == "/v1/capabilities":
-            return httpx.Response(200, json={"api_version": "v1", "request_id": "caps",
-                                             "capabilities": ["document-translation-v1"]})
+            return capabilities()
         return httpx.Response(200, stream=Frames())
 
-    view = make_view(handler)
-    view.resize(900, 600)
-    view.show()
-
-    def top_text(pane):
-        start = pane.cursorForPosition(QPoint(1, 1)).position()
-        return pane.toPlainText()[start:start + 40]
-
-    async def events():
-        for _ in range(20):
-            await asyncio.sleep(0)
-            qapp.processEvents()
 
     async def run():
-        view.translate_button.click()
-        await asyncio.wait_for(held.wait(), 2)
-        await events()
-        # In the second finished piece: more than a page of written text follows it.
-        scroll_to_position(view.preview, view.preview.toPlainText().index("w1.50 "))
-        bar = view.preview.verticalScrollBar()
-        bar.setSliderPosition(bar.value() - 1)
-        bar.setSliderPosition(bar.value() + 1)
-        await events()
-        reading, source = top_text(view.preview), view.source_edit.verticalScrollBar().value()
-        widths = view.editor_splitter.sizes()
-        if ending == "pause":
-            view.cancel_button.click()
-        else:
-            release.set()
-            await settle(view)
-        await events()
-        assert view.editor_splitter.sizes() == widths
-        assert view.preview.isHidden() and top_text(view.target_edit) == reading
-        assert view.source_edit.verticalScrollBar().value() == source
-        release.set()
-        await events()
-        await view._api_client.aclose()
+        async with workbench(handler) as (view, _):
+            view.resize(900, 600)
+            view.show()
 
-    try:
-        asyncio.run(run())
-    finally:
-        view.cancel_background_work(clear_recovery_draft=True)
-        view.close()
+            async def events():
+                for _ in range(20):
+                    await asyncio.sleep(0)
+                    qapp.processEvents()
+
+            view.translate_button.click()
+            await asyncio.wait_for(held.wait(), 2)
+            await events()
+            # In the second finished piece: more than a page of written text follows it.
+            scroll_to_position(view.preview, view.preview.toPlainText().index("w1.50 "))
+            bar = view.preview.verticalScrollBar()
+            bar.setSliderPosition(bar.value() - 1)
+            bar.setSliderPosition(bar.value() + 1)
+            await events()
+            reading, source = top_text(view.preview), view.source_edit.verticalScrollBar().value()
+            widths = view.editor_splitter.sizes()
+            if ending == "pause":
+                view.cancel_button.click()
+            else:
+                release.set()
+                await settle(view)
+            await events()
+            assert view.editor_splitter.sizes() == widths
+            assert view.preview.isHidden() and top_text(view.target_edit) == reading
+            assert view.source_edit.verticalScrollBar().value() == source
+            release.set()
+            await events()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("keys_in", ["translation", "source"])  # sync is on for the source
@@ -1514,20 +1427,14 @@ def test_a_growing_draft_stays_on_screen_until_the_reader_pages_away(qapp, keys_
         preview.display("".join(f"draft {i}\n" for i in range(count)), start, start + 10)
         qapp.processEvents()
 
-    def last_line_on_screen():
-        highlight, = preview.extraSelections()
-        cursor = preview.textCursor()
-        cursor.setPosition(highlight.cursor.selectionEnd())
-        return preview.viewport().rect().contains(preview.cursorRect(cursor).center())
-
     try:
         qapp.processEvents()
         grow(2)
         grow(80)
-        assert last_line_on_screen()
+        assert draft_end_visible(preview)
         pane = view.source_edit
         if keys_in == "translation":
-            preview._hide()  # between two drafts of a run the reader is in the editor itself
+            preview.write_through()  # between drafts the reader is in the editor
             pane = view.target_edit
         QTest.keyClick(pane, Qt.Key.Key_PageUp if pane.textCursor().position() else Qt.Key.Key_PageDown)
         qapp.processEvents()
@@ -1535,7 +1442,7 @@ def test_a_growing_draft_stays_on_screen_until_the_reader_pages_away(qapp, keys_
         reading = preview.verticalScrollBar().value()
         grow(120)
         assert preview.verticalScrollBar().value() == reading
-        assert not last_line_on_screen()
+        assert not draft_end_visible(preview)
     finally:
         view.close()
 
@@ -1661,8 +1568,7 @@ def test_a_recovered_draft_knows_which_line_translates_which(qapp, tmp_path, rea
 def test_user_can_locate_an_import_before_resuming_only_the_remainder(qapp, index, sent, target):
     async def scenario():
         transport = Transport()
-        view = make_view(transport, source=THREE, target="Kept.")
-        try:
+        async with workbench(transport, source=THREE, target="Kept.") as (view, edits):
             view.translate_button.click()
             qapp.processEvents()
             picker = view.findChild(PairingDialog)
@@ -1672,7 +1578,7 @@ def test_user_can_locate_an_import_before_resuming_only_the_remainder(qapp, inde
             next(b for b in picker.findChildren(QPushButton) if b.text() == "配成一组").click()
             picker.accept()
             assert not transport.requests
-            paired = view._controller.edits.ownership
+            paired = edits.ownership
             assert len(plan(paired).done) == 1
             view.translate_button.click()
             await settle(view)
@@ -1680,12 +1586,9 @@ def test_user_can_locate_an_import_before_resuming_only_the_remainder(qapp, inde
             assert view.target_edit.raw_text() == target
             view.undo_button.click()
             assert view.target_edit.raw_text() == "Kept."
-            assert plan(view._controller.edits.ownership).done == plan(paired).done
+            assert plan(edits.ownership).done == plan(paired).done
             view.undo_button.click()
-            assert plan(view._controller.edits.ownership).unresolved
-        finally:
-            await view._api_client.aclose()
-            view.close()
+            assert plan(edits.ownership).unresolved
 
     asyncio.run(scenario())
 
@@ -1758,11 +1661,16 @@ def test_nothing_is_said_of_a_rewritten_line_once_its_selection_is_translated_ag
         cursor.setPosition(view.source_edit.raw_text().index("乙改段"))
         cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
         view.source_edit.setTextCursor(cursor)
-        asked: list[int] = []
-        view._confirm_retranslate_protected = lambda count: (asked.append(count), True)[1]
-        view.source_edit.translateRequested.emit(False)
-        await settle(view)
-        assert asked == [1]
+        questions = []
+
+        def confirm(box):
+            questions.append(box.text())
+            return QMessageBox.StandardButton.Ok
+
+        with patch.object(QMessageBox, "exec", confirm):
+            view.source_edit.translateRequested.emit(False)
+            await settle(view)
+        assert questions == [strings.MANUSCRIPT_RETRANSLATE_PROTECTED_QUESTION.format(count=1)]
         assert "[乙改段。]" in view.target_edit.raw_text() and "mine" not in view.target_edit.raw_text()
         assert "原文" not in view.status_label.text()
         view.close()
@@ -1984,8 +1892,7 @@ def test_a_draft_is_previewed_with_the_seam_it_will_be_written_with(qapp, first,
 
     def handler(request):
         if request.url.path == "/v1/capabilities":
-            return httpx.Response(200, json={"api_version": "v1", "request_id": "caps",
-                                             "capabilities": ["document-translation-v1"]})
+            return capabilities()
         return httpx.Response(200, stream=Frames())
 
     view = make_view(handler, source="One. Two.")
@@ -2111,7 +2018,7 @@ def test_source_edits_and_undo_while_translating_keep_unchanged_and_protect_huma
         async def handler(request: httpx.Request) -> httpx.Response:
             nonlocal calls, reqs
             if request.url.path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["document-translation-v1"], "request_id": "caps"})
+                return capabilities()
             body = json.loads(request.content)
             reqs += 1
             req_num = reqs
@@ -2318,25 +2225,19 @@ def test_source_edits_and_undo_while_translating_keep_unchanged_and_protect_huma
 def test_partial_target_requires_confirmation_whether_typed_or_pasted(qapp):
     async def scenario():
         transport = Transport()
-        view = make_view(transport, source=THREE)
-        try:
+        async with workbench(transport, source=THREE) as (view, edits):
             QTest.keyClicks(view.target_edit, "Typed first.")
-            assert view._controller.edits.ownership.needs_pairing
-            edits = view._controller.edits
+            assert edits.ownership.needs_pairing
             edits.record_alignment(edits.ownership, "align", (0, 3), (0, len("Typed first.")))
             view.translate_button.click()
             await settle(view)
             assert [item["text"] for item in transport.sent] == ["乙段。\n\n丙段。"]
             assert view.target_edit.raw_text().startswith("Typed first.\n\n")
-        finally:
-            await view._api_client.aclose()
-            view.close()
 
         # 2. Pasting one paragraph via Ctrl+V during an active run -> stops to ask, no silent pair.
         gate = asyncio.Event()
         tr_paste = Transport(gate={1: gate})
-        view_p = make_view(tr_paste, source=THREE)
-        try:
+        async with workbench(tr_paste, source=THREE) as (view_p, pasted):
             view_p.translate_button.click()
             await tr_paste.reached(1)
             QApplication.clipboard().setText("Pasted one.")
@@ -2344,9 +2245,6 @@ def test_partial_target_requires_confirmation_whether_typed_or_pasted(qapp):
             gate.set()
             await settle(view_p)
             assert view_p.target_edit.raw_text() == "Pasted one."
-            assert view_p._controller.edits.ownership.needs_pairing
-        finally:
-            await view_p._api_client.aclose()
-            view_p.close()
+            assert pasted.ownership.needs_pairing
 
     asyncio.run(scenario())
