@@ -497,9 +497,10 @@ def test_dialog_filtered_external_insert_reloads_without_wrong_delete_or_duplica
         _until(lambda: 192 in model.pages)
         assert [r["id"] for r in model.pages[192]] == list(range(386, 290, -1))
 
-        # Selecting row 96 binds strictly to displayed ID 482.
+        # Selecting row 96 binds strictly to displayed ID 482 without header resize thrashing unviewed pages.
         dialog.table.selectRow(96)
         _until(dialog.remove_button.isEnabled)
+        assert set(model.pages) == {0, 96, 192}
         assert model.cached_entry_id(96) == (True, 482)
         assert dialog._selected is not None and dialog._selected.id == 482
     finally:

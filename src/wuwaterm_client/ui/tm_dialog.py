@@ -332,12 +332,17 @@ class TranslationMemoryDialog(QDialog):
         self.table.setMinimumHeight(160)
         header = self.table.horizontalHeader()
         header.setStretchLastSection(True)
-        for column in (0, 1):
+        fm = self.table.fontMetrics()
+        # Interactive widths avoid QHeaderView.ResizeToContents scanning all rows and thrashing the 4-page LRU cache.
+        widths = (
+            200,
+            200,
+            max(fm.horizontalAdvance(t) for t in (strings.TM_TABLE_DIRECTION, *_DIRECTION_LABELS.values())) + 24,
+            max(fm.horizontalAdvance(t) for t in (strings.TM_TABLE_USE, "99999")) + 24,
+        )
+        for column, width in enumerate(widths):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
-            self.table.setColumnWidth(column, 200)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        header.setResizeContentsPrecision(0)  # Size from visible rows only.
+            self.table.setColumnWidth(column, width)
         self.table.selectionModel().selectionChanged.connect(self._on_selection_changed)
         self.table.doubleClicked.connect(lambda _item: self._edit_selected())
 
