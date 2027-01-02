@@ -3845,3 +3845,129 @@ def test_hidden_term_rows_and_uncached_progress_stay_idle(qapp):
     assert view._progress() is None
     assert QSignalSpy(view.workbenchStatusChanged).wait(1500)
     assert view._progress() is None
+
+
+def test_keystrokes_and_undo_to_saved_never_call_state_digest_while_equal_length_falls_back(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    from wuwaterm_client import knowledge
+    from wuwaterm_client.document.ownership import Document
+
+    view = ManuscriptView(ApiClient(None))
+    try:
+        src = "今汐在今州城主持议事。\n\n忌炎镇守前线。"
+        tgt = "Jinhsi presides in Jinzhou.\n\nJiyan guards the frontier."
+        _open_seeded(view, tmp_path, src, tgt, [
+            {"start": 0, "end": 11, "left": 0, "right": 27, "drafted": True},
+            {"start": 13, "end": 19, "left": 29, "right": len(tgt), "drafted": True},
+        ])
+        view.show()
+        qapp.processEvents()
+        assert not view.document_dirty
+
+        # Even with a document prompt-reference record and the reference panel open,
+        # multi-segment keystrokes short-circuit on document_revision without state_digest.
+        view._record_prompt_references(
+            knowledge.PromptReferenceRecord(
+                scope="document",
+                segment_index=None,
+                entry_kind="tm_reuse",
+                translation_kind="tm",
+                references=None,
+                request_id=None,
+                document_revision=view._controller.edits.document_revision,
+                state_digest=view._controller.edits.ownership.state_digest(),
+            )
+        )
+        view._open_inspector(view.reference_scroll)
+        qapp.processEvents()
+
+        digest_calls = 0
+        original_digest = Document.state_digest
+
+        def counted_digest(self: Document) -> str:
+            nonlocal digest_calls
+            digest_calls += 1
+            return original_digest(self)
+
+        monkeypatch.setattr(Document, "state_digest", counted_digest)
+
+        # 20 continuous keystrokes + Ctrl+Z back to saved step: zero state_digest calls.
+        view.target_edit.setFocus()
+        view.target_edit.set_raw_cursor_offset(len(tgt))
+        for _ in range(20):
+            QTest.keyClick(view.target_edit, Qt.Key.Key_A)
+        qapp.processEvents()
+        assert view.document_dirty
+        assert digest_calls == 0
+
+        QTest.keyClick(view.target_edit, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+        qapp.processEvents()
+        assert not view.document_dirty
+        assert digest_calls == 0
+
+        # Close reference panel so equal-length checks isolate edit_store.dirty fallback behavior.
+        view.set_inspector_visible(False)
+        qapp.processEvents()
+
+        # On a drafted (unprotected) paragraph, typing 'a' then Backspace restores text
+        # but adds hand protection, so the digest fallback accurately reports dirty == True.
+        t = [100_000.0]
+        view._controller.edits.clock = lambda: t[0]
+        view.target_edit.set_raw_cursor_offset(len(tgt))
+        QTest.keyClick(view.target_edit, Qt.Key.Key_A)
+        qapp.processEvents()
+        assert view.document_dirty and digest_calls == 0
+        t[0] += 5000.0
+        QTest.keyClick(view.target_edit, Qt.Key.Key_Backspace)
+        qapp.processEvents()
+        assert view.document_dirty and digest_calls >= 1
+
+        # Save the now hand-edited manuscript, then type 'a' and Backspace back to the exact
+        # same text and protection state (different step_id, equal length) -> clean via fallback.
+        saved_path = tmp_path / "resaved_o1.wuwaterm.json"
+        digest_calls = 0
+        assert save_manuscript_as(view, saved_path)
+        assert not view.document_dirty
+        assert digest_calls == 1
+
+        digest_calls = 0
+        t[0] += 5000.0
+        view.target_edit.set_raw_cursor_offset(len(tgt))
+        QTest.keyClick(view.target_edit, Qt.Key.Key_A)
+        qapp.processEvents()
+        assert view.document_dirty and digest_calls == 0
+        t[0] += 5000.0
+        QTest.keyClick(view.target_edit, Qt.Key.Key_Backspace)
+        qapp.processEvents()
+        assert not view.document_dirty
+        assert digest_calls >= 1
+
+        # Equal-length replacement ('J' -> 'K') -> dirty via digest fallback.
+        digest_calls = 0
+        t[0] += 5000.0
+        cursor = view.target_edit.textCursor()
+        cursor.setPosition(0)
+        cursor.setPosition(1, QTextCursor.MoveMode.KeepAnchor)
+        view.target_edit.setTextCursor(cursor)
+        QTest.keyClick(view.target_edit, Qt.Key.Key_K)
+        qapp.processEvents()
+        assert view.document_dirty
+        assert digest_calls >= 1
+
+        # Save again, then continue typing: explicit save hashes once, subsequent keystrokes hash zero times.
+        digest_calls = 0
+        assert save_manuscript_as(view, saved_path)
+        assert not view.document_dirty
+        assert digest_calls == 1
+        digest_calls = 0
+        view.target_edit.set_raw_cursor_offset(len(tgt))
+        for _ in range(10):
+            t[0] += 50.0
+            QTest.keyClick(view.target_edit, Qt.Key.Key_B)
+        qapp.processEvents()
+        assert view.document_dirty
+        assert digest_calls == 0
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
