@@ -110,9 +110,15 @@ class MemoryReferencesMixin:
         if chosen.scope == "segment" and active is not None:
             stale = chosen.is_stale(source_text=active.source, target_text=active.target)
         elif chosen.state_digest is not None:
+            doc_rev = None if single else self._controller.edits.document_revision
+            rev_changed = (
+                chosen.document_revision is not None
+                and doc_rev is not None
+                and doc_rev != chosen.document_revision
+            )
             stale = chosen.is_stale(
-                state_digest=self._controller.edits.ownership.state_digest(),
-                document_revision=None if single else self._controller.edits.document_revision,
+                state_digest=None if rev_changed else self._controller.edits.ownership.state_digest(),
+                document_revision=doc_rev,
             )
         else:
             stale = chosen.is_stale(

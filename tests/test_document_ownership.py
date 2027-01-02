@@ -534,8 +534,10 @@ def test_saved_baseline_is_digest_based_without_text_copy_and_detect_direction_i
     store.mark_saved()
     assert not hasattr(store, "saved_payload")
     assert store.saved_baseline is not None
-    saved_digest, saved_meta = store.saved_baseline
+    saved_step_id, saved_digest, saved_lens, saved_meta = store.saved_baseline
+    assert saved_step_id == store.ownership.step_id
     assert saved_digest == store.ownership.state_digest()
+    assert saved_lens == (store.ownership.text_len("source"), store.ownership.text_len("target"))
     assert "source" not in saved_meta and "target" not in saved_meta
 
     store.release_cached_text()
@@ -575,3 +577,92 @@ def test_saved_baseline_is_digest_based_without_text_copy_and_detect_direction_i
 
     long_en = ("今汐\n\n" * 10) + ("The Magistrate of Jinzhou inspects the frontier.\n\n" * 800)
     assert detect_direction(_NoReadText(Document.open(long_en, ""))) == "zh"
+
+
+def test_dirty_o1_fast_path_avoids_state_digest_on_keystrokes_and_exact_fallback(monkeypatch) -> None:
+    store, _ = _make_store("今汐\n\n忌炎", "Jinhsi\n\nJiyan", "en")
+    clock = [0.0]
+    store.clock = lambda: clock[0]
+    store.mark_saved()
+    store.release_cached_text()
+
+    digest_calls = 0
+    original_digest = Document.state_digest
+
+    def counted_digest(self: Document) -> str:
+        nonlocal digest_calls
+        digest_calls += 1
+        return original_digest(self)
+
+    monkeypatch.setattr(Document, "state_digest", counted_digest)
+
+    # 20 continuous keystrokes + undo back to saved step must never invoke state_digest.
+    base_len = store.ownership.text_len_utf16("target")
+    for i in range(20):
+        clock[0] += 50.0
+        assert store.edit_utf16("target", base_len + i, base_len + i, "x").committed
+        assert store.dirty
+    assert digest_calls == 0
+
+    assert store.step_history(undo=True) is not None
+    assert not store.dirty
+    assert digest_calls == 0
+
+    # Non-text metadata change is O(1) dirty without hashing; undo restores clean without hashing.
+    assert store.set_direction("zh").committed
+    assert store.dirty
+    assert store.step_history(undo=True) is not None
+    assert not store.dirty
+    assert digest_calls == 0
+
+    # Typing 'a' then Backspace (different step_id, equal length) falls back to state_digest -> clean.
+    clock[0] += 5000.0
+    assert store.edit_utf16("target", base_len, base_len, "a").committed
+    assert store.dirty and digest_calls == 0
+    clock[0] += 5000.0
+    assert store.edit_utf16("target", base_len, base_len + 1, "").committed
+    assert store.ownership.step_id != store.saved_baseline[0]
+    assert not store.dirty
+    assert digest_calls == 1
+
+    # Equal-length replacement ('J' -> 'K') falls back to state_digest -> dirty.
+    digest_calls = 0
+    clock[0] += 5000.0
+    assert store.edit_utf16("target", 0, 1, "K").committed
+    assert store.dirty
+    assert digest_calls == 1
+    assert store.step_history(undo=True) is not None
+    assert not store.dirty and digest_calls == 2
+    # Undoing back to the exact saved step restores the O(1) zero-digest fast path.
+    assert store.step_history(undo=True) is not None
+    assert store.dirty and digest_calls == 2
+    assert store.step_history(undo=True) is not None
+    assert store.ownership.step_id == store.saved_baseline[0]
+    assert not store.dirty and digest_calls == 2
+
+    # Coalesced edit after mark_saved shares step_id and session, yet must report dirty without digest.
+    clock[0] += 5000.0
+    assert store.edit_utf16("target", base_len, base_len, "a").committed
+    store.mark_saved()
+    digest_calls = 0
+    saved_step_id = store.ownership.step_id
+    clock[0] += 50.0
+    assert store.edit_utf16("target", base_len + 1, base_len + 1, "b").committed
+    assert store.ownership.step_id == saved_step_id
+    assert store.dirty
+    assert digest_calls == 0
+
+    # Replacing with a fresh Document at step_id == 0 with different text must never report clean.
+    store2, _ = _make_store("今汐\n\n忌炎", "Jinhsi\n\nJiyan", "en")
+    store2.mark_saved()
+    digest_calls = 0
+    store2.ownership = Document.open("今汐\n\n忌炎", "Kinhsi\n\nJiyan")
+    assert store2.ownership.step_id == store2.saved_baseline[0] == 0
+    assert store2.dirty
+    assert digest_calls == 1
+
+    digest_calls = 0
+    store2.ownership = Document.open("今汐\n\n忌炎", "different length text")
+    assert store2.ownership.step_id == store2.saved_baseline[0] == 0
+    assert store2.dirty
+    assert digest_calls == 0

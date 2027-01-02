@@ -190,8 +190,9 @@ class DocumentEditStore:
             self._stale_sides.add(side)
 
     def clear_saved(self) -> None:
-        self.saved_baseline: tuple[str, dict[str, Any]] | None = None
+        self.saved_baseline: tuple[int, str, tuple[int, int], dict[str, Any]] | None = None
         self._saved_revision = None
+        self._saved_session_id: int | None = None
 
     def open_document(self, value: dict[str, Any], read: Document | None = None) -> bool:
         """Open files and drafts alike. Report unreadable links without losing either text."""
@@ -233,8 +234,15 @@ class DocumentEditStore:
         # Keep the immutable file records for an unedited save only.
         self._opened_parts = original if original and original != sr.parts_of(self._payload) else None
         self._opened_cursor = cursor
-        self.saved_baseline = (self.ownership.state_digest(), _meta_snapshot(self._payload))
-        self._saved_revision = self.ownership.revision
+        ownership = self.ownership
+        self.saved_baseline = (
+            ownership.step_id,
+            ownership.state_digest(),
+            (ownership.text_len("source"), ownership.text_len("target")),
+            _meta_snapshot(self._payload),
+        )
+        self._saved_revision = ownership.revision
+        self._saved_session_id = id(ownership.native)
         self.changed(revise=False)
 
     def changed(self, review: dict | None = None, *, revise: bool = True) -> None:
@@ -249,14 +257,23 @@ class DocumentEditStore:
         saved = self.saved_baseline
         if saved is None:
             return True
-        saved_digest, saved_meta = saved
-        if self.ownership.revision is not self._saved_revision and self.ownership.state_digest() != saved_digest:
-            return True
+        saved_step_id, saved_digest, saved_lens, saved_meta = saved
         payload = self._payload
-        return (
+        if (
             sum(1 for k in payload if k not in _TEXT_KEYS) != len(saved_meta)
             or any(payload.get(k) is not v and payload.get(k) != v for k, v in saved_meta.items())
-        )
+        ):
+            return True
+        ownership = self.ownership
+        if (
+            ownership.revision is self._saved_revision
+            and id(ownership.native) == self._saved_session_id
+            and ownership.step_id == saved_step_id
+        ):
+            return False
+        if (ownership.text_len("source"), ownership.text_len("target")) != saved_lens:
+            return True
+        return ownership.state_digest() != saved_digest
 
     def replace_side(self, side: str, text: str) -> EditOutcome:
         """File and clipboard replacements use the same transaction as typing, never join it."""
