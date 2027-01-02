@@ -18,6 +18,7 @@ those drafts need the outer field when restoring the document.
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import hashlib
 import json
@@ -393,9 +394,32 @@ def load_recovery(path: Path) -> RecoveryState:
         return RecoveryState(status="corrupt", error=str(exc))
 
 
-_WRITER = futures.ThreadPoolExecutor(1, "recovery-draft")
+_WRITER: futures.ThreadPoolExecutor | None = None
+_WRITER_LOCK = threading.Lock()
+_ATEXIT_REGISTERED = False
 _DRAIN_SECONDS = 0.5
 REFUSED = "refused"
+
+
+def _submit_write(write: Callable[[], None]) -> futures.Future[bool | str | None]:
+    """Lazily start the shared single-worker recovery writer on first write."""
+    global _WRITER, _ATEXIT_REGISTERED
+    with _WRITER_LOCK:
+        if _WRITER is None:
+            _WRITER = futures.ThreadPoolExecutor(1, "recovery-draft")
+            if not _ATEXIT_REGISTERED:
+                atexit.register(shutdown_writer)
+                _ATEXIT_REGISTERED = True
+        return _WRITER.submit(_write_quietly, write)
+
+
+def shutdown_writer(*, wait: bool = True) -> None:
+    """Release the shared recovery writer if it has been started."""
+    global _WRITER
+    with _WRITER_LOCK:
+        writer, _WRITER = _WRITER, None
+    if writer is not None:
+        writer.shutdown(wait=wait)
 
 
 def _write_quietly(write: Callable[[], None]) -> bool | str | None:
@@ -425,7 +449,7 @@ class DraftWriter:
 
     def submit(self, write: Callable[[], None]) -> futures.Future[bool | str | None]:
         assert self._job is None or self._job.done()
-        self._job = _WRITER.submit(_write_quietly, write)
+        self._job = _submit_write(write)
         return self._job
 
     def wait(self) -> bool:

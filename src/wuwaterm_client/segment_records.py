@@ -960,6 +960,7 @@ def set_finished(parts: Parts, index: int, finished: bool) -> Parts:
 
 _FLAT_WS = re.compile(r"[\r\n\t]+")
 _CONTEXT_WINDOW = 34
+_TARGET_EXCERPT_LIMIT = 96
 _VERDICT_LABELS = {
     "verified_constraint": strings.MANUSCRIPT_VERDICT_VERIFIED,
     "confirmed_conflict": strings.MANUSCRIPT_VERDICT_CONFLICT,
@@ -1207,8 +1208,8 @@ def term_review(
             if label is None:
                 label = place["verdict_label"] if place["verdict"] == "not_evaluated" else strings.MANUSCRIPT_TERM_TARGET_MISS
                 a, b = member["passage"] or place["window"]
-                excerpt = _FLAT_WS.sub(" ", target[a:min(b, a + 96)]).strip()
-                place["target_context"] = excerpt + ("…" if b > a + 96 else "")
+                excerpt = _FLAT_WS.sub(" ", target[a:min(b, a + _TARGET_EXCERPT_LIMIT)]).strip()
+                place["target_context"] = excerpt + ("…" if b > a + _TARGET_EXCERPT_LIMIT else "")
             translations[label] += 1
         distribution = translations.most_common()
         groups.append({

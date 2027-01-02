@@ -1134,3 +1134,67 @@ def test_rebuild_relocates_shifted_choice_in_source_coordinates(index: int) -> N
     assert choice["choice"] == sr.NOT_A_TERM
     assert choice["source_span"] == {"start": 5, "end": 7, "text": "甲术"}
     assert choice["confirmed"] is False
+
+
+def test_context_snippet_preserves_start_boundary_and_extends_window() -> None:
+    text = "漂泊者走在今州城的长街上，前方远处的灯火正缓缓亮起来。" + "甲" * 30
+    at_start = sr._context_snippet(text, (0, 3))
+    assert at_start.startswith("漂泊者")
+    assert not at_start.startswith("…")
+    assert at_start.endswith("…")
+    assert len(at_start) == sr._CONTEXT_WINDOW + 1
+
+    near_start = sr._context_snippet(text, (2, 5))
+    assert near_start.startswith("漂泊者")
+    assert not near_start.startswith("…")
+
+    at_end = sr._context_snippet(text, (len(text) - 2, len(text)))
+    assert at_end.startswith("…")
+    assert not at_end.endswith("…")
+    assert len(at_end) == sr._CONTEXT_WINDOW + 1
+
+    # Also verify through term_review when the matched term sits at offset 0.
+    doc = Document.reopen(text, "Rover walks along Jinzhou street.")
+    report = {
+        "request_id": "r-start", "truncated": False,
+        "coverage": {"evaluated": 1, "not_evaluated": 0, "rules": ["term_consistency"]},
+        "findings": [{
+            "rule": "term_consistency", "verdict": "verified_constraint",
+            "source_span": {"start": 0, "end": 3, "text": "漂泊者"},
+            "target_span": {"start": 0, "end": 5, "text": "Rover"},
+            "candidates": [_candidate("漂泊者", "Rover")],
+            "candidates_truncated": False,
+        }],
+    }
+    review = sr.term_review(doc, {**manuscript.empty_workfile(), "source": text, "target": doc.target, "direction": "en"},
+                            document=report)
+    assert review.places[0]["source_context"].startswith("漂泊者")
+    assert not review.places[0]["source_context"].startswith("…")
+
+
+def test_target_miss_excerpt_truncates_only_beyond_limit() -> None:
+    def miss_context(target: str) -> str:
+        source = "漂泊者"
+        doc = Document.reopen(source, target)
+        report = {
+            "request_id": "r-miss", "truncated": False,
+            "coverage": {"evaluated": 1, "not_evaluated": 0, "rules": ["term_consistency"]},
+            "findings": [{
+                "rule": "term_consistency", "verdict": "confirmed_conflict",
+                "source_span": {"start": 0, "end": 3, "text": "漂泊者"},
+                "target_span": None,
+                "candidates": [_candidate("漂泊者", "Rover")],
+                "candidates_truncated": False,
+            }],
+        }
+        review = sr.term_review(doc, {**manuscript.empty_workfile(), "source": source, "target": target, "direction": "en"},
+                                document=report)
+        return review.places[0]["target_context"]
+
+    exact_limit = "a" * (sr._TARGET_EXCERPT_LIMIT - 1) + "Z"
+    assert miss_context(exact_limit) == exact_limit
+
+    over_limit = "Line1\n" + "b" * (sr._TARGET_EXCERPT_LIMIT - 6) + "EXTRA"
+    ctx = miss_context(over_limit)
+    assert ctx == "Line1 " + "b" * (sr._TARGET_EXCERPT_LIMIT - 6) + "…"
+    assert len(ctx) == sr._TARGET_EXCERPT_LIMIT + 1

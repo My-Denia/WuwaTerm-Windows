@@ -1234,3 +1234,77 @@ def test_load_seen_digest_prevents_reoffer_when_unlink_and_reread_both_fail(tmp_
 
     assert path.exists()
     assert _offered(monkeypatch, folder) is None
+
+
+_LAZY_WRITER_PROBE = """
+import threading
+from pathlib import Path
+
+from wuwaterm_client import recovery
+
+expected_file = Path(__import__("sys").argv[1]).resolve()
+assert Path(recovery.__file__).resolve() == expected_file
+
+def recovery_threads() -> list[str]:
+    return [t.name for t in threading.enumerate() if "recovery" in t.name.lower()]
+
+# Importing recovery and constructing a DraftWriter must not create an executor or thread.
+assert recovery._WRITER is None
+assert recovery_threads() == []
+
+writer = recovery.DraftWriter()
+assert recovery._WRITER is None
+assert recovery_threads() == []
+
+# Shutting down an unused writer is a no-op with zero thread overhead.
+recovery.shutdown_writer()
+assert recovery._WRITER is None
+assert recovery_threads() == []
+
+# Concurrent first writes initialize a single shared worker thread safely.
+barrier = threading.Barrier(2)
+ran: list[int] = []
+futures = [None, None]
+
+def submit_from_thread(slot: int) -> None:
+    local_writer = recovery.DraftWriter()
+    barrier.wait(5)
+    futures[slot] = local_writer.submit(lambda: ran.append(slot))
+
+callers = [threading.Thread(target=submit_from_thread, args=(i,)) for i in range(2)]
+for caller in callers:
+    caller.start()
+for caller in callers:
+    caller.join(5)
+
+assert all(f is not None and f.result(timeout=5) is True for f in futures)
+assert sorted(ran) == [0, 1]
+assert recovery._WRITER is not None
+assert len(recovery_threads()) == 1
+assert recovery_threads()[0].startswith("recovery-draft")
+
+# Explicit shutdown releases the executor and terminates the worker thread.
+recovery.shutdown_writer()
+assert recovery._WRITER is None
+assert recovery_threads() == []
+
+# A subsequent write lazily starts a new executor and exits cleanly via atexit.
+assert writer.submit(lambda: ran.append(2)).result(timeout=5) is True
+assert ran[-1] == 2
+assert recovery._WRITER is not None
+assert len(recovery_threads()) == 1
+"""
+
+
+def test_import_does_not_start_recovery_writer_until_first_write_and_shutdown_cleans_up() -> None:
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    recovery_file = str(Path(recovery.__file__).resolve())
+    result = subprocess.run(
+        [sys.executable, "-c", _LAZY_WRITER_PROBE, recovery_file],
+        check=False,
+        env={**os.environ, "PYTHONPATH": src + os.pathsep + os.environ.get("PYTHONPATH", "")},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
