@@ -540,3 +540,48 @@ def test_dialog_filtered_external_delete_reloads_last_page_without_none_holes(qa
         assert model.data(model.index(566, 1)) == "t11"
     finally:
         dialog.close()
+
+
+def test_dialog_stale_during_failed_write_reloads_and_preserves_form_and_error(qapp, memory) -> None:
+    _seed_same_stamp_k(memory, 577)
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        _loaded(dialog)
+        dialog.search_edit.setText("k")
+        _loaded(dialog)
+        model = dialog.table.model()
+        assert model.rowCount() == 577
+        old_rows = dialog._reader.rows
+
+        # Fill form with a draft that fails with tm_duplicate_entry.
+        dialog.source_edit.setText("k")
+        dialog.target_edit.setText("t578")
+
+        # Second connection inserts ID 578, then trigger page 96 fetch immediately followed by a failing write.
+        inserted = memory.add("k", "t578", "en")
+        assert inserted.id == 578
+        model.data(model.index(96, 0))
+
+        def fail_duplicate():
+            raise tm.TmError("tm_duplicate_entry")
+
+        dialog._start_write("add", fail_duplicate, form=dialog._form_snapshot())
+        _until(lambda: dialog._pending_write is None)
+        _until(lambda: dialog._reader.rows is not old_rows)
+        _loaded(dialog)
+        _until(lambda: not model.pending)
+
+        # Reloaded to 578 rows, pending cleared, page 96 fetches cleanly, form draft & error preserved.
+        assert model.rowCount() == 578
+        assert dialog.count_label.text() == strings.TM_FILTERED_COUNT.format(n=578, total=578)
+        assert not model.pending
+        assert dialog.source_edit.text() == "k"
+        assert dialog.target_edit.text() == "t578"
+        assert dialog.form_error.text() == strings.TM_NOTICE_DUPLICATE
+
+        model.data(model.index(96, 0))
+        _until(lambda: 96 in model.pages)
+        assert model.cached_entry_id(96) == (True, 482)
+        assert model.data(model.index(96, 1)) == "t482"
+    finally:
+        dialog.close()

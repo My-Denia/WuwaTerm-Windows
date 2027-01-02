@@ -533,8 +533,12 @@ class TranslationMemoryDialog(QDialog):
 
     @Slot(object)
     def _on_stale(self, rows):
-        if rows is self._reader.rows and self._pending_write is None:
+        if rows is not self._reader.rows:
+            return
+        if self._pending_write is None:
             self._reload_rows()
+        else:
+            self._pending_write["stale"] = True
 
     @Slot(object, object)
     def _receive_entry(self, selection, entry):
@@ -746,14 +750,18 @@ class TranslationMemoryDialog(QDialog):
                 elif kind == "remove":
                     self._reload_rows()
                 return
-            if (pending["count_text"] is not None and self._reader.rows is pending["rows"]
-                    and self.count_label.text() == strings.STATUS_LOADING):
-                self.count_label.setText(pending["count_text"])
             message = self._write_error_text(kind, error)
             if kind in ("add", "update"):
                 self.form_error.show_error(message)
             else:
                 self.banner.show_message(message, SEVERITY_DANGER)
+            if pending["rows"] is not None and self._reader.rows is pending["rows"] and (
+                pending.get("stale") or self._reader.rows.stale
+            ):
+                self._reload_rows()
+            elif (pending["count_text"] is not None and self._reader.rows is pending["rows"]
+                    and self.count_label.text() == strings.STATUS_LOADING):
+                self.count_label.setText(pending["count_text"])
             return
         if kind in ("add", "update"):
             if pending["form"] == self._form_snapshot():
