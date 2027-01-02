@@ -36,7 +36,6 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from wuwaterm_client import config, gc_pause, manuscript
-from wuwaterm_client.document.state import FileSnapshot, _FrozenSnapshot
 from wuwaterm_client.file_io import (
     ReplacementBlocked,
     atomic_write_bytes,
@@ -399,17 +398,20 @@ def save_recovery(
     """Atomically save the workfile, including its local unit snapshot."""
     dropped_conflicts = 0
     trusted_state = False
-    if isinstance(frozen, FileSnapshot):
-        to_prepare: Mapping[str, Any] = {
-            **payload,
-            "alignments": None,
-            "paragraph_protection": frozen.protection_entries(),
-        }
-        raw_state: str | None = frozen.state
-        trusted_state = isinstance(frozen, _FrozenSnapshot)
-    elif frozen is not None:
-        to_prepare = {**payload, **frozen.fields()}
-        raw_state = None
+    if frozen is not None:
+        from wuwaterm_client.document.state import FileSnapshot, _FrozenSnapshot
+
+        if isinstance(frozen, FileSnapshot):
+            to_prepare: Mapping[str, Any] = {
+                **payload,
+                "alignments": None,
+                "paragraph_protection": frozen.protection_entries(),
+            }
+            raw_state: str | None = frozen.state
+            trusted_state = isinstance(frozen, _FrozenSnapshot)
+        else:
+            to_prepare = {**payload, **frozen.fields()}
+            raw_state = None
     else:
         to_prepare = payload
         raw_state = None

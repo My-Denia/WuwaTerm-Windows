@@ -124,6 +124,40 @@ def test_save_recovery_with_frozen_snapshot_avoids_reparsing_state(tmp_path: Pat
     assert loaded.payload == raw["workfile"]
 
 
+def test_save_recovery_frozen_snapshot_allows_prototype_translation_value(tmp_path: Path) -> None:
+    from wuwaterm_client.document.ownership import Document, edit
+    from wuwaterm_client.document.state import _FrozenSnapshot, freeze
+
+    path = tmp_path / "recovery" / "draft-prototype-value.json"
+    source = "原型。"
+    target = "prototype"
+    doc = edit(Document.open(source, target), "target", 0, len(target), "prototype")
+    frozen = freeze(doc, draft=True)
+    assert '"version":3' in frozen.state
+    payload = {**manuscript.empty_workfile(), "source": source, "target": target, "direction": "en"}
+    recovery.save_recovery(path, payload, frozen=frozen)
+    loaded = recovery.load_recovery(path)
+    assert loaded.status == "valid"
+    assert loaded.payload is not None
+    assert loaded.payload["target"] == "prototype"
+
+    # Quoted forbidden-key words appearing as JSON string values must pass without false positive,
+    # while an actual forbidden object key in a trusted snapshot is still rejected.
+    state_with_values = json.dumps(
+        {"version": 3, "draft": "prototype", "note": "constructor", "other": "__proto__"},
+        separators=(",", ":"),
+    )
+    recovery.save_recovery(path, payload, frozen=_FrozenSnapshot(state_with_values, "[]"))
+    loaded2 = recovery.load_recovery(path)
+    assert loaded2.status == "valid"
+    assert loaded2.payload is not None
+    assert loaded2.payload["translation_state"]["draft"] == "prototype"
+
+    with pytest.raises(manuscript.WorkfileError) as exc:
+        recovery.save_recovery(path, payload, frozen=_FrozenSnapshot('{"version":3,"prototype":1}', "[]"))
+    assert exc.value.code == "workfile_forbidden_field"
+
+
 def test_save_recovery_rejects_malformed_or_forbidden_frozen_snapshot_without_overwriting(tmp_path: Path) -> None:
     from wuwaterm_client.document.state import FileSnapshot
 

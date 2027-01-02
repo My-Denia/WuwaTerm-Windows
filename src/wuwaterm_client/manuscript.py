@@ -1571,8 +1571,15 @@ def prepare_recovery_workfile(
         ):
             raise WorkfileError("workfile_invalid_content", "稿件内容无效，无法保存。")
         if trusted_translation_state:
-            if any(f'"{key}"' in raw_translation_state for key in _FORBIDDEN_KEYS):
-                raise WorkfileError("workfile_forbidden_field", "稿件文件含不支持的字段。")
+            if any(f'"{key}":' in raw_translation_state for key in _FORBIDDEN_KEYS):
+                try:
+                    parsed_state, _ = parse_json_envelope(raw_translation_state)
+                except WorkfileError:
+                    raise
+                except (ValueError, RecursionError) as exc:
+                    raise WorkfileError("workfile_invalid_content", "稿件内容无效，无法保存。") from exc
+                if not isinstance(parsed_state, dict):
+                    raise WorkfileError("workfile_invalid_content", "稿件内容无效，无法保存。")
         else:
             try:
                 parsed_state, _ = parse_json_envelope(raw_translation_state)

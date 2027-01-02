@@ -123,14 +123,21 @@ def shard_files(root: Path, total: int) -> list[list[tuple[Path, int, bool]]]:
     buckets: list[list[tuple[Path, int, bool]]] = [[] for _ in range(total)]
     totals = [0] * total
     qt_totals = [0] * total
+    slow_totals = [0] * total
 
     def place(entry: tuple[Path, int, bool]) -> None:
         path, weight, uses_qt = entry
-        idx = min(range(total), key=lambda i: (totals[i], qt_totals[i], len(buckets[i])))
+        slow = MIN_FILE_WEIGHT.get(path.name, 0)
+        if slow:
+            idx = min(range(total), key=lambda i: (slow_totals[i], totals[i], qt_totals[i], len(buckets[i])))
+        else:
+            idx = min(range(total), key=lambda i: (totals[i], qt_totals[i], len(buckets[i])))
         buckets[idx].append(entry)
         totals[idx] += weight
         if uses_qt:
             qt_totals[idx] += weight
+        if slow:
+            slow_totals[idx] += slow
 
     for uses_qt_phase in (True, False):
         phase = [entry for entry in entries if entry[2] is uses_qt_phase]
