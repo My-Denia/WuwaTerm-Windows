@@ -26,7 +26,6 @@ from ..document_edits import (
     copy_payload,
     draft_of,
     merge_draft,
-    narrow_splice,
     restore_draft_into,
 )
 from ..manuscript import (
@@ -126,10 +125,11 @@ class DocumentEditStore:
         self._on_direction_changed = on_direction_changed
         self.clock: Callable[[], float] = clock or (lambda: time.monotonic() * 1000.0)
 
-        self.payload = _draft(empty_workfile())
+        self._payload = _draft(empty_workfile())
+        self._stale_sides: set[str] = set()
         self._review: sr.Windows | None = None
         self._memory: tuple[object, list[dict]] | None = None
-        self.ownership: Document = ownership_of(self.payload)
+        self.ownership: Document = ownership_of(self._payload)
         self.on_changed: Callable[[dict | None], None] | None = None
         self.mark_saved()
         self._checkpoints: dict[tuple[object, int], Checkpoint] = {}
@@ -148,6 +148,29 @@ class DocumentEditStore:
         self._service_start = 0
 
     # -- payload & ownership ------------------------------------------------
+
+    @property
+    def payload(self) -> dict[str, Any]:
+        if self._stale_sides:
+            for side in tuple(self._stale_sides):
+                self._payload[side] = getattr(self.ownership, side)
+            self._stale_sides.clear()
+        return self._payload
+
+    @payload.setter
+    def payload(self, value: dict[str, Any]) -> None:
+        self._payload = value
+        self._stale_sides.clear()
+
+    def has_text(self, side: str) -> bool:
+        return self.ownership.text_len(side) > 0
+
+    def has_non_blank(self, side: str) -> bool:
+        return self.ownership.has_non_blank(side)
+
+    def meta(self, key: str, default: Any = None) -> Any:
+        """Read a non-text payload field without materializing lazy text sides."""
+        return self._payload.get(key, default)
 
     def open_document(self, value: dict[str, Any], read: Document | None = None) -> bool:
         """Open files and drafts alike. Report unreadable links without losing either text."""
@@ -205,7 +228,13 @@ class DocumentEditStore:
         saved = self.saved_payload
         if saved is None or self.ownership.revision is not self._saved_revision:
             return True
-        payload = self.payload
+        if self._stale_sides:
+            for side in tuple(self._stale_sides):
+                text = saved[side]
+                object.__setattr__(self.ownership, f"_{side}", text)
+                self._payload[side] = text
+            self._stale_sides.clear()
+        payload = self._payload
         return len(payload) != len(saved) or any(payload.get(k) is not v and payload.get(k) != v for k, v in saved.items())
 
     def replace_side(self, side: str, text: str) -> EditOutcome:
@@ -219,6 +248,7 @@ class DocumentEditStore:
         if shown is not self.ownership:
             return None
         self.end_group()
+        _ = self.payload
         ranges = [(r.source_core, r.target_core) for r in self._session.results if not r.invalid]
         before = set(shown.native.review_keys_for_ranges(ranges)) - {None} if ranges else set()
         try:
@@ -236,7 +266,7 @@ class DocumentEditStore:
         if self._session.results:
             pairs = self.current_pairs()
             keys = pairs.keys()
-            retained = {result for p, result in self._session.live_results(pairs, shown.source, shown.target)
+            retained = {result for p, result in self._session.live_results(pairs, self.ownership.source, self.ownership.target)
                         if keys.get(p.index) in before}
             for result in self._session.results:
                 if result not in retained:
@@ -259,7 +289,7 @@ class DocumentEditStore:
 
     def _set_parts(self, parts: sr.Parts) -> None:
         """Hold ``parts`` in the payload without marking new review responses."""
-        self.payload.update(sr.with_parts(self.payload, parts))
+        self._payload.update(sr.with_parts(self._payload, parts))
 
     def put_parts(self, parts: sr.Parts) -> None:
         """Hold ``parts`` in the payload, in place; not an undo step of its own."""
@@ -354,7 +384,7 @@ class DocumentEditStore:
     # -- text edits & undo/redo transactions --------------------------------
 
     def _checkpoint(self, *, replacement=False) -> Checkpoint:
-        fields = draft_of(self.payload, include_text=False)
+        fields = draft_of(self._payload, include_text=False)
         return Checkpoint(self.ownership, fields, self._session.snapshot(), self._editor_state_provider(),
                           self._review_results_version, replacement=replacement)
 
@@ -551,9 +581,9 @@ class DocumentEditStore:
         # For batches the kernel conservatively reports every window. Remap
         # by occurrence to keep untouched reviews and completed positions.
         structural = not review or review["window_structural_change"] or sum(map(len, batches.values())) > 1
-        if self.payload["segments"]:
+        if self._payload["segments"]:
             windows = self._review = sr.Windows(updated, old)
-            parts = sr.parts_of(self.payload)
+            parts = sr.parts_of(self._payload)
             if structural or not self.long_now() or len(parts.segments) != review["window_count"]:
                 parts = sr.rebuild(self.payload, windows if self.long_now() else [], self._basis,
                                    check_limits=False, version=windows.version, reopening=False, batches=batches)
@@ -573,6 +603,90 @@ class DocumentEditStore:
                 self.current_pairs().identities = keep
                 self._session.remap({i: i for i in keep})
         self._session.update(review, batches, exempt)
+
+    def _commit_edit(
+        self,
+        side: str,
+        start: int,
+        old_end: int,
+        removed: str,
+        inserted: str,
+        *,
+        u16: tuple[int, int] | None = None,
+        texts: tuple[str | None, str | None] | None = None,
+        transfer: str | None = None,
+        pasted: bool = False,
+        inferred: bool = False,
+        exempt: sessions.LiveIssue | None = None,
+    ) -> EditOutcome:
+        held = self.ownership
+        new_length = len(inserted)
+        delta = max(old_end - start, new_length)
+        now = self.clock()
+        typing = self._typing
+        typing_edit = (delta == 1 and not (transfer or pasted)
+                       and "\n" not in removed and "\n" not in inserted)
+        can_join = (
+            typing_edit and typing is not None and typing[0] == side
+            and typing[2] in (start, old_end) and now - typing[1] <= TYPING_COALESCE_MS
+        )
+        # A one-character selection overwrite is not a native keystroke.
+        overwrite = typing_edit and old_end > start and new_length == 1
+        joining = can_join and self._group == (held.session, self)
+        with self.group(held, self if overwrite or joining else None, joining=joining):
+            if transfer or pasted or (inferred and delta > 1):
+                update = {"side": side, "start": start, "end": old_end, "text": inserted,
+                          "transfer": transfer, "pasted": pasted, "inferred": inferred}
+                landing = edit_ownership(held, [update], texts=texts)
+            elif u16 is not None:
+                landing = held.edit_utf16(side, u16[0], u16[1], inserted, coalesce=can_join)
+            else:
+                landing = edit_ownership(held, side, start, old_end, inserted, texts=texts, coalesce=can_join)
+            if landing is not self.ownership:
+                self._record(landing)
+            self._typing = (side, now, start + new_length) if typing_edit else None
+            if texts is None:
+                self._stale_sides.add(side)
+            else:
+                self._payload[side] = texts[0] if side == "source" else texts[1]
+                self._stale_sides.discard(side)
+            if landing is not self.ownership:
+                self._advance(landing, {side: [(start, old_end, new_length)]}, exempt)
+            self.changed(landing.step.get("review") if landing is not held else None)
+            return EditOutcome(committed=True, review_inputs_changed=True)
+
+    @staticmethod
+    def _trim_within(before: str, after: str, span: tuple[int, int, int]) -> tuple[int, int, int] | None:
+        s, e, n = span
+        if (0 <= s <= e <= len(before) and n >= 0 and len(after) - n == len(before) - (e - s)
+                and before[:s] == after[:s] and before[e:] == after[s + n:]):
+            sub = compute_minimal_splice(before[s:e], after[s:s + n])
+            return (s + sub[0], s + sub[1], sub[2]) if sub is not None else None
+        return compute_minimal_splice(before, after)
+
+    def edit_utf16(
+        self,
+        side: str,
+        from_u16: int,
+        to_u16: int,
+        inserted: str,
+        *,
+        transfer: str | None = None,
+        pasted: bool = False,
+        exempt: sessions.LiveIssue | None = None,
+    ) -> EditOutcome:
+        if side not in ("source", "target"):
+            return EditOutcome()
+        self._composition = None
+        held = self.ownership
+        start, old_end = held.utf16_to_scalar(side, from_u16), held.utf16_to_scalar(side, to_u16)
+        removed = held.read_slice(side, start, old_end) if start < old_end else ""
+        if removed == inserted and not (pasted and start < old_end):
+            return EditOutcome()
+        return self._commit_edit(
+            side, start, old_end, removed, inserted,
+            u16=(from_u16, to_u16), transfer=transfer, pasted=pasted, exempt=exempt,
+        )
 
     def edit_text(
         self,
@@ -594,67 +708,45 @@ class DocumentEditStore:
         if open_ is not None and not composing and text == current:
             self._composition = None
             return EditOutcome()
-        # Ignore repeated notifications, but an actual paste over a selected
-        # occurrence revokes outstanding requests even when the text is equal.
         if open_ is None and text == current and not (
             pasted and edit and 0 <= edit[0] < edit[1] <= len(text) and edit[1] - edit[0] == edit[2]
         ):
             return EditOutcome()
-        held = self.ownership
-        splice = edit
-        if edit is not None and not (pasted or transfer):
-            splice = narrow_splice(current, text, *edit)
-        if splice is None:
+        if edit is None:
             splice = compute_minimal_splice(current, text) or (0, 0, 0)
+        elif pasted or transfer:
+            splice = edit
+        else:
+            splice = self._trim_within(current, text, edit) or compute_minimal_splice(current, text) or (0, 0, 0)
         start, old_end, new_length = splice
-        texts = (text, self.payload["target"]) if side == "source" else (self.payload["source"], text)
-        delta = max(old_end - start, new_length)
-        now = self.clock()
-        typing = self._typing
-        typing_edit = (delta == 1 and not (open_ or composing or transfer or pasted)
-                       and "\n" not in current[start:old_end] and "\n" not in text[start:start + new_length])
-        can_join = (
-            typing_edit and typing is not None and typing[0] == side
-            and typing[2] in (start, old_end)
-            and now - typing[1] <= TYPING_COALESCE_MS
-        )
-        # A one-character selection overwrite is not a native keystroke.
-        # Group that command with subsequent typing at its caret only.
-        overwrite = typing_edit and old_end > start and new_length == 1
-        joining = can_join and self._group == (held.session, self)
-        with self.group(held, self if overwrite or joining else None, joining=joining):
+        held = self.ownership
+        texts = (text, held._target) if side == "source" else (held._source, text)
+        if open_ is None and not composing:
+            return self._commit_edit(
+                side, start, old_end, current[start:old_end], text[start:start + new_length],
+                texts=texts, transfer=transfer, pasted=pasted, inferred=edit is None, exempt=exempt,
+            )
+        with self.group(held, None, joining=False):
             checkpoint = None
-            if open_ is not None or composing:
-                # Re-evaluate the net change against the pre-composition units.
-                _, owned, span = open_ if open_ is not None else (side, held, None)
-                if owned.step_id != held.step_id:
-                    checkpoint = self._checkpoints.pop(held.transaction)
-                    self._receipt(held, held.native.undo())
-                    self._can_redo = False  # transient preedit is never a redo target
-                    restore_draft_into(self.payload, checkpoint.value)
-                    self._session.restore(checkpoint.session)
-                    self.ownership = owned
-                    self._review = None
-                span = _compose(span, *(edit if edit is not None else splice))
-                final = narrow_splice(getattr(owned, side), text, *span)
-                if final is None:
-                    landing = owned
-                else:
-                    first, base_end, length = final
-                    landing = edit_ownership(owned, side, first, base_end, text[first:first + length], texts=texts)
-                self._composition = (side, owned, span) if composing else None
-            elif transfer or pasted or (edit is None and delta > 1):
-                # Unlocated large edits cannot choose among duplicate occurrences.
-                update = {"side": side, "start": start, "end": old_end, "text": text[start:start + new_length],
-                          "transfer": transfer, "pasted": pasted, "inferred": edit is None}
-                landing = edit_ownership(held, [update], texts=texts)
-            else:
-                landing = edit_ownership(held, side, start, old_end, text[start:start + new_length],
-                                         texts=texts, coalesce=can_join)
+            _, owned, span = open_ if open_ is not None else (side, held, None)
+            if owned.step_id != held.step_id:
+                checkpoint = self._checkpoints.pop(held.transaction)
+                self._receipt(held, held.native.undo())
+                self._can_redo = False
+                restore_draft_into(self._payload, checkpoint.value)
+                self._session.restore(checkpoint.session)
+                self.ownership = owned
+                self._review = None
+            span = _compose(span, *(edit if edit is not None else splice))
+            final = self._trim_within(getattr(owned, side), text, span)
+            landing = (owned if final is None else
+                       edit_ownership(owned, side, final[0], final[1], text[final[0]:final[0] + final[2]], texts=texts))
+            self._composition = (side, owned, span) if composing else None
             if landing is not self.ownership:
                 self._record(landing, checkpoint)
-            self._typing = (side, now, start + new_length) if typing_edit else None
-            self.payload[side] = text
+            self._typing = None
+            self._payload[side] = text
+            self._stale_sides.discard(side)
             if landing is not self.ownership:
                 self._advance(landing, {side: [final if open_ is not None else splice]}, exempt)
             self.changed(landing.step.get("review") if landing is not held and open_ is None else None)
@@ -748,7 +840,7 @@ class DocumentEditStore:
                       if key is not None and i < len(before_segs) and before_segs[i]["status"] == "done"}
         if entry.replacement is not None:
             self.ownership = entry.replacement
-            splices, review_delta = (), None
+            splices, utf16_splices, review_delta = (), (), None
             self._can_undo = self.ownership.transaction in self._checkpoints
             self._can_redo = undo or self._next_transaction() is not None
         else:
@@ -757,6 +849,7 @@ class DocumentEditStore:
             assert moved == transaction
             self.ownership = entry.restore(previous, step)
             splices = tuple(step["splices"])
+            utf16_splices = tuple(step.get("utf16_splices") or ())
             review_delta = None if switched else step.get("review")
         self._checkpoints[transaction] = current
         if not undo and entry.replacement is None:
@@ -770,8 +863,11 @@ class DocumentEditStore:
             self._review = None
         elif self._review is not None:
             self._review.doc = self.ownership
-        restore_draft_into(self.payload, entry.value)
-        self.payload.update(source=self.ownership.source, target=self.ownership.target)
+        restore_draft_into(self._payload, entry.value)
+        if entry.replacement is not None:
+            self._stale_sides.update(("source", "target"))
+        else:
+            self._stale_sides.update(side for side, *_ in splices)
         if local_candidates and self.long_now():
             live_records = self.records(self._basis)
             if live_records is not None:
@@ -793,7 +889,7 @@ class DocumentEditStore:
                             records_copy[i] = {**result, **{k: row[k] for k in (
                                 "index", "source_start", "source_end", "target_start", "target_end")}}
                     if records_copy is not None:
-                        self.payload["segments"] = records_copy
+                        self._payload["segments"] = records_copy
         elif latest and self.long_now():
             records = list(self.records(self._basis))
             migrated = False
@@ -805,13 +901,13 @@ class DocumentEditStore:
                         "index", "source_start", "source_end", "target_start", "target_end")}}
                     migrated = True
             if migrated:
-                self.payload["segments"] = records
+                self._payload["segments"] = records
         self._session.restore(entry.session)
         self._screening = None
         cleared = switched and bool(self._on_direction_changed())
         changed = previous.revision is not self.ownership.revision or switched or before["choices"] != entry.value["choices"]
         self.changed(review_delta)
-        return HistoryOutcome(entry, EditOutcome(True, cleared, changed, splices=splices))
+        return HistoryOutcome(entry, EditOutcome(True, cleared, changed, splices=splices, utf16_splices=utf16_splices))
 
     # -- term choices & document choices ------------------------------------
 

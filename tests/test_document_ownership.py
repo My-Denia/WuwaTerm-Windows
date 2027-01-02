@@ -486,3 +486,42 @@ def test_open_document_reports_unreadable_translation_state_without_losing_text(
     assert store.open_document(mismatched) is True
     assert (store.payload["source"], store.payload["target"]) == ("乙。", "A.")
     assert (store.ownership.source, store.ownership.target) == ("乙。", "A.")
+
+
+def test_edit_utf16_direct_path_coordinates_and_lazy_materialization() -> None:
+    from wuwaterm_client import document_edits
+
+    assert not hasattr(document_edits, "narrow_splice")
+    doc = Document.open("甲😀\n乙", "A😀\nB")
+    assert doc.text_len("target") == 4
+    assert doc.text_len_utf16("target") == 5
+    assert doc.scalar_to_utf16("target", 2) == 3
+    assert doc.utf16_to_scalar("target", 3) == 2
+    with pytest.raises(ValueError, match="surrogate"):
+        doc.utf16_to_scalar("target", 2)
+
+    digest_before = doc.native.state_digest()
+    edited = doc.edit_utf16("target", 3, 3, "🐋")
+    assert edited._target is None and edited._source == "甲😀\n乙"
+    assert edited.text_len("target") == 5
+    assert edited.text_len_utf16("target") == 7
+    assert edited.read_slice("target", 1, 3) == "😀🐋"
+    assert edited.native.state_digest() != digest_before
+    assert edited.target == "A😀🐋\nB"
+
+    store, _ = _make_store("甲😀\n乙", "A😀\nB", "en")
+    out = store.edit_utf16("target", 3, 3, "X")
+    assert out.committed and store.ownership._target is None
+    undone = store.step_history(undo=True)
+    assert undone is not None
+    assert undone.edit.utf16_splices == ({"side": "target", "from_u16": 3, "to_u16": 4, "text": ""},)
+    assert store.payload["target"] == "A😀\nB"
+    redone = store.step_history(undo=False)
+    assert redone is not None
+    assert redone.edit.utf16_splices == ({"side": "target", "from_u16": 3, "to_u16": 3, "text": "X"},)
+    assert store.payload["target"] == "A😀X\nB"
+
+    # A reported edit range that omits out-of-range changes must fall back to full diff so Python and Rust stay synced.
+    store2, _ = _make_store("甲", "abc", "en")
+    assert store2.edit_text("target", "xby", edit=(2, 3, 1)).committed
+    assert store2.payload["target"] == store2.ownership.target == store2.ownership.native.read_text("target") == "xby"

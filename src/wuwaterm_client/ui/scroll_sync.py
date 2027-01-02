@@ -19,8 +19,8 @@ def map_offset(origin: LosslessEditor, follower: LosslessEditor, offset: int, bo
     if bounds is None:
         if origin.blockCount() != follower.blockCount():
             return None
-        a, b = 0, len(origin.raw_text())
-        c, d = 0, len(follower.raw_text())
+        a, b = 0, origin.raw_length()
+        c, d = 0, follower.raw_length()
     else:
         (a, b), (c, d) = bounds
     if offset <= a:
