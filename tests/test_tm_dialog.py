@@ -290,10 +290,18 @@ def test_dialog_cross_page_eviction_and_external_insert_clears_stale_selection(q
 
         # Scroll away and touch 4 other pages so page 96 is evicted from the 4-page LRU cache.
         dialog.table.scrollTo(model.index(480, 0))
+        _until(lambda: not model.pending)
         for start in (192, 288, 384, 480):
             model.index(start, 0).data()
             _until(lambda s=start: s in model.pages)
+        _until(lambda: not model.pending)
+        if 96 in model.pages:
+            for start in (192, 288, 384, 480):
+                model.index(start, 0).data()
+                _until(lambda s=start: s in model.pages)
+            _until(lambda: not model.pending)
         assert 96 not in model.pages
+        assert 96 not in model.pending
 
         # External writer inserts 1 row -> live OFFSET 96 shifts from ID 412 to ID 413.
         memory.add("external newest", "外部最新", "en")
