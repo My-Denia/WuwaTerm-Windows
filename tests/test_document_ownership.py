@@ -458,3 +458,31 @@ def test_replacement_between_native_edits_preserves_protection_and_truncates_red
     store.edit_text("target", "Old.!")
     assert not store.can_redo() and len(store._checkpoints) == 2
     assert store.step_history(undo=True) and encode(store.ownership) == protected
+
+
+def test_open_document_reports_unreadable_translation_state_without_losing_text() -> None:
+    store, _ = _make_store("", "", "en")
+
+    # Opening a document without translation_state succeeds without reporting unreadable links.
+    plain = {**manuscript.empty_workfile(), "source": "甲。", "target": "A.", "direction": "en"}
+    assert store.open_document(plain) is False
+    assert (store.payload["source"], store.payload["target"]) == ("甲。", "A.")
+
+    # Valid translation_state matching the text restores cleanly and returns False.
+    doc = Document.reopen("甲。", "A.").change("confirm_order")
+    with_valid = {**plain, "translation_state": encode(doc, draft=False)}
+    assert store.open_document(with_valid) is False
+    assert (store.payload["source"], store.payload["target"]) == ("甲。", "A.")
+
+    # Null or malformed translation_state reports True while preserving both texts.
+    for bad_state in (None, {"version": 999}, "corrupt"):
+        broken = {**plain, "translation_state": bad_state}
+        assert store.open_document(broken) is True
+        assert (store.payload["source"], store.payload["target"]) == ("甲。", "A.")
+        assert (store.ownership.source, store.ownership.target) == ("甲。", "A.")
+
+    # Valid state encoded for different text cannot apply and reports True without losing text.
+    mismatched = {**plain, "source": "乙。", "translation_state": encode(doc, draft=False)}
+    assert store.open_document(mismatched) is True
+    assert (store.payload["source"], store.payload["target"]) == ("乙。", "A.")
+    assert (store.ownership.source, store.ownership.target) == ("乙。", "A.")
