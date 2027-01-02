@@ -1,0 +1,244 @@
+"""Focused unit tests for ``TranslationMemoryDialog`` async writes, zero-debounce
+search, exact entry_id binding, and clean handle release."""
+
+from __future__ import annotations
+
+import errno
+import os
+import sqlite3
+from threading import Event, current_thread, get_ident
+from time import monotonic, sleep
+
+import pytest
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
+
+from wuwaterm_client import strings
+from wuwaterm_client import translation_memory as tm
+from wuwaterm_client.ui.tm_dialog import TranslationMemoryDialog
+
+STAMP = "2026-11-27T00:00:00Z"
+
+
+def _until(condition, timeout: float = 3.0) -> None:
+    deadline = monotonic() + timeout
+    while not condition():
+        assert monotonic() < deadline
+        QApplication.processEvents()
+        sleep(0.001)
+
+
+def _loaded(dialog: TranslationMemoryDialog) -> None:
+    _until(lambda: dialog.count_label.text() != strings.STATUS_LOADING and dialog._pending_write is None)
+
+
+@pytest.fixture
+def memory(tmp_path):
+    return tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
+
+
+def test_dialog_writes_run_off_gui_thread(qapp, memory, monkeypatch) -> None:
+    memory.add("初始原文", "Initial target", "en")
+    threads: set[int] = set()
+    real_connect = sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        threads.add(get_ident())
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connect)
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        _loaded(dialog)
+        # 1. Add runs off GUI thread.
+        dialog.source_edit.setText("新增原文")
+        dialog.target_edit.setText("Added target")
+        dialog.submit_button.click()
+        _loaded(dialog)
+        assert dialog.notice_label.text() == strings.TM_NOTICE_ADDED
+        assert dialog.table.model().rowCount() == 2
+
+        # 2. Update runs off GUI thread.
+        _until(dialog.edit_button.isEnabled)
+        dialog.edit_button.click()
+        dialog.target_edit.setText("Updated target")
+        dialog.submit_button.click()
+        _loaded(dialog)
+        assert dialog.notice_label.text() == strings.TM_NOTICE_UPDATED
+
+        # 3. Remove runs off GUI thread.
+        _until(dialog.remove_button.isEnabled)
+
+        def confirm_remove():
+            next(b for b in QApplication.activeModalWidget().buttons() if b.text() == strings.TM_REMOVE).click()
+
+        QTimer.singleShot(0, confirm_remove)
+        dialog.remove_button.click()
+        _loaded(dialog)
+        assert dialog.notice_label.text() == strings.TM_NOTICE_REMOVED
+        assert dialog.table.model().rowCount() == 1
+
+        # 4. Clear runs off GUI thread (total count already cached from load).
+        def confirm_clear():
+            next(b for b in QApplication.activeModalWidget().buttons() if b.text() == strings.TM_CLEAR_CONFIRM).click()
+
+        QTimer.singleShot(0, confirm_clear)
+        dialog.clear_button.click()
+        _loaded(dialog)
+        assert dialog.notice_label.text() == strings.TM_NOTICE_CLEARED
+        assert dialog.table.model().rowCount() == 0
+
+        assert threads and get_ident() not in threads
+    finally:
+        dialog.close()
+
+
+def test_dialog_zero_debounce_dispatches_search_immediately(qapp, memory, monkeypatch) -> None:
+    memory.add("今汐", "Jinhsi", "en")
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        _loaded(dialog)
+        dispatched: list[tuple] = []
+        original_search = dialog._reader.search
+
+        def spy_search(*filters):
+            dispatched.append(filters)
+            return original_search(*filters)
+
+        monkeypatch.setattr(dialog._reader, "search", spy_search)
+        dialog.search_edit.setText("今")
+        dialog.search_edit.setText("今汐")
+        # Both keystrokes dispatch synchronously with zero debounce delay.
+        assert [call[0] for call in dispatched] == ["今", "今汐"]
+        _loaded(dialog)
+        assert dialog.table.model().rowCount() == 1
+    finally:
+        dialog.close()
+
+
+def test_dialog_write_failure_restores_state_without_overwriting_newer_load(qapp, memory, monkeypatch) -> None:
+    memory.add("重复原文", "重复译文", "en")
+    memory.add("今汐", "Jinhsi", "en")
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        _loaded(dialog)
+        before_text = dialog.count_label.text()
+        assert before_text == strings.TM_ENTRY_COUNT.format(n=2)
+
+        # (a) Duplicate update failure restores count_label, re-enables buttons, keeps edit draft.
+        dialog.table.selectRow(0)
+        _until(dialog.edit_button.isEnabled)
+        dialog.edit_button.click()
+        dialog.source_edit.setText("重复原文")
+        dialog.target_edit.setText("重复译文")
+        dialog.submit_button.click()
+        _until(lambda: dialog._pending_write is None)
+        assert dialog.form_error.text() == strings.TM_NOTICE_DUPLICATE
+        assert dialog.count_label.text() == before_text
+        assert dialog.submit_button.isEnabled()
+        assert dialog.source_edit.text() == "重复原文"
+        dialog.cancel_edit_button.click()
+
+        # (b) Failing write while a newer search load starts must NOT clobber the newer load's label.
+        entered, release = Event(), Event()
+
+        def failing_add(*args, **kwargs):
+            entered.set()
+            assert release.wait(3)
+            raise OSError(errno.ENOSPC, "disk full")
+
+        monkeypatch.setattr(memory, "add", failing_add)
+        dialog.source_edit.setText("新条目")
+        dialog.target_edit.setText("New entry")
+        dialog.submit_button.click()
+        assert entered.wait(2)
+        # User starts a new search while the write is blocked on the worker.
+        dialog.search_edit.setText("今汐")
+        release.set()
+        _loaded(dialog)
+        assert strings.TM_SAVE_FAILED.format(reason="disk full") == dialog.form_error.text()
+        assert dialog.count_label.text() == strings.TM_FILTERED_COUNT.format(n=1, total=2)
+        assert dialog.submit_button.isEnabled()
+
+        # (c) Remove failure displays danger banner and restores count_label.
+        monkeypatch.setattr(
+            memory, "remove", lambda _entry_id: (_ for _ in ()).throw(OSError(errno.EROFS, "readonly")),
+        )
+        dialog.table.selectRow(0)
+        _until(dialog.remove_button.isEnabled)
+        filtered_text = dialog.count_label.text()
+        monkeypatch.setattr(dialog, "_ask", lambda *args: True)
+        dialog.remove_button.click()
+        _until(lambda: dialog._pending_write is None)
+        assert strings.TM_SAVE_FAILED.format(reason="readonly") in dialog.banner.message_text
+        assert dialog.count_label.text() == filtered_text
+        assert dialog.remove_button.isEnabled()
+    finally:
+        dialog.close()
+
+
+def test_dialog_full_store_refusal_runs_off_gui_thread(qapp, memory, monkeypatch) -> None:
+    memory.add("甲", "A", "en")
+    monkeypatch.setattr(tm, "MAX_TM_ENTRIES", 1)
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        _loaded(dialog)
+        dialog.source_edit.setText("乙")
+        dialog.target_edit.setText("B")
+        dialog.submit_button.click()
+        _until(lambda: dialog._pending_write is None)
+        assert dialog.form_error.text() == strings.TM_LIST_FULL
+        assert dialog.count_label.text() == strings.TM_ENTRY_COUNT.format(n=1)
+        assert len(memory) == 1
+    finally:
+        dialog.close()
+
+
+def test_dialog_selection_binds_displayed_entry_id_against_external_inserts(qapp, memory, monkeypatch) -> None:
+    older = memory.add("旧条目", "Older", "en")
+    newer = memory.add("新条目", "Newer", "en")
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        _loaded(dialog)
+        model = dialog.table.model()
+        assert model.index(0, 0).data() == "新条目"
+        assert model.index(1, 0).data() == "旧条目"
+
+        # External writer inserts three newer rows, shifting live offsets by +3.
+        for i in range(3):
+            memory.add(f"外部新增{i}", f"External {i}", "en")
+
+        # Clicking row 1 must stay bound to `older` (displayed at row 1), never drift to `newer`.
+        dialog.table.selectRow(1)
+        _until(dialog.edit_button.isEnabled)
+        assert dialog._selected is not None and dialog._selected.id == older.id
+        assert f"ID {older.id}" in dialog.details_label.text()
+
+        # Removing removes `older`, leaving `newer` intact.
+        monkeypatch.setattr(dialog, "_ask", lambda *args: True)
+        dialog.remove_button.click()
+        _loaded(dialog)
+        assert memory.entry(older.id) is None
+        assert memory.entry(newer.id) is not None
+    finally:
+        dialog.close()
+
+
+def test_dialog_close_releases_db_handle_for_immediate_rename(qapp, memory, tmp_path) -> None:
+    memory.add("今汐共鸣解放", "Jinhsi Resonance Liberation", "en")
+    dialog = TranslationMemoryDialog(memory)
+    _loaded(dialog)
+    dialog.search_edit.setText("共鸣解放")
+    _loaded(dialog)
+    rows = dialog._reader.rows
+    worker = dialog._reader.pool.submit(current_thread).result(timeout=1)
+    assert rows is not None and rows.db is not None
+    assert not rows.db.in_transaction
+
+    dialog.close()
+    _until(lambda: not worker.is_alive(), timeout=0.5)
+    assert rows.db is None
+
+    renamed = tmp_path / "tm_renamed.sqlite3"
+    os.replace(memory.path, renamed)
+    assert renamed.exists() and not memory.path.exists()

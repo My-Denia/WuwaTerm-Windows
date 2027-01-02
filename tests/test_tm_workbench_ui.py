@@ -1127,6 +1127,7 @@ def test_the_manager_dialog_writes_the_file_the_panel_reads(qapp, memory) -> Non
         dialog.source_edit.setText("First line.")
         dialog.target_edit.setText("首句。")
         dialog.submit_button.click()
+        _loaded(dialog)
         assert len(memory) == 1 and memory.entries()[0].target_text == "首句。"
     finally:
         dialog.close()

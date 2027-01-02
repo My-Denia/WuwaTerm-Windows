@@ -8,9 +8,11 @@ No manuscript, credential, network or model access belongs here.
 
 from __future__ import annotations
 
+import array
 import contextlib
 import datetime
 import json
+import operator
 import re
 import sqlite3
 from collections import defaultdict
@@ -806,12 +808,25 @@ class TranslationMemory:
         )
         return [row[0] for row in rows]
 
+    @staticmethod
+    def _has_unicode_rows(db: sqlite3.Connection, cache: list[int | bool] | None = None) -> bool:
+        if cache is not None:
+            version = db.execute("PRAGMA data_version").fetchone()[0]
+            if cache and cache[0] == version:
+                return bool(cache[1])
+        has = db.execute(
+            f"SELECT 1 FROM tm_entries INDEXED BY tm_entries_unicode WHERE {_EXTRA_ROWS} LIMIT 1"
+        ).fetchone() is not None
+        if cache is not None:
+            cache[:] = [version, has]
+        return has
+
     def _search(self, columns: str, query: str, direction: str | None,
-                limit: int | None = None) -> tuple[str, dict]:
+                limit: int | None = None, *, has_unicode: bool = True) -> tuple[str, dict]:
         """One ordered query for full entries and the manager's compact ID list."""
         needle = query.strip().casefold()
         # A compound SELECT must project its sort keys. Project just the ID
-        # in the outer, ordered SELECT that supplies the temporary table.
+        # in the outer, ordered SELECT.
         ids_only = columns == "e.id"
         if ids_only:
             columns = "e.id, e.updated_at"
@@ -832,19 +847,23 @@ class TranslationMemory:
         else:
             # Only ASCII letters in this range can result from a case fold.
             caseless = not any("a" <= ch <= "z" for ch in needle)
+            if not caseless:
+                params["pattern"] = f"%{_escape_like(needle)}%"
+            match_expr = (
+                literal if caseless
+                else "(e.source_text LIKE :pattern ESCAPE '!' OR e.target_text LIKE :pattern ESCAPE '!')"
+            )
             if len(needle) >= 3:
                 # detail=column cannot prove adjacency or a same-column match.
                 params["expr"] = " AND ".join(map(_fts_quote, _cover_trigrams(needle)))
                 sql = (f"SELECT {columns} FROM tm_fts f CROSS JOIN tm_entries e ON e.id = f.rowid"
-                       f" WHERE tm_fts MATCH :expr AND {where}{literal if caseless else folded}")
+                       f" WHERE tm_fts MATCH :expr AND {where}{match_expr}")
             else:
                 # Short substrings have no trigrams. For a full result set,
                 # read the table sequentially instead of probing by date.
                 scan = " NOT INDEXED" if not direction and limit is None else ""
-                params["pattern"] = f"%{_escape_like(needle)}%"
-                like = "(source_text LIKE :pattern ESCAPE '!' OR target_text LIKE :pattern ESCAPE '!')"
-                sql = f"{base}{scan} WHERE {where}{literal if caseless else like}"
-            if not caseless:
+                sql = f"{base}{scan} WHERE {where}{match_expr}"
+            if not caseless and has_unicode:
                 sql += f" UNION {extra}"
         if ids_only:
             sql = f"SELECT id FROM ({sql})"
@@ -870,8 +889,12 @@ class TranslationMemory:
             _bounded_limit(limit)
         self._try_migrate_fts()
         with self._read_connection() as db:
-            return [] if db is None else [
-                TmEntry(**row) for row in db.execute(*self._search("e.*", query or "", direction, limit))
+            if db is None:
+                return []
+            has_unicode = not self._fts_pending and self._has_unicode_rows(db)
+            return [
+                TmEntry(**row)
+                for row in db.execute(*self._search("e.*", query or "", direction, limit, has_unicode=has_unicode))
             ]
 
     # -- writing -----------------------------------------------------------
@@ -1462,15 +1485,49 @@ class ManagerRows:
 
     PAGE = 96
     _DISPLAY = "e.id, e.source_text, e.target_text, e.direction, e.use_count, e.note"
+    _HOLE: Final[dict[str, None]] = {"id": None}
 
     def __init__(self, memory: TranslationMemory):
         self.memory = memory
         self.db: sqlite3.Connection | None = None
+        self._direction: str | None = None
+        self._count = 0
+        self._ids: array.array | None = None
+        self._head_ids: tuple[int, ...] = ()
+        self._unicode_cache: list[int | bool] = []
 
     def close(self) -> None:
-        if self.db is not None:
-            self.db.close()
-            self.db = None
+        db, self.db = self.db, None
+        if db is not None:
+            try:
+                db.set_progress_handler(None, 0)
+                if db.in_transaction:
+                    db.rollback()
+            except sqlite3.Error:
+                pass
+            finally:
+                db.close()
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _read_tx(db: sqlite3.Connection) -> Iterator[None]:
+        db.execute("BEGIN")
+        try:
+            yield
+        finally:
+            if db.in_transaction:
+                db.rollback()
+
+    def _fetch_rows(self, db: sqlite3.Connection, ids: Sequence[int], pad_to: int = 0) -> list[Any]:
+        if not ids:
+            return [self._HOLE] * pad_to
+        ordered = sorted(ids)
+        placeholders = ",".join("?" for _ in ordered)
+        by_id = {r["id"]: r for r in db.execute(
+            f"SELECT {self._DISPLAY} FROM tm_entries e WHERE e.id IN ({placeholders})", ordered,
+        )}
+        rows = [by_id.get(i, self._HOLE) for i in ids]
+        return rows + [self._HOLE] * max(0, pad_to - len(rows))
 
     def load(self, query: str, direction: str | None, select_id: int | None,
              cancelled: Callable[[], bool], preview: Callable) -> tuple[int, int, int | None]:
@@ -1486,50 +1543,109 @@ class ManagerRows:
 
     def _load(self, query, direction, select_id, cancelled, preview):
         db = self.db = self.memory._connect()
-        db.set_progress_handler(cancelled, 2000)
+        db.execute("PRAGMA cache_size = -8000")
         db.execute("PRAGMA temp_store = MEMORY")
-        db.execute("BEGIN")
-        # Show matches from a bounded newest prefix while SQLite scans short
-        # substrings. The prefix and final order share this read snapshot.
+        db.set_progress_handler(cancelled, 2000)
+        self._direction, self._ids, self._head_ids = direction, None, ()
         needle = query.casefold()
-        if len(needle) < 3 and select_id is None and not self.memory._fts_pending:
-            sql, params = self.memory._search(self._DISPLAY, "", direction, self.PAGE)
-            head = [r for r in db.execute(sql, params)
-                    if needle in r["source_text"].casefold() or needle in r["target_text"].casefold()]
-            if head:
-                preview(head)
+        with self._read_tx(db):
+            if not needle:
+                where, prefix = (" WHERE direction = ?", (direction,)) if direction else ("", ())
+                count = db.execute(f"SELECT count(*) FROM tm_entries{where}", prefix).fetchone()[0]
+                total = db.execute("SELECT count(*) FROM tm_entries").fetchone()[0] if direction else count
+                self._count = count
+                self._head_ids = tuple(
+                    r[0] for r in db.execute(
+                        f"SELECT id FROM tm_entries{where} ORDER BY updated_at DESC, id DESC LIMIT ?",
+                        (*prefix, self.PAGE),
+                    )
+                )
+                if select_id is None and self._head_ids and not self.memory._fts_pending:
+                    preview(self._fetch_rows(db, self._head_ids))
+                selected = self._rank_unfiltered(db, direction, select_id) if select_id is not None else None
+                return count, total, selected
 
-        # CTAS assigns consecutive rowids in SELECT order. No full ID vector
-        # crosses into Python, and random seeks never re-run the concordance.
-        sql, params = self.memory._search("e.id", query, direction)
-        db.execute(f"CREATE TEMP TABLE hits AS {sql}", params)
-        count = db.execute("SELECT count(*) FROM hits").fetchone()[0]
-        total = db.execute("SELECT count(*) FROM tm_entries").fetchone()[0] if query or direction else count
-        selected = None
-        if select_id is not None:
-            row = db.execute("SELECT rowid - 1 FROM hits WHERE id = ?", (select_id,)).fetchone()
-            if row:
-                selected = row[0]
-        db.commit()
-        return count, total, selected
+            # Show matches from a bounded newest prefix while scanning short
+            # substrings. The prefix and final order share this read snapshot.
+            if len(needle) < 3 and select_id is None and not self.memory._fts_pending:
+                sql, params = self.memory._search(self._DISPLAY, "", direction, self.PAGE)
+                head = [r for r in db.execute(sql, params)
+                        if needle in r["source_text"].casefold() or needle in r["target_text"].casefold()]
+                if head:
+                    preview(head)
 
-    def page(self, start: int) -> list[sqlite3.Row]:
-        if self.db is None:
-            return []
-        # Keep holes when another writer deletes an entry. Never shift a
-        # different persistent ID under an existing selection.
-        return self.db.execute(
-            f"SELECT {self._DISPLAY} FROM hits h LEFT JOIN tm_entries e ON e.id = h.id"
-            " WHERE h.rowid BETWEEN ? AND ? ORDER BY h.rowid", (start + 1, start + self.PAGE),
-        ).fetchall()
+            has_unicode = not self.memory._fts_pending and self.memory._has_unicode_rows(db, self._unicode_cache)
+            sql, params = self.memory._search("e.id", query, direction, has_unicode=has_unicode)
+            ids = array.array("q")
+            cursor = db.cursor()
+            cursor.row_factory = None
+            cursor.execute(sql, params)
+            first = operator.itemgetter(0)
+            while batch := cursor.fetchmany(2048):
+                if cancelled():
+                    return 0, 0, None
+                ids.extend(map(first, batch))
+            self._ids, self._count = ids, len(ids)
+            total = db.execute("SELECT count(*) FROM tm_entries").fetchone()[0]
+            try:
+                selected = None if select_id is None else ids.index(select_id)
+            except ValueError:
+                selected = None
+            return self._count, total, selected
 
-    def detail(self, index: int) -> TmEntry | None:
-        if self.db is None:
+    @staticmethod
+    def _rank_unfiltered(db: sqlite3.Connection, direction: str | None, select_id: int) -> int | None:
+        row = db.execute("SELECT updated_at, direction FROM tm_entries WHERE id = ?", (select_id,)).fetchone()
+        if row is None or (direction is not None and row["direction"] != direction):
             return None
-        row = self.db.execute(
-            "SELECT e.* FROM hits h JOIN tm_entries e ON e.id = h.id WHERE h.rowid = ?", (index + 1,),
-        ).fetchone()
-        return TmEntry(**row) if row else None
+        updated_at = row["updated_at"]
+        where, prefix = ("direction = ? AND ", (direction,)) if direction else ("", ())
+        gt = db.execute(f"SELECT count(*) FROM tm_entries WHERE {where}updated_at > ?", (*prefix, updated_at)).fetchone()[0]
+        eq = db.execute(
+            f"SELECT count(*) FROM tm_entries WHERE {where}updated_at = ? AND id > ?",
+            (*prefix, updated_at, select_id),
+        ).fetchone()[0]
+        return gt + eq
+
+    def page(self, start: int) -> list[Any]:
+        db = self.db
+        if db is None or start < 0 or start >= self._count:
+            return []
+        with self._read_tx(db):
+            if self._ids is not None:
+                return self._fetch_rows(db, self._ids[start : start + self.PAGE])
+            if start == 0:
+                return self._fetch_rows(db, self._head_ids)
+            expected = min(self.PAGE, self._count - start)
+            where, prefix = (" WHERE direction = ?", (self._direction,)) if self._direction else ("", ())
+            ids = [
+                r[0] for r in db.execute(
+                    f"SELECT id FROM tm_entries{where} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+                    (*prefix, expected, start),
+                )
+            ]
+            return self._fetch_rows(db, ids, pad_to=expected)
+
+    def detail(self, index: int, *, entry_id: int | None = None) -> TmEntry | None:
+        db = self.db
+        if db is None:
+            return None
+        with self._read_tx(db):
+            if entry_id is None:
+                ids = self._ids if self._ids is not None else self._head_ids
+                if 0 <= index < len(ids):
+                    entry_id = ids[index]
+                elif self._ids is None and 0 <= index < self._count:
+                    where, prefix = (" WHERE direction = ?", (self._direction,)) if self._direction else ("", ())
+                    found = db.execute(
+                        f"SELECT id FROM tm_entries{where} ORDER BY updated_at DESC, id DESC LIMIT 1 OFFSET ?",
+                        (*prefix, index),
+                    ).fetchone()
+                    entry_id = found[0] if found else None
+            if entry_id is None:
+                return None
+            row = db.execute("SELECT * FROM tm_entries WHERE id = ?", (entry_id,)).fetchone()
+            return TmEntry(**row) if row else None
 
 
 def _matches(entries: list[TmEntry], queries: list[dict]) -> list[list[TmMatch]]:
