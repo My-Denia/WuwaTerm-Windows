@@ -1744,6 +1744,59 @@ def test_manager_rows_lazy_paging_no_full_id_materialization_and_disjoint_union_
                 assert not rows.db.in_transaction
 
 
+def test_manager_rows_unicode_merge_bounds_fetched_rows_per_page(tmp_path, monkeypatch):
+    """5,000 same-timestamp rows (newest 96 'k' + remaining 4,904 'K'): page 2+
+    must bound the tm_entries_unicode branch to O(PAGE) instead of materializing
+    all 4,904 Unicode rows into Python."""
+    store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
+    rows_data = [
+        {
+            "direction": "en",
+            "source_text": f"{'k' if i > 4904 else 'K'} {i}",
+            "target_text": f"t{i}",
+            "prev_source_hash": None,
+            "next_source_hash": None,
+            "origin": "human_confirmed",
+            "terms_db_revision": None,
+            "game_version": None,
+            "note": "",
+            "use_count": 1,
+            "created_at": STAMP,
+            "updated_at": STAMP,
+            "source_hash": f"{i:064x}",
+            "source_norm": f"{'k' if i > 4904 else 'K'} {i}",
+            "source_masked": f"{'k' if i > 4904 else 'K'} {i}",
+        }
+        for i in range(1, 5001)
+    ]
+    with store._write_transaction() as conn:
+        conn.execute("DROP TRIGGER tm_entries_ai")
+        conn.executemany(tm._INSERT, rows_data)
+        conn.execute(tm._FTS_TRIGGER_AI)
+        conn.execute("INSERT INTO tm_fts(tm_fts) VALUES('rebuild')")
+
+    raw_lengths: list[int] = []
+    orig_raw = tm.ManagerRows._raw
+
+    def traced_raw(db, sql, params=()):
+        result = orig_raw(db, sql, params)
+        raw_lengths.append(len(result))
+        return result
+
+    monkeypatch.setattr(tm.ManagerRows, "_raw", staticmethod(traced_raw))
+    with closing(tm.ManagerRows(store)) as rows:
+        count, total, _ = rows.load("k", None, None, lambda: False, lambda _p: None)
+        assert count == 5000 and total == 5000
+        p0 = [r["id"] for r in rows.page(0)]
+        p1 = [r["id"] for r in rows.page(96)]
+        p2 = [r["id"] for r in rows.page(192)]
+
+    assert p0 == list(range(5000, 4904, -1))
+    assert p1 == list(range(4904, 4808, -1))
+    assert p2 == list(range(4808, 4712, -1))
+    assert raw_lengths and max(raw_lengths) <= tm.ManagerRows.PAGE
+
+
 def test_few_shot_isolation_source_column_df_bigrams_and_special_casefold(store):
     # 1. Single-query vs batched call isolation + 2-char bigram recall ("好好" vs "好好好").
     store.add("好好", "Good good", "en", terms_db_revision="r1")

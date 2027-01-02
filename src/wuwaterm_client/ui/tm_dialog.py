@@ -102,6 +102,7 @@ class _Reader(QObject):
 
     page_ready = Signal(object, int, object, object)
     entry_ready = Signal(object, object)
+    stale = Signal(object)
     write_done = Signal(object, object, object)
     failed = Signal(object, object)
 
@@ -178,14 +179,22 @@ class _Reader(QObject):
         try:
             with tm._sqlite_guard():
                 if selection:
-                    self.entry_ready.emit(selection, rows.detail(start, entry_id=entry_id))
+                    entry = rows.detail(start, entry_id=entry_id)
+                    if rows.stale:
+                        self.stale.emit(rows)
+                    else:
+                        self.entry_ready.emit(selection, entry)
                     return
                 counts = None
                 if filters:
                     counts = rows.load(*filters, cancel.is_set,
                                        lambda page: self.page_ready.emit(rows, 0, page, (len(page), None, None)))
                 if not cancel.is_set():
-                    self.page_ready.emit(rows, start, rows.page(start), counts)
+                    page = rows.page(start)
+                    if rows.stale:
+                        self.stale.emit(rows)
+                    else:
+                        self.page_ready.emit(rows, start, page, counts)
         except (tm.TmError, OSError) as error:
             rows.close()
             if not cancel.is_set():
@@ -218,15 +227,19 @@ class _MemoryTable(QAbstractTableModel):
             return self.headers[section]
         return super().headerData(section, orientation, role)
 
+    def ensure_page(self, row: int) -> None:
+        start = row - row % tm.ManagerRows.PAGE
+        if start not in self.pages and start not in self.pending:
+            self.pending.add(start)
+            self.reader.request(start)
+
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid() or role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
             return None
         row = index.row()
         start = row - row % tm.ManagerRows.PAGE
         if start not in self.pages:
-            if start not in self.pending:
-                self.pending.add(start)
-                self.reader.request(start)
+            self.ensure_page(row)
             return None
         self.pages.move_to_end(start)
         page = self.pages[start]
@@ -443,6 +456,7 @@ class TranslationMemoryDialog(QDialog):
         self._reader = self._model.reader
         self._reader.page_ready.connect(self._receive)
         self._reader.entry_ready.connect(self._receive_entry)
+        self._reader.stale.connect(self._on_stale)
         self._reader.write_done.connect(self._on_write_done)
         self._reader.failed.connect(self._read_failed)
         self.finished.connect(self._reader.stop)
@@ -517,10 +531,25 @@ class TranslationMemoryDialog(QDialog):
             self._on_selection_changed()
             self.count_label.setText(refusal_text(error))
 
+    @Slot(object)
+    def _on_stale(self, rows):
+        if rows is self._reader.rows and self._pending_write is None:
+            self._reload_rows()
+
     @Slot(object, object)
     def _receive_entry(self, selection, entry):
         if selection.is_set():
             return
+        if entry is not None:
+            sel_row = self._selected_row()
+            if sel_row is None:
+                self._show_entry(None)
+                return
+            cached, entry_id = self._model.cached_entry_id(sel_row)
+            if cached and entry_id != entry.id:
+                self.table.clearSelection()
+                self._show_entry(None)
+                return
         self._show_entry(entry)
         if self._edit_pending and entry:
             self._edit_selected()
@@ -532,10 +561,13 @@ class TranslationMemoryDialog(QDialog):
         count, total, selected = result or (None, None, None)
         self._model.receive(start, page, count)
         sel_row = self._selected_row()
-        if self._selected is not None and sel_row is not None and start <= sel_row < start + tm.ManagerRows.PAGE:
+        if sel_row is not None and start <= sel_row < start + tm.ManagerRows.PAGE:
             cached, entry_id = self._model.cached_entry_id(sel_row)
-            if not cached or entry_id != self._selected.id:
-                self.table.clearSelection()
+            if self._selected is not None:
+                if not cached or entry_id != self._selected.id:
+                    self.table.clearSelection()
+            elif cached and entry_id is not None:
+                self._reader.select(sel_row, entry_id=entry_id)
         if total is not None:
             self._total_count = total
             self.empty_label.setVisible(not count)
@@ -566,7 +598,8 @@ class TranslationMemoryDialog(QDialog):
         if cached:
             self._reader.select(None if entry_id is None else row, entry_id=entry_id)
         else:
-            self._reader.select(row)
+            self._reader.select(None)
+            self._model.ensure_page(row)
 
     def _show_entry(self, entry):
         self._selected = entry

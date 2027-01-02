@@ -1485,9 +1485,9 @@ class ManagerRows:
     def __init__(self, memory: TranslationMemory):
         self.memory, self.db = memory, None
         self._query, self._direction = "", None
-        self._has_unicode = self._use_fts = self._dense = False
+        self._has_unicode = self._use_fts = self._dense = self.stale = False
         self._count, self._head_ids = 0, ()
-        self._head_last = self._cursor = None
+        self._head_last = self._cursor = self._data_version = None
 
     def adopt(self, other: ManagerRows) -> None:
         if other.db is not None:
@@ -1515,6 +1515,9 @@ class ManagerRows:
         finally:
             if db.in_transaction:
                 db.rollback()
+
+    def _is_stale(self, db: sqlite3.Connection) -> bool:
+        return self._data_version is not None and db.execute("PRAGMA data_version").fetchone()[0] != self._data_version
 
     @staticmethod
     def _raw(db: sqlite3.Connection, sql: str, params: Mapping[str, Any] | Sequence[Any] = ()) -> list[tuple]:
@@ -1577,7 +1580,8 @@ class ManagerRows:
             params["b_ts"], params["b_id"] = before
         if len(basic) >= cap:
             params["c_ts"], params["c_id"] = basic[-1][1], basic[-1][0]
-        u_rows = self._raw(db, branches[1], params)
+        params["u_limit"] = cap
+        u_rows = self._raw(db, f"{branches[1]} ORDER BY e.updated_at DESC, e.id DESC LIMIT :u_limit", params)
         return sorted(basic + u_rows, key=lambda r: (r[1], r[0]), reverse=True)[:cap] if u_rows else basic[:cap]
 
     def load(self, query: str, direction: str | None, select_id: int | None,
@@ -1601,10 +1605,12 @@ class ManagerRows:
             db.execute("PRAGMA temp_store = MEMORY")
         db.set_progress_handler(cancelled, 8000)
         self._query, self._direction = query, direction
-        self._has_unicode = self._use_fts = self._dense = False
-        self._count, self._head_ids, self._head_last, self._cursor = 0, (), None, None
+        self._has_unicode = self._use_fts = self._dense = self.stale = False
+        self._count, self._head_ids = 0, ()
+        self._head_last = self._cursor = self._data_version = None
         needle = query.casefold()
         with self._read_tx(db):
+            self._data_version = db.execute("PRAGMA data_version").fetchone()[0]
             if not needle:
                 self._count = self._count_matching(db)
                 total = db.execute("SELECT count(*) FROM tm_entries").fetchone()[0] if direction else self._count
@@ -1684,12 +1690,18 @@ class ManagerRows:
         if (db := self.db) is None or not 0 <= start < self._count:
             return []
         with self._read_tx(db):
+            stale = self._is_stale(db)
+            if stale and self._query:
+                self.stale, self._cursor = True, None
+                return []
             if start == 0:
-                self._cursor = (len(self._head_ids), *self._head_last) if self._head_last else None
+                self._cursor = None if stale else ((len(self._head_ids), *self._head_last) if self._head_last else None)
                 return self._fetch_rows(db, self._head_ids)
+            if stale:
+                self._cursor = None
             expected = min(self.PAGE, self._count - start)
             rows = self._query_page_ids(db, start, expected)
-            self._cursor = (start + len(rows), rows[-1][1], rows[-1][0]) if len(rows) == expected else None
+            self._cursor = None if stale or len(rows) != expected else (start + len(rows), rows[-1][1], rows[-1][0])
             return self._fetch_rows(db, [r[0] for r in rows], pad_to=expected)
 
     def detail(self, index: int, *, entry_id: int | None = None) -> TmEntry | None:
@@ -1697,6 +1709,11 @@ class ManagerRows:
             return None
         with self._read_tx(db):
             if entry_id is None and 0 <= index < self._count:
+                if self._is_stale(db):
+                    self._cursor = None
+                    if self._query:
+                        self.stale = True
+                        return None
                 if index < len(self._head_ids):
                     entry_id = self._head_ids[index]
                 elif rows := self._query_page_ids(db, index, 1):

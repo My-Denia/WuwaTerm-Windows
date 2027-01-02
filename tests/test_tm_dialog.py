@@ -423,3 +423,120 @@ def test_dialog_reuses_reader_connection_across_searches_and_releases_on_close(q
     renamed = tmp_path / "tm_reused_renamed.sqlite3"
     os.replace(memory.path, renamed)
     assert renamed.exists() and not memory.path.exists()
+
+
+def _seed_same_stamp_k(memory: tm.TranslationMemory, count: int) -> None:
+    with memory._write_transaction() as conn:
+        conn.execute("DROP TRIGGER tm_entries_ai")
+        conn.executemany(
+            tm._INSERT,
+            [
+                {
+                    "direction": "en",
+                    "source_text": "k",
+                    "target_text": f"t{i}",
+                    "prev_source_hash": None,
+                    "next_source_hash": None,
+                    "origin": "human_confirmed",
+                    "terms_db_revision": None,
+                    "game_version": None,
+                    "note": "",
+                    "use_count": 1,
+                    "created_at": STAMP,
+                    "updated_at": STAMP,
+                    "source_hash": f"{i:064x}",
+                    "source_norm": "k",
+                    "source_masked": "k",
+                }
+                for i in range(1, count + 1)
+            ],
+        )
+        conn.execute(tm._FTS_TRIGGER_AI)
+        conn.execute("INSERT INTO tm_fts(tm_fts) VALUES('rebuild')")
+
+
+def test_dialog_filtered_external_insert_reloads_without_wrong_delete_or_duplicate_id(qapp, memory) -> None:
+    _seed_same_stamp_k(memory, 577)
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        _loaded(dialog)
+        dialog.search_edit.setText("k")
+        _loaded(dialog)
+        model = dialog.table.model()
+        assert model.rowCount() == 577
+        old_rows = dialog._reader.rows
+
+        # Second connection inserts ID 578 with the same timestamp.
+        inserted = memory.add("k", "t578", "en")
+        assert inserted.id == 578
+
+        # Trigger page 96 fetch and immediately select row 96 before page 96 arrives.
+        model.data(model.index(96, 0))
+        dialog.table.selectRow(96)
+        _until(lambda: dialog._reader.rows is not old_rows)
+        _loaded(dialog)
+        _until(lambda: not model.pending)
+
+        # Stale generation was invalidated and reloaded cleanly with 578 rows; no stale selection.
+        assert model.rowCount() == 578
+        assert dialog.count_label.text() == strings.TM_FILTERED_COUNT.format(n=578, total=578)
+        assert dialog._selected is None
+        assert not dialog.edit_button.isEnabled()
+        assert not dialog.remove_button.isEnabled()
+
+        # Page 0, page 1 (96), jump to page 2 (192), and jump back to page 1 have zero duplicate IDs.
+        page0_ids = [r["id"] for r in model.pages[0]]
+        model.data(model.index(96, 0))
+        _until(lambda: 96 in model.pages)
+        page1_ids = [r["id"] for r in model.pages[96]]
+        assert page0_ids == list(range(578, 482, -1))
+        assert page1_ids == list(range(482, 386, -1))
+        assert not (set(page0_ids) & set(page1_ids))
+
+        model.data(model.index(192, 0))
+        _until(lambda: 192 in model.pages)
+        assert [r["id"] for r in model.pages[192]] == list(range(386, 290, -1))
+
+        # Selecting row 96 binds strictly to displayed ID 482.
+        dialog.table.selectRow(96)
+        _until(dialog.remove_button.isEnabled)
+        assert model.cached_entry_id(96) == (True, 482)
+        assert dialog._selected is not None and dialog._selected.id == 482
+    finally:
+        dialog.close()
+
+
+def test_dialog_filtered_external_delete_reloads_last_page_without_none_holes(qapp, memory) -> None:
+    _seed_same_stamp_k(memory, 577)
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        _loaded(dialog)
+        dialog.search_edit.setText("k")
+        _loaded(dialog)
+        model = dialog.table.model()
+        assert model.rowCount() == 577
+        old_rows = dialog._reader.rows
+
+        # Second connection deletes 10 oldest rows (IDs 1..10), leaving 567 rows.
+        with sqlite3.connect(memory.path) as writer:
+            writer.execute("DELETE FROM tm_entries WHERE id <= 10")
+            writer.commit()
+
+        # Requesting the old last page (row 576) detects stale data_version and reloads cleanly.
+        model.data(model.index(576, 0))
+        _until(lambda: dialog._reader.rows is not old_rows)
+        _loaded(dialog)
+        _until(lambda: not model.pending)
+
+        assert model.rowCount() == 567
+        assert dialog.count_label.text() == strings.TM_FILTERED_COUNT.format(n=567, total=567)
+
+        # Loading the new last page (start=480, 87 rows: IDs 97..11) has zero None holes.
+        model.data(model.index(566, 0))
+        _until(lambda: 480 in model.pages)
+        last_page = model.pages[480]
+        assert len(last_page) == 87
+        assert [r["id"] for r in last_page] == list(range(97, 10, -1))
+        assert model.data(model.index(566, 1)) == "t11"
+    finally:
+        dialog.close()
