@@ -34,15 +34,15 @@
   },
   "web": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "906577a96ea21a08ea13e40ba3c2305471aa5d9b",
+    "commit": "83ae71b759f9301de508b61fca6a851b3f09ca06",
     "subdirectory": "web",
     "files": {
       "contracts/workbench-state/cases.json": "226368210e557d061f02fbb0fb1a48e215d050668a5cdb2fa42329c4af71e8c2",
       "contracts/workbench-state/duplicate-attribution.json": "9b8d6211a4bb9fc10c17b4ba0ee419397810a4410263e95f7d1e97fe9be1d2f4",
-      "package.json": "bf5fa3e130d2beb7913be46118672184a30836822b5ade1e536ef5de34079755",
-      "package-lock.json": "fb0b05a51d56293d797f10fefa4d8ab9054d8d9928016a8d245dab92723bf0ce",
+      "package.json": "df41306f46f0ca502c468aeeb164d8dee106355dea21fb3a3201ac6874149d7a",
+      "package-lock.json": "955471006a9c5f3aa86bfd1464ac26e0eb4d4de2ff462f9977ef8259f6907a62",
       "lib/manuscript.js": "ef0003ff4675f2d5d45ba3370852506330a9ada8ece4559b6aab85b315598ffb",
-      "lib/direction.js": "f8af9ecc19e8fa792c873985efa38c958de7f1a0f3d61d85b3549edf4090e0d7",
+      "lib/direction.js": "c30951c361ea915dcd3277c6273a907b83aab2babf7d89f7aa4374dbb97db1f9",
       "lib/review-report.js": "fc2b5ab5c5b47c0739fe8317dd754626f628a3950cc8b972f1562d24dc774fd9",
       "lib/semantic-review.js": "215e08bfbcb099d3bb2fabcaa260d274f51c1c3c8a7ac6d098b253874a1b924f",
       "lib/wire-schema.js": "7c05f0e4e75f619ddc2afc643664e8c3cade9e7a6ceff4fd13e533861021528e",
@@ -305,9 +305,9 @@
       "contracts/manuscript-v8/valid-v8-state-unreadable.json": "df5be03cea45008aefcfb701729951dc7d38d2f8d6cc4b55e38891efbccc8d13",
       "contracts/manuscript-v8/valid-v8-wide-characters.json": "de0b721ff5f5e0054350d32ea99d2fdc2e45b10b96d509cebcdc84543d33eb98",
       "contracts/manuscript-v8/valid-v8-with-v6-v7-fields.json": "546fb77b934f3837118910f41a25d53cfc50dd3929b1428aebd68bb8bf139123",
-      "lib/ownership.ts": "19429d994d92dfa2bcc850576aa58cc21f356090b9c9376370abff6d92fd5a63",
+      "lib/ownership.ts": "fac437e07f451ca4a12d86278c50e0124e5ab885344eaa724ac1780a0d873842",
       "lib/ownership-state.ts": "d829650c79a6873ed0e3f817189785b98b5a84fdbb28495646ce7f19497fe7e5",
-      "lib/text-offsets.js": "99ab19b8d51d85ac3ee413632c70e76dbad313dcbf5cada287658b0f75f911d1"
+      "lib/text-offsets.js": "deef6370fbeffeb010aa2de60101d50f77bf204eda109179297ccb6fbcd05f8b"
     }
   }
 }
