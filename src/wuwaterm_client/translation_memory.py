@@ -893,7 +893,7 @@ def _advance_index_cursor(
     nxt = db.execute(
         f"SELECT updated_at, id FROM tm_entries WHERE {dir_sql}updated_at < ?"
         " ORDER BY updated_at DESC, id DESC LIMIT 1 OFFSET ?",
-        (*dir_arg, u0, offset - same_count),
+        (*dir_arg, u0, max(0, offset - same_count)),
     ).fetchone()
     return (nxt[0], int(nxt[1])) if nxt is not None else None
 
@@ -1935,6 +1935,7 @@ class ManagerRows:
         self._ids: array.array = array.array("q")
         # Path 1 (keyset) per-generation state
         self._page0_ids: array.array | None = None
+        self._cursor_version = -1
         self._page_cursors: dict[int, tuple[str, int]] = {}
         self._page_ids_cache: OrderedDict[int, list[int]] = OrderedDict()
         # Path 3 (streaming) continuation state
@@ -1947,6 +1948,7 @@ class ManagerRows:
         self._stream_extra_idx: int = 0
         self._stream_seen_extra: set[int] = set()
         self._stream_select_id: int | None = None
+        self._stream_rowid_floor = 0
         self._stream_rowid_hi: int = 0
         self._stream_rowid_acc: list[tuple[str, int]] = []
 
@@ -2037,6 +2039,21 @@ class ManagerRows:
                     pass
             raise
 
+    @contextlib.contextmanager
+    def _read_snapshot(
+        self, db: sqlite3.Connection, cancelled: Callable[[], bool] | None = None,
+    ) -> Iterator[None]:
+        if cancelled is not None:
+            db.set_progress_handler(cancelled, self._PROGRESS_STEPS)
+        try:
+            db.execute("BEGIN")
+            yield
+        finally:
+            if cancelled is not None:
+                db.set_progress_handler(None, 0)
+            if db.in_transaction:
+                db.rollback()
+
     def _load(
         self,
         query: str,
@@ -2057,10 +2074,8 @@ class ManagerRows:
         self._direction = direction
         self._stream_select_id = select_id
 
-        db.set_progress_handler(cancelled, self._PROGRESS_STEPS)
-        try:
-            db.execute("BEGIN")
-            self._cache.sync(db)
+        with self._read_snapshot(db, cancelled):
+            self._cursor_version = self._cache.sync(db)
             needle = self._needle
             total = _count_entries(db, None, self._cache)
             self._total = total
@@ -2195,10 +2210,6 @@ class ManagerRows:
             self._start_stream(db, direction, needle, basic_pred, pred_params, need_unicode)
             if not incremental and preview is not None and select_id is None and self._ids:
                 preview(self._fetch_display_rows(db, self._ids[:self.PAGE]))
-        finally:
-            if db.in_transaction:
-                db.rollback()
-            db.set_progress_handler(None, 0)
 
         if not incremental:
             while not self._stream_done and not cancelled():
@@ -2250,8 +2261,12 @@ class ManagerRows:
             inversions = sum(1 for a, b in zip(batch_ids, batch_ids[1:]) if b > a)
             if len(batch_ids) >= 8 and inversions > len(batch_ids) // 5:
                 self._stream_strategy = "rowid"
-                max_row = db.execute("SELECT MAX(id) FROM tm_entries").fetchone()
-                self._stream_rowid_hi = int(max_row[0]) if max_row and max_row[0] is not None else 0
+                # Separate extrema let SQLite seek both ends instead of scanning the table.
+                first, last = db.execute(
+                    "SELECT (SELECT MIN(id) FROM tm_entries), (SELECT MAX(id) FROM tm_entries)"
+                ).fetchone()
+                self._stream_rowid_floor = first - 1
+                self._stream_rowid_hi = last
                 self._stream_rowid_acc = []
             else:
                 self._stream_strategy = "index"
@@ -2306,16 +2321,11 @@ class ManagerRows:
         if cancelled():
             return False
         db = self.db
-        db.set_progress_handler(cancelled, self._PROGRESS_STEPS)
-        try:
+        with self._read_snapshot(db, cancelled):
             if self._stream_strategy == "rowid":
                 self._step_stream_rowid(db)
             else:
                 self._step_stream_index(db)
-        finally:
-            if db.in_transaction:
-                db.rollback()
-            db.set_progress_handler(None, 0)
         self._count = len(self._ids)
         return self._stream_done
 
@@ -2395,11 +2405,11 @@ class ManagerRows:
 
     def _step_stream_rowid(self, db: sqlite3.Connection) -> None:
         cursor = self._stream_cursor
-        if cursor is None or self._stream_rowid_hi <= 0:
+        if cursor is None or self._stream_rowid_hi <= self._stream_rowid_floor:
             self._finalize_rowid_stream()
             return
         hi = self._stream_rowid_hi
-        lo = max(0, hi - self._STREAM_ROWID_CHUNK)
+        lo = max(self._stream_rowid_floor, hi - self._STREAM_ROWID_CHUNK)
         direction = self._direction
         where = "e.direction = :direction AND " if direction else ""
         pred = self._stream_pred_sql
@@ -2416,7 +2426,7 @@ class ManagerRows:
             if rid_i not in seen:
                 acc.append((u, rid_i))
         self._stream_rowid_hi = lo
-        if lo <= 0:
+        if lo <= self._stream_rowid_floor:
             self._finalize_rowid_stream()
 
     def _finalize_rowid_stream(self) -> None:
@@ -2443,8 +2453,7 @@ class ManagerRows:
             return False
         db = self.db
         direction = self._direction
-        db.set_progress_handler(cancelled, self._PROGRESS_STEPS)
-        try:
+        with self._read_snapshot(db, cancelled):
             self._cache.sync(db)
             landmarks = self._cache.landmarks.setdefault(direction, [])
             if not landmarks:
@@ -2464,31 +2473,34 @@ class ManagerRows:
                 landmarks.append(nxt)
                 cur = nxt
             return False
-        finally:
-            if db.in_transaction:
-                db.rollback()
-            db.set_progress_handler(None, 0)
 
     def page(self, start: int) -> list[sqlite3.Row | None]:
         if self.db is None or start < 0:
             return []
         db = self.db
-        if self._mode in ("ids", "stream"):
-            page_ids = self._ids[start : start + self.PAGE]
-            return self._fetch_display_rows(db, page_ids)
-        if self._mode != "keyset":
-            return []
-        if start == 0 and self._page0_ids is not None:
-            return self._fetch_display_rows(db, self._page0_ids)
-        if start >= self._count:
-            return []
-        self._cache.sync(db)
-        rows = self._keyset_page_rows(db, start)
-        page_ids = [rid for rid, _ in rows]
-        self._cache_page_ids(start, page_ids)
-        if len(rows) == self.PAGE:
-            self._page_cursors[start] = (rows[-1][1], rows[-1][0])
-        return self._fetch_display_rows(db, page_ids)
+        with self._read_snapshot(db):
+            if self._mode in ("ids", "stream"):
+                page_ids = self._ids[start : start + self.PAGE]
+                return self._fetch_display_rows(db, page_ids)
+            if self._mode != "keyset":
+                return []
+            if start == 0 and self._page0_ids is not None:
+                return self._fetch_display_rows(db, self._page0_ids)
+            if start >= self._count:
+                return []
+            version = self._cache.sync(db)
+            if version != self._cursor_version:
+                self._page_cursors.clear()
+                self._cursor_version = version
+            rows = self._keyset_page_rows(db, start)
+            page_ids = [rid for rid, _ in rows]
+            self._cache_page_ids(start, page_ids)
+            if len(rows) == self.PAGE:
+                self._page_cursors[start] = (rows[-1][1], rows[-1][0])
+            page = self._fetch_display_rows(db, page_ids)
+            # Missing rows after external deletions are stable holes, not a growing stream tail.
+            page.extend([None] * (min(self.PAGE, self._count - start) - len(page)))
+            return page
 
     def _keyset_page_rows(self, db: sqlite3.Connection, start: int) -> list[tuple[int, str]]:
         direction = self._direction
@@ -2509,6 +2521,10 @@ class ManagerRows:
     def detail(self, index: int) -> TmEntry | None:
         if self.db is None or index < 0:
             return None
+        with self._read_snapshot(self.db):
+            return self._read_detail(self.db, index)
+
+    def _read_detail(self, db: sqlite3.Connection, index: int) -> TmEntry | None:
         row_id: int | None = None
         if self._mode in ("ids", "stream"):
             if index < len(self._ids):
@@ -2521,28 +2537,28 @@ class ManagerRows:
                 if offset < len(cached_ids):
                     row_id = cached_ids[offset]
             elif index < self._count:
-                self._cache.sync(self.db)
+                self._cache.sync(db)
                 landmarks = self._cache.landmarks.get(self._direction)
                 if landmarks:
                     idx = index // self._LANDMARK_STRIDE
                     if idx < len(landmarks):
                         rem = index % self._LANDMARK_STRIDE
                         hit = _keyset_after(
-                            self.db, self._direction, landmarks[idx], 1, inclusive=True, offset=rem
+                            db, self._direction, landmarks[idx], 1, inclusive=True, offset=rem
                         )
                     else:
                         last_idx = len(landmarks) - 1
                         rem = index - last_idx * self._LANDMARK_STRIDE
                         hit = _keyset_after(
-                            self.db, self._direction, landmarks[last_idx], 1, inclusive=True, offset=rem
+                            db, self._direction, landmarks[last_idx], 1, inclusive=True, offset=rem
                         )
                 else:
-                    hit = _keyset_after(self.db, self._direction, None, 1, offset=index)
+                    hit = _keyset_after(db, self._direction, None, 1, offset=index)
                 if hit:
                     row_id = hit[0][0]
         if row_id is None:
             return None
-        row = self.db.execute("SELECT * FROM tm_entries WHERE id = ?", (row_id,)).fetchone()
+        row = db.execute("SELECT * FROM tm_entries WHERE id = ?", (row_id,)).fetchone()
         return TmEntry(**row) if row else None
 
     def _cache_page_ids(self, start: int, ids: list[int]) -> None:

@@ -3725,3 +3725,65 @@ def test_target_only_edit_triggers_zero_tm_queries_and_fast_jumps_coalesce(qapp,
         view._follow_caret()
         assert lookups == ["第5句源文。"]
         assert view.tm_panel.matches and view.tm_panel.matches[0].entry.target_text == "Line 5 memory."
+
+
+def test_manager_stream_refreshes_partial_tail(qapp, memory, monkeypatch):
+    from wuwaterm_client.ui.tm_dialog import _MemoryTable
+
+    memory.add("共鸣", "First", "en")
+    payload = json.loads(memory.export_tm_json().data)
+    payload["entries"] = [dict(payload["entries"][0], source_text=f"共鸣{i}") for i in range(210)]
+    memory.import_tm_json_bytes(json.dumps(payload).encode())
+    model = _MemoryTable(memory, None)
+    try:
+        with closing(tm.ManagerRows(memory)) as rows:
+            rows.incremental = True
+            rows._STREAM_CHUNK = 13
+            rows.load("共", None, None, lambda: False, None)
+            assert not rows.step_scan(lambda: False)
+            assert rows.count == 109
+            model.receive(0, rows.page(0), rows.count)
+            monkeypatch.setattr(model.reader, "_ensure_db", lambda: None)
+            model.reader._do_page(rows, Event(), 0, prefetch=True)
+            assert model.reader._pending_prefetch is None
+            partial = rows.page(96)
+            model.receive(96, partial, None)
+            assert model.index(108, 0).data()
+            while not rows.stream_done:
+                rows.step_scan(lambda: False)
+            changed = QSignalSpy(model.dataChanged)
+            model.receive(-1, None, rows.count)
+            assert [index.row() for index in changed.at(0)[:2]] == [96, 191]
+            assert 96 not in model.pages
+            model.receive(96, partial, None)
+            requests = []
+            monkeypatch.setattr(model.reader, "request", lambda start: requests.append(start) or [])
+            assert model.index(109, 0).data() is None
+            assert requests == [96]
+            model.receive(96, rows.page(96), None)
+            assert all(model.index(i, 0).data() for i in range(96, 192))
+    finally:
+        model.reader.stop()
+
+
+def test_manager_clear_during_reload_and_failed_write_count(qapp, memory, monkeypatch):
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        _loaded(dialog)
+        memory.add("甲", "First", "en")
+        dialog._reload_rows(delay_s=5)
+        calls = []
+        monkeypatch.setattr(dialog._reader, "request_clear_count", lambda: calls.append("count"))
+        monkeypatch.setattr(dialog, "_ask", lambda *args: calls.append("ask") or False)
+        dialog._clear()
+        dialog._clear()
+        assert calls == ["count"]
+        dialog._on_clear_count_ready(1)
+        assert calls == ["count", "ask"]
+        monkeypatch.setattr(dialog._reader, "submit_write", lambda *args: 42)
+        dialog._begin_write("add", None)
+        dialog._receive(dialog._reader.rows, -1, None, (1, 1, None))
+        dialog._on_write_done(42, "add", None, tm.TmError("tm_duplicate_entry"))
+        assert dialog.count_label.text() == strings.TM_ENTRY_COUNT.format(n=1)
+    finally:
+        dialog.close()

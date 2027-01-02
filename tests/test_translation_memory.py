@@ -2328,3 +2328,64 @@ def test_explain_query_plan_guardrails_no_temp_btree_or_full_table_scan_regressi
             (1, 2),
         )
         assert any("INTEGER PRIMARY KEY" in line for line in pk_lines), pk_lines
+
+
+def test_manager_landmarks_hold_snapshot_during_tied_insert(store, monkeypatch):
+    store.import_tm_json_bytes(_bytes(_file([_entry(i) for i in range(12)])))
+    with closing(tm.ManagerRows(store)) as rows:
+        rows.incremental = True
+        rows._LANDMARK_STRIDE = 4
+        rows.load("", None, None, lambda: False, None)
+        advance = tm._advance_index_cursor
+
+        def insert_after_first_key(*args):
+            monkeypatch.setattr(tm, "_advance_index_cursor", advance)
+            store.add("new", "new", "en")
+            store.remove(11)
+            return advance(*args)
+
+        monkeypatch.setattr(tm, "_advance_index_cursor", insert_after_first_key)
+        assert rows.step_landmarks(lambda: False)
+        assert rows._cache.landmarks[None] == [(STAMP, i) for i in (12, 8, 4)]
+        assert not rows.db.in_transaction
+
+
+def test_manager_page_snapshot_and_cursor_invalidation(store, monkeypatch):
+    store.import_tm_json_bytes(_bytes(_file([_entry(i) for i in range(16)])))
+    with closing(tm.ManagerRows(store)) as rows:
+        rows.PAGE = 4
+        rows.load("", None, None, lambda: False, None)
+        fetch = rows._fetch_display_rows
+
+        def replace_before_display(db, ids):
+            monkeypatch.setattr(rows, "_fetch_display_rows", fetch)
+            store.remove(12)
+            store.add("new", "new", "en")
+            return fetch(db, ids)
+
+        monkeypatch.setattr(rows, "_fetch_display_rows", replace_before_display)
+        assert [r["id"] if r else None for r in rows.page(4)] == [12, 11, 10, 9]
+        assert not rows.db.in_transaction
+        store.remove(1)
+        store.add("newer", "newer", "en")
+        # Another consumer can observe the commit before page() does.
+        rows._cache.sync(rows.db)
+        assert [r["id"] for r in rows.page(8)] == [9, 8, 7, 6]
+        assert not rows.db.in_transaction
+
+
+def test_manager_rowid_scan_stops_at_first_live_id(store):
+    store.add("old", "old", "en")
+    with store._write_transaction() as db:
+        db.execute("DELETE FROM tm_entries")
+        db.execute("UPDATE sqlite_sequence SET seq = 1000000 WHERE name = 'tm_entries'")
+    entries = [_entry(i, updated_at=f"2026-11-27T00:00:{20-i:02d}Z") for i in range(16)]
+    store.import_tm_json_bytes(_bytes(_file(entries)))
+    with closing(tm.ManagerRows(store)) as rows:
+        rows.PAGE = 8
+        rows.incremental = True
+        rows.load("s", None, None, lambda: False, None)
+        assert rows._stream_strategy == "rowid"
+        assert rows.step_scan(lambda: False)
+        assert rows.count == 16
+        assert not rows.db.in_transaction

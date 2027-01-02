@@ -429,7 +429,7 @@ class _Reader(QObject):
             self.page_ready.emit(rows, start, page, None)
             if prefetch:
                 next_start = start + rows.PAGE
-                if next_start < rows.count:
+                if next_start < rows.count and (rows.stream_done or next_start + rows.PAGE <= rows.count):
                     with self._lock:
                         if not cancel.is_set() and next_start not in self._prefetched_pages:
                             self._prefetched_pages.add(next_start)
@@ -546,11 +546,21 @@ class _MemoryTable(QAbstractTableModel):
         previous = self.count
         old_page = self.pages.get(start) if page is not None and start >= 0 else None
         growing = count is not None and count > previous
+        size = tm.ManagerRows.PAGE
+        invalidated = None
         if growing:
             self.beginInsertRows(QModelIndex(), self.count, count - 1)
             self.count = count
+            tail = previous - previous % size
+            if previous and tail in self.pages and len(self.pages[tail]) < size:
+                del self.pages[tail]
+                invalidated = tail
         if start >= 0:
             self.pending.discard(start)
+            if page is not None and len(page) < size and start + len(page) < self.count:
+                # A delayed partial page cannot satisfy the newly visible rows.
+                page = None
+                invalidated = start
         if page is not None and start >= 0:
             # Cache empty / all-None pages too so external deletions never re-query in a loop.
             self.pages[start] = page
@@ -559,6 +569,9 @@ class _MemoryTable(QAbstractTableModel):
                 self.pages.popitem(last=False)
         if growing:
             self.endInsertRows()
+        if invalidated is not None:
+            last = min(invalidated + size, self.count) - 1
+            self.dataChanged.emit(self.index(invalidated, 0), self.index(last, len(self.headers) - 1))
         if page is not None and start >= 0:
             # Existing cached rows can change between snapshot and page fetch.
             end = min(previous, start + len(page))
@@ -750,6 +763,7 @@ class TranslationMemoryDialog(QDialog):
         self._selected = None
         self._edit_pending = False
         self._total_count: int | None = None
+        self._clear_count_pending = False
         self._active_write_op: tuple[int, str, int | None] | None = None
         self._count_label_before_write: str = ""
         self._reload_rows()
@@ -817,6 +831,8 @@ class TranslationMemoryDialog(QDialog):
         direction = self.direction_filter.currentData()
         search = self.search_edit.text().strip()
         self._model.clear()
+        self._total_count = None
+        self._count_label_before_write = strings.STATUS_LOADING
         self.empty_label.hide()
         self.count_label.setText(strings.STATUS_LOADING)
         self._on_selection_changed()
@@ -980,9 +996,11 @@ class TranslationMemoryDialog(QDialog):
             return
         self._update_row_actions()
 
+        if error is not None and self.count_label.text() == strings.STATUS_LOADING:
+            self.count_label.setText(self._count_label_before_write)
+
         if op_name in ("add", "update"):
             if isinstance(error, tm.TmError):
-                self.count_label.setText(self._count_label_before_write)
                 if error.code == "tm_duplicate_entry":
                     self.form_error.show_error(strings.TM_NOTICE_DUPLICATE)
                 elif error.code == "tm_too_many_entries":
@@ -996,7 +1014,6 @@ class TranslationMemoryDialog(QDialog):
                 self._say(strings.TM_NOTICE_REMOVED)
                 return
             if isinstance(error, OSError):
-                self.count_label.setText(self._count_label_before_write)
                 self.form_error.show_error(strings.TM_SAVE_FAILED.format(reason=_os_reason(error)))
                 return
             self._clear_form()
@@ -1011,11 +1028,9 @@ class TranslationMemoryDialog(QDialog):
                 self._reload_rows()
                 return
             if isinstance(error, tm.TmError):
-                self.count_label.setText(self._count_label_before_write)
                 self.banner.show_message(strings.TM_SAVE_FAILED.format(reason=refusal_text(error)), SEVERITY_DANGER)
                 return
             if isinstance(error, OSError):
-                self.count_label.setText(self._count_label_before_write)
                 self.banner.show_message(strings.TM_SAVE_FAILED.format(reason=_os_reason(error)), SEVERITY_DANGER)
                 return
             if self._editing == target_id:
@@ -1027,11 +1042,9 @@ class TranslationMemoryDialog(QDialog):
 
         if op_name == "clear":
             if isinstance(error, tm.TmError):
-                self.count_label.setText(self._count_label_before_write)
                 self.banner.show_message(strings.TM_SAVE_FAILED.format(reason=refusal_text(error)), SEVERITY_DANGER)
                 return
             if isinstance(error, OSError):
-                self.count_label.setText(self._count_label_before_write)
                 self.banner.show_message(strings.TM_SAVE_FAILED.format(reason=_os_reason(error)), SEVERITY_DANGER)
                 return
             self._cancel_edit()
@@ -1189,13 +1202,17 @@ class TranslationMemoryDialog(QDialog):
     def _clear(self) -> None:
         if self._reader.stopped or not self._memory.usable or self._active_write_op is not None:
             return
+        if self._clear_count_pending:
+            return
         if self._total_count is not None:
             self._confirm_and_clear(self._total_count)
             return
+        self._clear_count_pending = True
         self._reader.request_clear_count()
 
     @Slot(int)
     def _on_clear_count_ready(self, count: int) -> None:
+        self._clear_count_pending = False
         if self._reader.stopped or not self._memory.usable or self._active_write_op is not None:
             return
         self._total_count = count
