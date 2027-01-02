@@ -135,6 +135,8 @@ class ReviewCoordinator:
         self._structure_plan_revision = None
         self._structure_counts_revision = None
         self._structure_counts: tuple[int, int] = (0, 0)
+        self._structure_counts_flags: bytearray | None = None
+        self._structure_counts_dirty: set[int] | None = None
         self._summary_revision = None
         self.structure_task: asyncio.Task | None = None
         self._structure_progress_status: str | None = None
@@ -254,6 +256,8 @@ class ReviewCoordinator:
         self._structure_plan_revision = self._plan = None
         self._structure_counts_revision = None
         self._structure_counts = (0, 0)
+        self._structure_counts_flags = None
+        self._structure_counts_dirty = None
         self._summary_revision = self._summary = None
         self.term_basis = None
         self._edits.reset_session_tracking()
@@ -744,20 +748,55 @@ class ReviewCoordinator:
             self._structure_plan_revision = pairs.revision
         return self._plan
 
-    def record_structure_counts(self, pairs: Sequence[Any], total_checkable: int, skipped_count: int) -> None:
+    def document_changed(self, review: Mapping[str, Any] | None) -> None:
+        if not review or review["window_structural_change"]:
+            self._structure_counts_flags = None
+            self._structure_counts_dirty = None
+        elif self._structure_counts_dirty is not None:
+            self._structure_counts_dirty.update(review["changed_windows"])
+
+    def record_structure_counts(
+        self,
+        pairs: Sequence[Any],
+        total_checkable: int,
+        skipped_count: int,
+        *,
+        flags: bytearray | None = None,
+    ) -> None:
         revision = getattr(pairs, "revision", None)
         if revision is not None:
             self._structure_counts = (total_checkable, skipped_count)
             self._structure_counts_revision = revision
+            self._structure_counts_flags = flags
+            self._structure_counts_dirty = set() if flags is not None else None
 
     def structure_counts(self, pairs: Sequence[Any] | None = None) -> tuple[int, int]:
         resolved = self._edits.current_pairs() if pairs is None else pairs
         revision = getattr(resolved, "revision", None)
         if revision is not None and self._structure_counts_revision is revision:
             return self._structure_counts
-        counts = structure.count_checkable(resolved, self._edits.payload["source"])
-        self.record_structure_counts(resolved, *counts)
-        return counts
+        source = self._edits.payload["source"]
+        if (
+            revision is not None
+            and self._structure_counts_flags is not None
+            and self._structure_counts_dirty is not None
+            and len(self._structure_counts_flags) == len(resolved)
+        ):
+            total, skipped = self._structure_counts
+            flags = self._structure_counts_flags
+            for idx in sorted(self._structure_counts_dirty):
+                if 0 <= idx < len(flags):
+                    old, new = flags[idx], structure.pair_check_flag(resolved[idx], source)
+                    if new != old:
+                        total += (new > 0) - (old > 0)
+                        skipped += (new == 2) - (old == 2)
+                        flags[idx] = new
+            self.record_structure_counts(resolved, total, skipped, flags=flags)
+            return total, skipped
+        flags = bytearray(structure.pair_check_flag(pair, source) for pair in resolved)
+        total, skipped = sum(f > 0 for f in flags), flags.count(2)
+        self.record_structure_counts(resolved, total, skipped, flags=flags)
+        return total, skipped
 
     def has_structure_batches(self) -> bool:
         pairs = self._edits.cached_pairs()
@@ -1145,7 +1184,7 @@ class ReviewCoordinator:
                 self.session.failures[pair.index] = "needs_manual_split"
                 continue
             need_term, need_semantic = next_review.term, next_review.semantic
-            self.checking = lambda: self._edits.locations(locations).get(original)
+            self.checking = lambda orig=original: self._edits.locations(locations).get(orig)
             self.host.render_semantic_progress()
             report = None
             error: ClientError | str | None = None

@@ -254,6 +254,36 @@ def test_a_full_termbase_matches_a_long_text_without_a_noticeable_wait() -> None
     assert result.matches == () and result.truncated
 
 
+def test_matching_preserves_duplicate_surfaces_tie_order_and_case_expansion_fallback(tmp_path) -> None:
+    entries = [
+        _entry("tb-001", "主C", "en", target="main DPS"),
+        _entry("tb-002", "主", "en", target="main"),
+        _entry("tb-003", "主c", "en", target="carry"),
+    ]
+    res = tb.match_termbase(entries, "主C", "en")
+    assert [m.entry["id"] for m in res.matches] == ["tb-001", "tb-002", "tb-003"]
+    assert res.matches[0].spans == (tb.TermbaseSpan(0, 2),)
+    assert res.matches[1].spans == (tb.TermbaseSpan(0, 1),)
+    assert res.matches[2].spans == (tb.TermbaseSpan(0, 2),)
+
+    # Unicode case expansion (U+0130 -> 2 scalars on .lower()) falls back cleanly.
+    turkish = [_entry("tb-tr", "\u0130stanbul", "zh"), _entry("tb-ok", "echo", "zh")]
+    expanded = tb.match_termbase(turkish, "\u0130stanbul Echo", "zh")
+    assert [m.entry["id"] for m in expanded.matches] == ["tb-tr", "tb-ok"]
+    assert expanded.matches[0].spans == (tb.TermbaseSpan(0, 8),)
+    assert expanded.matches[1].spans == (tb.TermbaseSpan(9, 13),)
+
+    store = tb.TermbaseStore(tmp_path / "ver.json", clock=_clock())
+    v0 = store.version
+    store.add(source="今汐", target="Jinhsi", direction="en", kind="preferred_term")
+    v1 = store.version
+    store.update("tb-001", source="今汐", target="Jinhsi", direction="en", kind="do_not_translate")
+    v2 = store.version
+    store.remove("tb-001")
+    v3 = store.version
+    assert v0 < v1 < v2 < v3
+
+
 # -- the file the desktop keeps -----------------------------------------------------
 
 

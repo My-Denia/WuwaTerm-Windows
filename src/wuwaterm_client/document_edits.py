@@ -34,13 +34,25 @@ REASON_FAILED = "failed"  # the segment records refused the change
 REASON_UNSAFE_REPAIR = "unsafe_repair"  # targeted repair preview reported safe_to_apply=False
 
 
+def _clone(value: Any) -> Any:
+    """Fast deep copy for JSON-shaped draft values without deepcopy overhead on primitives."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, list):
+        return [_clone(item) for item in value] if value else []
+    if isinstance(value, dict):
+        return {k: _clone(v) for k, v in value.items()} if value else {}
+    return copy.deepcopy(value)
+
+
 def copy_payload(value: Mapping[str, Any]) -> dict[str, Any]:
     """A deep copy that shares the immutable long-mode parts."""
-    return {key: item if key in PART_KEYS else copy.deepcopy(item) for key, item in value.items()}
+    return {key: item if key in PART_KEYS else _clone(item) for key, item in value.items()}
 
 
-def draft_of(payload: Mapping[str, Any]) -> dict[str, Any]:
-    keys = (*DRAFT_KEYS, "entity_profiles", "semantic_decisions", *PART_KEYS)
+def draft_of(payload: Mapping[str, Any], *, include_text: bool = True) -> dict[str, Any]:
+    draft_keys = DRAFT_KEYS if include_text else ("direction", "choices")
+    keys = (*draft_keys, "entity_profiles", "semantic_decisions", *PART_KEYS)
     return copy_payload({key: payload[key] for key in keys if key in payload})
 
 

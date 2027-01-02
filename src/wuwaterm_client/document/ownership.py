@@ -96,6 +96,10 @@ class Document:
         """Isolate a speculative replacement from the visible document."""
         return replace(self, session=self.native.fork(), request=None)
 
+    @cached_property
+    def review_links(self):
+        return self.query("review_links")
+
     def query(self, op, **fields):
         return json.loads(self.native.request_json(_json(op=op, **fields)))
 

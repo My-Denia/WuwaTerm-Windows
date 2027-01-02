@@ -4,26 +4,10 @@ The contract is Web's ``contracts/termbase-v1/SPEC.md`` (pinned in
 ``contracts/sources.json``) and Core's ADR 0021. This module is the Windows
 reader, writer and reference matcher, plus the one file the desktop keeps.
 
-What a termbase is: a list of terms one person keeps for themself. A match is
-shown to that person as their own reference. Three things never happen, and
-this module is written so none of them can:
-
-* A termbase is never written into a ``.wuwaterm`` manuscript. Nothing here
-  imports ``manuscript`` and nothing in ``manuscript`` imports this module.
-* A termbase never leaves the machine. This module imports no HTTP, socket or
-  API code; it reads and writes one local file and takes text as an argument.
-* A match never changes an official dictionary result, a review verdict or a
-  translation, and never locks a term. Matching is a pure function of the
-  entries and the text.
-
-The file lives next to ``config.json`` in the per-user app data directory and
-shares nothing with the device credential: no import of ``credentials`` or
-``keyring``, no token in any structure here.
-
-The reader is hand-written rather than built on ``json.loads`` because the
-contract fixes WHICH refusal a file gets when it breaks several rules (the
-first one met while reading), and ``json.loads`` reports duplicate keys and
-non-finite numbers through hooks that run in a different order.
+A termbase is never written into a ``.wuwaterm`` manuscript, never leaves the
+machine, and never alters official dictionary results, review verdicts or
+translations. The file lives next to ``config.json`` in per-user app data and
+shares nothing with device credentials.
 """
 
 from __future__ import annotations
@@ -31,13 +15,18 @@ from __future__ import annotations
 import datetime
 import difflib
 import json
+import math
 import re
 import unicodedata
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
-from .file_io import atomic_write_bytes
 from typing import Final, Literal, TypedDict
+
+from wuwaterm.native_kernel import TermScanner, utf16_to_scalar
+
+from .file_io import atomic_write_bytes
 
 TERMBASE_FORMAT: Final = "wuwaterm-termbase-v1"
 TERMBASE_SCHEMA_VERSION: Final = 1
@@ -89,8 +78,7 @@ class Termbase(TypedDict):
 
 
 class TermbaseError(ValueError):
-    """A refused file. ``detail`` names the offending location (for example
-    ``entries[3].source``); it never carries file content."""
+    """A refused file. ``detail`` names the offending location; it never carries file content."""
 
     def __init__(self, code: str, detail: str = "") -> None:
         super().__init__(f"{code}: {detail}" if detail else code)
@@ -103,6 +91,7 @@ class TermbaseError(ValueError):
 _TIMESTAMP = re.compile(
     r"(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.\d{1,9})?Z"
 )
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 def _days_in(year: int, month: int) -> int:
@@ -112,19 +101,15 @@ def _days_in(year: int, month: int) -> int:
 
 
 def is_termbase_timestamp(value: object) -> bool:
-    """An RFC 3339 UTC instant: uppercase ``T`` and ``Z``, an optional fraction
-    of one to nine digits, and a day that exists in its month."""
-    if not isinstance(value, str):
+    """RFC 3339 UTC instant: uppercase ``T``/``Z``, optional 1..9 digit fraction, valid calendar day."""
+    if not isinstance(value, str) or not value.isascii():
         return False
     match = _TIMESTAMP.fullmatch(value)
-    # ``\d`` would also accept non-ASCII digits; the contract is ASCII only.
-    if match is None or not value.isascii():
-        return False
-    return int(match.group(3)) <= _days_in(int(match.group(1)), int(match.group(2)))
+    return match is not None and int(match.group(3)) <= _days_in(int(match.group(1)), int(match.group(2)))
 
 
 def termbase_now(now: datetime.datetime | None = None) -> str:
-    """The current UTC instant to the second, the form every timestamp written here takes."""
+    """The current UTC instant to the second."""
     moment = now if now is not None else datetime.datetime.now(datetime.UTC)
     return moment.astimezone(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -132,152 +117,84 @@ def termbase_now(now: datetime.datetime | None = None) -> str:
 # -- strict JSON reader -------------------------------------------------------
 
 _FORBIDDEN_KEYS = frozenset({"__proto__", "constructor", "prototype"})
-_WHITESPACE = frozenset(" \t\n\r")
-_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
-_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
-_HEX4 = re.compile(r"[0-9a-fA-F]{4}")
-_LOW_SURROGATE_ESCAPE = re.compile(r"\\u([dD][c-fC-F][0-9a-fA-F]{2})")
 
 
-def _not_json(text: str, at: int, what: str) -> TermbaseError:
-    return TermbaseError("termbase_not_json", f"{what} at character {at} of {len(text)}")
+def _has_lone_surrogate(text: str) -> bool:
+    return _LONE_SURROGATE.search(text) is not None
 
 
-def _read_json(text: str):
-    """RFC 8259 JSON with the refusals a termbase needs, each with its own code."""
-    length = len(text)
-    position = 0
+def _check_json_string(value: str, where: str) -> None:
+    if "\u0000" in value:
+        raise TermbaseError("termbase_nul", where)
+    if _has_lone_surrogate(value):
+        raise TermbaseError("termbase_surrogate", where)
 
-    def skip() -> None:
-        nonlocal position
-        while position < length and text[position] in _WHITESPACE:
-            position += 1
 
-    def read_string() -> str:
-        nonlocal position
-        position += 1  # opening quote
-        out: list[str] = []
-        while True:
-            if position >= length:
-                raise _not_json(text, position, "unterminated string")
-            ch = text[position]
-            if ch == '"':
-                position += 1
-                return "".join(out)
-            if ch == "\u0000":
-                raise TermbaseError("termbase_nul", f"character {position}")
-            if ch < " ":
-                raise _not_json(text, position, "control character in string")
-            if ch != "\\":
-                out.append(ch)
-                position += 1
-                continue
-            escape = text[position + 1] if position + 1 < length else None
-            if escape is None:
-                raise _not_json(text, position, "unterminated escape")
-            if escape != "u":
-                if escape not in _ESCAPES:
-                    raise _not_json(text, position, "unknown escape")
-                out.append(_ESCAPES[escape])
-                position += 2
-                continue
-            digits = text[position + 2 : position + 6]
-            if not _HEX4.fullmatch(digits):
-                raise _not_json(text, position, "bad unicode escape")
-            unit = int(digits, 16)
-            position += 6
-            if unit == 0:
-                raise TermbaseError("termbase_nul", f"escape at character {position - 6}")
-            if 0xD800 <= unit <= 0xDBFF:
-                following = _LOW_SURROGATE_ESCAPE.match(text, position)
-                if following is None:
-                    raise TermbaseError("termbase_surrogate", f"escape at character {position - 6}")
-                low = int(following.group(1), 16)
-                out.append(chr(0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)))
-                position += 6
-            elif 0xDC00 <= unit <= 0xDFFF:
-                raise TermbaseError("termbase_surrogate", f"escape at character {position - 6}")
-            else:
-                out.append(chr(unit))
+def _parse_constant(word: str) -> object:
+    raise TermbaseError("termbase_non_finite", word)
 
-    def read_value(depth: int):
-        nonlocal position
+
+def _parse_float(literal: str) -> float:
+    number = float(literal)
+    if not math.isfinite(number):
+        raise TermbaseError("termbase_non_finite", "number out of range")
+    return number
+
+
+def _parse_int(literal: str) -> int:
+    if len(literal) > 308 and not math.isfinite(float(literal)):
+        raise TermbaseError("termbase_non_finite", "number out of range")
+    return int(literal)
+
+
+def _object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        _check_json_string(key, "escape")
+        if key in _FORBIDDEN_KEYS:
+            raise TermbaseError("termbase_forbidden_key", key)
+        if key in obj:
+            raise TermbaseError("termbase_duplicate_key", key[:40])
+        if isinstance(value, str):
+            _check_json_string(value, "escape")
+        obj[key] = value
+    return obj
+
+
+def _read_json(text: str) -> object:
+    """RFC 8259 JSON via stdlib ``json.loads`` with contract refusal codes and depth cap."""
+    try:
+        root = json.loads(
+            text,
+            object_pairs_hook=_object_pairs,
+            parse_float=_parse_float,
+            parse_int=_parse_int,
+            parse_constant=_parse_constant,
+        )
+    except json.JSONDecodeError as exc:
+        raise TermbaseError("termbase_not_json", f"{exc.msg} at character {exc.pos} of {len(text)}") from None
+    except RecursionError:
+        raise TermbaseError("termbase_invalid_content", f"nesting deeper than {_MAX_DEPTH}") from None
+
+    stack: list[tuple[object, int]] = [(root, 0)]
+    while stack:
+        val, depth = stack.pop()
         if depth > _MAX_DEPTH:
             raise TermbaseError("termbase_invalid_content", f"nesting deeper than {_MAX_DEPTH}")
-        skip()
-        if position >= length:
-            raise _not_json(text, position, "unexpected end")
-        ch = text[position]
-        if ch == "{":
-            position += 1
-            result: dict[str, object] = {}
-            skip()
-            if position < length and text[position] == "}":
-                position += 1
-                return result
-            while True:
-                skip()
-                if position >= length or text[position] != '"':
-                    raise _not_json(text, position, "expected a key")
-                key = read_string()
-                if key in _FORBIDDEN_KEYS:
-                    raise TermbaseError("termbase_forbidden_key", key)
-                if key in result:
-                    raise TermbaseError("termbase_duplicate_key", key[:40])
-                skip()
-                if position >= length or text[position] != ":":
-                    raise _not_json(text, position, "expected a colon")
-                position += 1
-                result[key] = read_value(depth + 1)
-                skip()
-                if position < length and text[position] == ",":
-                    position += 1
-                    continue
-                if position < length and text[position] == "}":
-                    position += 1
-                    return result
-                raise _not_json(text, position, "expected a comma or a closing brace")
-        if ch == "[":
-            position += 1
-            items: list[object] = []
-            skip()
-            if position < length and text[position] == "]":
-                position += 1
-                return items
-            while True:
-                items.append(read_value(depth + 1))
-                skip()
-                if position < length and text[position] == ",":
-                    position += 1
-                    continue
-                if position < length and text[position] == "]":
-                    position += 1
-                    return items
-                raise _not_json(text, position, "expected a comma or a closing bracket")
-        if ch == '"':
-            return read_string()
-        for word, value in (("true", True), ("false", False), ("null", None)):
-            if text.startswith(word, position):
-                position += len(word)
-                return value
-        for word in ("NaN", "Infinity", "-Infinity"):
-            if text.startswith(word, position):
-                raise TermbaseError("termbase_non_finite", word)
-        match = _NUMBER.match(text, position)
-        if match is None:
-            raise _not_json(text, position, "unexpected character")
-        position += match.end() - match.start()
-        literal = match.group(0)
-        number = float(literal)
-        if number in (float("inf"), float("-inf")):
-            raise TermbaseError("termbase_non_finite", "number out of range")
-        return int(literal) if len(literal) < 30 and not any(c in literal for c in ".eE") else number
-
-    value = read_value(0)
-    skip()
-    if position < length:
-        raise _not_json(text, position, "content after the value")
-    return value
+        if isinstance(val, str):
+            _check_json_string(val, "escape")
+        elif isinstance(val, list):
+            next_depth = depth + 1
+            for item in val:
+                stack.append((item, next_depth))
+        elif isinstance(val, dict):
+            next_depth = depth + 1
+            for item in val.values():
+                if isinstance(item, (list, dict)):
+                    stack.append((item, next_depth))
+                elif next_depth > _MAX_DEPTH:
+                    raise TermbaseError("termbase_invalid_content", f"nesting deeper than {_MAX_DEPTH}")
+    return root
 
 
 # -- validation ---------------------------------------------------------------
@@ -299,22 +216,13 @@ def _exact_keys(value: dict, keys: Sequence[str], path: str) -> None:
             raise _invalid(f"{path}.{key}", "missing key")
 
 
-def _has_lone_surrogate(text: str) -> bool:
-    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
-
-
 def _bounded_string(value: object, path: str, bounds: tuple[int, int]) -> str:
     if not isinstance(value, str):
         raise _invalid(path, "expected a string")
-    if "\u0000" in value:
-        raise TermbaseError("termbase_nul", path)
-    if _has_lone_surrogate(value):
-        raise TermbaseError("termbase_surrogate", path)
-    # Python counts Unicode scalars directly, as the contract does.
-    count = len(value)
+    _check_json_string(value, path)
     low, high = bounds
-    if count < low or count > high:
-        raise _invalid(path, f"expected {low}..{high} characters, got {count}")
+    if not low <= len(value) <= high:
+        raise _invalid(path, f"expected {low}..{high} characters, got {len(value)}")
     return value
 
 
@@ -342,8 +250,7 @@ def validate_entry(value: object, index: int = 0) -> TermbaseEntry:
 
 
 def validate_termbase(value: object) -> Termbase:
-    """Checks a termbase value against the contract and returns a clean copy;
-    anything else raises ``TermbaseError``."""
+    """Checks a termbase value against the contract and returns a clean copy."""
     if not isinstance(value, dict):
         raise _invalid("$", "expected an object")
     _exact_keys(value, _TOP_KEYS, "$")
@@ -379,12 +286,10 @@ def validate_termbase(value: object) -> Termbase:
 
 
 def parse_termbase_bytes(data: bytes) -> Termbase:
-    """Reads a termbase from the file's exact bytes. The 1 MiB limit applies to
-    these bytes, before anything is decoded."""
+    """Reads a termbase from exact bytes; the 1 MiB limit applies before decoding."""
     if len(data) > MAX_TERMBASE_BYTES:
         raise TermbaseError("termbase_too_large", f"{len(data)} bytes")
     try:
-        # A byte order mark stays as U+FEFF so the reader refuses it: the format is plain UTF-8.
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         raise TermbaseError("termbase_not_json", "not valid UTF-8") from None
@@ -393,10 +298,7 @@ def parse_termbase_bytes(data: bytes) -> Termbase:
     return validate_termbase(_read_json(text))
 
 
-def serialize_termbase(termbase: Termbase) -> bytes:
-    """The canonical file: key order as in the contract, two-space indent, LF,
-    one trailing newline, UTF-8 without a byte order mark."""
-    clean = validate_termbase(termbase)
+def _serialize_clean(clean: Termbase) -> bytes:
     text = (
         json.dumps(
             {
@@ -419,6 +321,11 @@ def serialize_termbase(termbase: Termbase) -> bytes:
     return data
 
 
+def serialize_termbase(termbase: Termbase) -> bytes:
+    """Canonical file bytes: contract key order, 2-space indent, LF, trailing newline, UTF-8 no BOM."""
+    return _serialize_clean(validate_termbase(termbase))
+
+
 def empty_termbase(now: str | None = None) -> Termbase:
     return {
         "format": TERMBASE_FORMAT,
@@ -432,11 +339,9 @@ def next_entry_id(entries: Iterable[TermbaseEntry]) -> str:
     """The next free ``tb-NNN`` id for a list of entries."""
     taken = {entry["id"] for entry in entries}
     number = len(taken) + 1
-    while True:
-        candidate = f"tb-{number:03d}"
-        if candidate not in taken:
-            return candidate
+    while (candidate := f"tb-{number:03d}") in taken:
         number += 1
+    return candidate
 
 
 # -- the file the desktop keeps -----------------------------------------------
@@ -445,8 +350,6 @@ def next_entry_id(entries: Iterable[TermbaseEntry]) -> str:
 def termbase_path(base_dir: Path | None = None) -> Path:
     """``%APPDATA%/WuwaTerm/termbase.json`` beside ``config.json``; never a place the credential lives."""
     if base_dir is None:
-        # Imported here so the pure reader, writer and matcher load without the
-        # HTTP client the configuration module pulls in.
         from .config import app_data_dir
 
         base_dir = app_data_dir()
@@ -454,14 +357,7 @@ def termbase_path(base_dir: Path | None = None) -> Path:
 
 
 def write_file_atomically(path: Path, data: bytes, *, make_parents: bool = False) -> None:
-    """Writes ``data`` to ``path`` through a temporary file in the same directory.
-
-    The bytes are flushed and fsynced to the device and only then replace the
-    target in one ``os.replace``, so a crash or a full disk part-way through
-    can never leave a truncated termbase; the previous file stays as it was
-    unless the replace itself succeeds. There is no parent-directory fsync (a
-    directory cannot be opened for one on Windows).
-    """
+    """Write ``data`` to ``path`` via same-directory temp file, fsync, and atomic replace."""
     if make_parents:
         path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_bytes(path, data)
@@ -472,7 +368,6 @@ class TermbaseUnavailable(RuntimeError):
 
 
 def _read_file_bytes(path: Path) -> bytes | None:
-    """The file's bytes, at most one byte past the limit, or None when there is no file."""
     try:
         with path.open("rb") as handle:
             return handle.read(MAX_TERMBASE_BYTES + 1)
@@ -481,37 +376,33 @@ def _read_file_bytes(path: Path) -> bytes | None:
 
 
 class TermbaseStore:
-    """The person's termbase: loaded from one local file, saved atomically on every change.
-
-    A file that is refused or cannot be read is kept as it is: ``error`` says
-    why, ``entries`` is empty, and an edit raises ``TermbaseUnavailable``
-    until the person replaces the termbase (import) or resets it on purpose.
-    """
+    """The person's termbase: loaded from one local file, saved atomically on every change."""
 
     def __init__(self, path: Path | None = None, *, clock: Callable[[], str] = termbase_now) -> None:
         self.path = path if path is not None else termbase_path()
         self._clock = clock
         self._termbase: Termbase = empty_termbase(self._clock())
         self.error: TermbaseError | OSError | None = None
+        self.version: int = 0
         self.reload()
-
-    # -- reading ---------------------------------------------------------
 
     def reload(self) -> None:
         try:
             data = _read_file_bytes(self.path)
-            if data is None:
-                self._termbase, self.error = empty_termbase(self._clock()), None
-                return
-            self._termbase, self.error = parse_termbase_bytes(data), None
-        except TermbaseError as exc:
+            self._termbase = empty_termbase(self._clock()) if data is None else parse_termbase_bytes(data)
+            self.error = None
+        except (TermbaseError, OSError) as exc:
             self._termbase, self.error = empty_termbase(self._clock()), exc
-        except OSError as exc:
-            self._termbase, self.error = empty_termbase(self._clock()), exc
+        self.version += 1
 
     @property
     def entries(self) -> list[TermbaseEntry]:
         return [dict(entry) for entry in self._termbase["entries"]]  # type: ignore[misc]
+
+    @property
+    def raw_entries(self) -> Sequence[TermbaseEntry]:
+        """Read-only view of stored entries without copying every dict."""
+        return self._termbase["entries"]
 
     @property
     def termbase(self) -> Termbase:
@@ -524,13 +415,12 @@ class TermbaseStore:
     def __len__(self) -> int:
         return len(self._termbase["entries"])
 
-    # -- writing ---------------------------------------------------------
-
     def _commit(self, candidate: Termbase) -> None:
-        data = serialize_termbase(candidate)
-        write_file_atomically(self.path, data, make_parents=True)
-        self._termbase = validate_termbase(candidate)
+        clean = validate_termbase(candidate)
+        write_file_atomically(self.path, _serialize_clean(clean), make_parents=True)
+        self._termbase = clean
         self.error = None
+        self.version += 1
 
     def _require_usable(self) -> None:
         if self.error is not None:
@@ -597,31 +487,11 @@ class TermbaseStore:
         existing_entry_id: str | None = None,
         expected_target: str | None = None,
     ) -> tuple[TermbaseEntry, bool]:
-        """Saves one extracted lexical pair, updating one entry in place when asked.
-
-        An identical ``(source, target, direction)`` entry already present is
-        returned unchanged with ``updated`` False and nothing is written. When
-        ``existing_entry_id`` names the entry the caller saw, and that entry
-        still carries the same direction, source (case-insensitively) and --
-        when given -- ``expected_target``, only that entry changes: its
-        position and note stay (an empty ``note`` keeps the old one), its
-        ``kind`` stays too unless the candidate is keep-as-written, and every
-        other entry -- including other same-source entries with their own
-        notes -- is left exactly as it was. An ``existing_entry_id`` that no
-        longer exists, or whose entry has since been rewritten into a
-        different term, is never overwritten: the candidate falls back to
-        being added as its own entry (after the duplicate check above).
-        Field bounds are the store's own, enforced by the same commit every
-        other edit uses, because the write reuses ``add`` / ``update``.
-        """
+        """Saves one extracted lexical pair, updating one entry in place when it still matches."""
         self._require_usable()
-        clean_source = source.strip()
-        clean_target = target.strip()
-        clean_note = note.strip()
-        entries = self.entries
-        exact = find_matching_termbase_entry(
-            entries, source=clean_source, target=clean_target, direction=direction
-        )
+        clean_source, clean_target, clean_note = source.strip(), target.strip(), note.strip()
+        entries = self._termbase["entries"]
+        exact = find_matching_termbase_entry(entries, source=clean_source, target=clean_target, direction=direction)
         if exact is not None:
             return dict(exact), False  # type: ignore[return-value]
         if existing_entry_id is not None:
@@ -639,32 +509,28 @@ class TermbaseStore:
                     note=clean_note or existing["note"],
                 )
                 return updated, True
-        added = self.add(
+        return self.add(
             source=clean_source, target=clean_target, direction=direction, kind=kind, note=clean_note,
-        )
-        return added, False
+        ), False
 
     @staticmethod
     def _promote_target_still_matches(
         existing: TermbaseEntry, *, source: str, direction: str, expected_target: str | None
     ) -> bool:
-        """Whether the entry at the offered id is still the term the offer was made for."""
-        if existing["direction"] != direction:
-            return False
-        if existing["source"].strip().lower() != source.lower():
-            return False
-        return expected_target is None or existing["target"].strip() == expected_target.strip()
+        return (
+            existing["direction"] == direction
+            and existing["source"].strip().lower() == source.lower()
+            and (expected_target is None or existing["target"].strip() == expected_target.strip())
+        )
 
     def replace(self, termbase: Termbase) -> None:
-        """Replaces the whole termbase with an already validated one (an import), or resets it."""
-        self._commit(validate_termbase(termbase))
+        self._commit(termbase)
 
     def reset(self) -> None:
         self._commit(empty_termbase(self._clock()))
 
 
 def import_termbase_file(path: Path) -> Termbase:
-    """Reads a termbase file the person chose; refused whole or accepted whole."""
     data = _read_file_bytes(Path(path))
     if data is None:
         raise FileNotFoundError(str(path))
@@ -672,21 +538,15 @@ def import_termbase_file(path: Path) -> Termbase:
 
 
 def export_termbase_file(termbase: Termbase, path: Path) -> None:
-    """Writes the canonical file to a path the person chose, atomically."""
     write_file_atomically(Path(path), serialize_termbase(termbase))
 
 
 # -- reference matching -------------------------------------------------------
 
-# Longest text the matcher reads, in UTF-16 code units, as in Web; the rest of
-# a very long manuscript is not scanned.
 MATCH_TEXT_LIMIT: Final = 100_000
-# Spans kept per entry; ``count`` still counts every occurrence.
 MATCH_SPANS_PER_ENTRY: Final = 20
 
-# Script blocks whose characters have no spaces between words, so a neighbour
-# in one of them never makes a Latin surface part of a longer word. Block
-# ranges stand in for the Han, Hiragana, Katakana and Hangul scripts.
+# Script blocks without inter-word spaces (Han, Hiragana, Katakana, Hangul).
 _CJK_RANGES: Final[tuple[tuple[int, int], ...]] = (
     (0x1100, 0x11FF), (0x2E80, 0x2FDF), (0x3005, 0x3007), (0x3021, 0x3029), (0x3038, 0x303B),
     (0x3041, 0x3096), (0x309D, 0x309F), (0x30A1, 0x30FA), (0x30FD, 0x30FF), (0x3105, 0x312F),
@@ -700,7 +560,7 @@ _CJK_RANGES: Final[tuple[tuple[int, int], ...]] = (
 
 def _is_cjk(ch: str) -> bool:
     code = ord(ch)
-    return any(low <= code <= high for low, high in _CJK_RANGES)
+    return code >= 0x1100 and any(low <= code <= high for low, high in _CJK_RANGES)
 
 
 def _is_word(ch: str) -> bool:
@@ -728,78 +588,107 @@ class TermbaseMatches:
 
 
 def _utf16_cut(text: str, limit: int) -> tuple[str, bool]:
-    """``text`` cut to at most ``limit`` UTF-16 code units, never inside an astral character."""
+    """``text`` cut to at most ``limit`` UTF-16 code units via Rust, never splitting an astral char."""
     if len(text) <= limit // 2:
         return text, False
-    units = 0
-    for index, ch in enumerate(text):
-        units += 2 if ord(ch) > 0xFFFF else 1
-        if units > limit:
-            return text[:index], True
-    return text, False
+    cut = utf16_to_scalar(text, limit)
+    return (text[:cut], True) if cut < len(text) else (text, False)
+
+
+@lru_cache(maxsize=16)
+def _term_scanner(surfaces: tuple[str, ...]) -> TermScanner:
+    return TermScanner(surfaces)
+
+
+def _match_regex_entry(entry: TermbaseEntry, scanned: str) -> TermbaseMatch | None:
+    surface = entry["source"]
+    check_before, check_after = _is_word(surface[0]), _is_word(surface[-1])
+    pattern = re.compile(re.escape(surface), re.IGNORECASE)
+    spans: list[TermbaseSpan] = []
+    count = at = 0
+    scanned_len = len(scanned)
+    while (hit := pattern.search(scanned, at)) is not None:
+        start, end = hit.start(), hit.end()
+        if (check_before and start > 0 and _is_word(scanned[start - 1])) or (
+            check_after and end < scanned_len and _is_word(scanned[end])
+        ):
+            at = start + 1
+            continue
+        count += 1
+        if len(spans) < MATCH_SPANS_PER_ENTRY:
+            spans.append(TermbaseSpan(start, end))
+        at = end
+    return TermbaseMatch(entry, count, tuple(spans)) if count else None
 
 
 def match_termbase(entries: Iterable[TermbaseEntry], text: str, direction: str) -> TermbaseMatches:
-    """The entries of one direction whose source surface occurs literally in ``text``.
+    """Entries of ``direction`` whose source surface occurs literally in ``text``.
 
-    Case-insensitive and, where the surface begins or ends with a letter or
-    digit that is not CJK, only as a whole word. Offsets are scalar offsets
-    into the scanned text. This is a reading aid and nothing else: a match
-    changes no translation, review verdict or dictionary lookup.
+    Uses a single-pass Rust Aho-Corasick ``TermAutomaton`` over lowered surfaces
+    when lower-casing preserves scalar length (the common path), falling back to
+    literal regex only for rare Unicode case-expansion characters.
     """
-    entries = list(entries)
-    if not entries or not text:
+    if not text:
+        return TermbaseMatches((), False)
+    dir_entries = [entry for entry in entries if entry["direction"] == direction]
+    if not dir_entries:
         return TermbaseMatches((), False)
     scanned, truncated = _utf16_cut(text, MATCH_TEXT_LIMIT)
-    # A plain substring test in C rejects the entries that do not occur at all
-    # before the regular expression runs; it only applies while lower-casing
-    # keeps every character one character, so it can never reject a real hit.
     lowered = scanned.lower()
-    prefilter = len(lowered) == len(scanned)
-    found: list[TermbaseMatch] = []
-    for entry in entries:
-        if entry["direction"] != direction:
-            continue
-        surface = entry["source"]
-        if prefilter and surface.lower() not in lowered:
-            continue
-        check_before = _is_word(surface[0])
-        check_after = _is_word(surface[-1])
-        pattern = re.compile(re.escape(surface), re.IGNORECASE)
-        spans: list[TermbaseSpan] = []
-        count = 0
-        at = 0
-        while True:
-            hit = pattern.search(scanned, at)
-            if hit is None:
-                break
-            start, end = hit.start(), hit.end()
-            if (check_before and start > 0 and _is_word(scanned[start - 1])) or (
-                check_after and end < len(scanned) and _is_word(scanned[end])
-            ):
-                at = start + 1
-                continue
-            count += 1
-            if len(spans) < MATCH_SPANS_PER_ENTRY:
-                spans.append(TermbaseSpan(start, end))
-            at = end
-        if count:
-            found.append(TermbaseMatch(entry, count, tuple(spans)))
-    found.sort(key=lambda match: match.spans[0].start)
-    return TermbaseMatches(tuple(found), truncated)
+    ordered_hits: list[tuple[int, int, TermbaseMatch]] = []
+
+    if len(lowered) == len(scanned):
+        fast_groups: dict[str, list[tuple[int, TermbaseEntry]]] = {}
+        fallback: list[tuple[int, TermbaseEntry]] = []
+        for order, entry in enumerate(dir_entries):
+            surface = entry["source"]
+            low = surface.lower()
+            if len(low) == len(surface):
+                fast_groups.setdefault(low, []).append((order, entry))
+            else:
+                fallback.append((order, entry))
+
+        if fast_groups:
+            surfaces = tuple(fast_groups)
+            scanner = _term_scanner(surfaces)
+            scanned_len = len(scanned)
+            states: dict[int, list] = {}
+            for start, end, pat_id in scanner.find_all(lowered):
+                state = states.get(pat_id)
+                if state is None:
+                    surf = surfaces[pat_id]
+                    state = [0, 0, [], _is_word(surf[0]), _is_word(surf[-1])]
+                    states[pat_id] = state
+                if start < state[0]:
+                    continue
+                if (state[3] and start > 0 and _is_word(scanned[start - 1])) or (
+                    state[4] and end < scanned_len and _is_word(scanned[end])
+                ):
+                    continue
+                state[0] = end
+                state[1] += 1
+                if len(state[2]) < MATCH_SPANS_PER_ENTRY:
+                    state[2].append(TermbaseSpan(start, end))
+            for pat_id, state in states.items():
+                if state[1]:
+                    spans_t = tuple(state[2])
+                    first_start = spans_t[0].start
+                    for order, entry in fast_groups[surfaces[pat_id]]:
+                        ordered_hits.append((first_start, order, TermbaseMatch(entry, state[1], spans_t)))
+
+        for order, entry in fallback:
+            if (match := _match_regex_entry(entry, scanned)) is not None:
+                ordered_hits.append((match.spans[0].start, order, match))
+    else:
+        for order, entry in enumerate(dir_entries):
+            if (match := _match_regex_entry(entry, scanned)) is not None:
+                ordered_hits.append((match.spans[0].start, order, match))
+
+    ordered_hits.sort(key=lambda item: (item[0], item[1]))
+    return TermbaseMatches(tuple(item[2] for item in ordered_hits), truncated)
 
 
 # -- one-click promotion from a confirmed segment edit -------------------------
-#
-# When a person edits one segment's translation and then confirms that segment
-# into translation memory, a single clean word-level change in the edit is a
-# term worth keeping in their own termbase. The extractor below is the Windows
-# counterpart of the Web workbench's TM term promotion (Web PR #123): pure,
-# deterministic, no UI and no storage beyond the texts and entries it is
-# handed. It is deliberately conservative -- a whole-sentence rewrite,
-# scattered edits, a punctuation-only tweak, an oversized phrase or a pair
-# already in the termbase all return None, because offering a wrong term for
-# one-click saving is worse than offering none.
 
 _MAX_PROMOTE_SOURCE_SCALARS: Final = min(40, SOURCE_SCALARS[1])
 _MAX_PROMOTE_TARGET_SCALARS: Final = min(48, TARGET_SCALARS[1])
@@ -809,50 +698,53 @@ _MAX_SHORT_TERM_CJK_SCALARS: Final = 10
 _MAX_SHORT_TERM_LATIN_WORDS: Final = 4
 _MAX_REWRITE_RATIO: Final = 0.6
 
-_ENGLISH_FUNCTION_WORDS: Final = frozenset(
-    """a about across after again against all along also although among an and another any are
-    around as at be because before behind being below beside between beyond both but by can
-    could despite did do does during each either else even every except far few for from
-    further had has have he her here hers herself him himself his how however i if in inside
-    into is it its itself just may me might more most much must my myself neither no nor not
-    now of off on once only or other our ours ourselves out over own same she should since so
-    some still such than that the their theirs them themselves then there these they this those
-    though through thus to today too toward towards under unless until up upon us very was we
-    were what when where whether which while who whom why will with within without would yet
-    you your yours yourself yourselves""".split()
-)
-_ENGLISH_CLAUSE_WORDS: Final = frozenset(
-    "i you we they he she it me him her us them my your our their am is are was were be been do "
-    "does did have has had will would can could shall should may might must want wants wanted "
-    "need needs go going went take took make made get got let don't doesn't didn't won't can't "
-    "couldn't i'm you're we're they're it's that's let's "
-    # Action verbs: a phrase built on one is a predicative clause ("open the
-    # gate"), never a nominal term, so the short-segment path refuses it.
-    "open opens opened close closes closed attack attacks defend defends "
-    "enter enters leave leaves arrive arrives return returns start starts stop stops "
-    "begin begins continue continues follow follows lead leads bring brings send sends "
-    "meet meets find finds search searches gather gathers travel travels use uses "
-    "cast casts strike strikes hit hits throw throws hold holds stand stands sit sits "
-    "speak speaks say says tell tells ask asks look looks watch watches wait waits "
-    "stay stays escape escapes defeat defeats win wins lose loses release releases "
-    "summon summons destroy destroys break breaks move moves run runs walk walks "
-    "jump jumps fly flies shoot shoots answer answers shout shouts whisper whispers "
-    "laugh laughs cry cries smile smiles nod nods wave waves point points push pushes "
-    "pull pulls lift lifts drop drops".split()
-)
+_ENGLISH_FUNCTION_WORDS: Final = frozenset({
+    "a", "about", "across", "after", "again", "against", "all", "along", "also", "although", "among", "an",
+    "and", "another", "any", "are", "around", "as", "at", "be", "because", "before", "behind", "being",
+    "below", "beside", "between", "beyond", "both", "but", "by", "can", "could", "despite", "did", "do",
+    "does", "during", "each", "either", "else", "even", "every", "except", "far", "few", "for", "from",
+    "further", "had", "has", "have", "he", "her", "here", "hers", "herself", "him", "himself", "his", "how",
+    "however", "i", "if", "in", "inside", "into", "is", "it", "its", "itself", "just", "may", "me", "might",
+    "more", "most", "much", "must", "my", "myself", "neither", "no", "nor", "not", "now", "of", "off", "on",
+    "once", "only", "or", "other", "our", "ours", "ourselves", "out", "over", "own", "same", "she", "should",
+    "since", "so", "some", "still", "such", "than", "that", "the", "their", "theirs", "them", "themselves",
+    "then", "there", "these", "they", "this", "those", "though", "through", "thus", "to", "today", "too",
+    "toward", "towards", "under", "unless", "until", "up", "upon", "us", "very", "was", "we", "were", "what",
+    "when", "where", "whether", "which", "while", "who", "whom", "why", "will", "with", "within", "without",
+    "would", "yet", "you", "your", "yours", "yourself", "yourselves",
+})
+_ENGLISH_CLAUSE_WORDS: Final = frozenset({
+    "i", "you", "we", "they", "he", "she", "it", "me", "him", "her", "us", "them", "my", "your", "our",
+    "their", "am", "is", "are", "was", "were", "be", "been", "do", "does", "did", "have", "has", "had",
+    "will", "would", "can", "could", "shall", "should", "may", "might", "must", "want", "wants", "wanted",
+    "need", "needs", "go", "going", "went", "take", "took", "make", "made", "get", "got", "let", "don't",
+    "doesn't", "didn't", "won't", "can't", "couldn't", "i'm", "you're", "we're", "they're", "it's", "that's",
+    "let's", "open", "opens", "opened", "close", "closes", "closed", "attack", "attacks", "defend", "defends",
+    "enter", "enters", "leave", "leaves", "arrive", "arrives", "return", "returns", "start", "starts", "stop",
+    "stops", "begin", "begins", "continue", "continues", "follow", "follows", "lead", "leads", "bring",
+    "brings", "send", "sends", "meet", "meets", "find", "finds", "search", "searches", "gather", "gathers",
+    "travel", "travels", "use", "uses", "cast", "casts", "strike", "strikes", "hit", "hits", "throw", "throws",
+    "hold", "holds", "stand", "stands", "sit", "sits", "speak", "speaks", "say", "says", "tell", "tells",
+    "ask", "asks", "look", "looks", "watch", "watches", "wait", "waits", "stay", "stays", "escape", "escapes",
+    "defeat", "defeats", "win", "wins", "lose", "loses", "release", "releases", "summon", "summons",
+    "destroy", "destroys", "break", "breaks", "move", "moves", "run", "runs", "walk", "walks", "jump",
+    "jumps", "fly", "flies", "shoot", "shoots", "answer", "answers", "shout", "shouts", "whisper", "whispers",
+    "laugh", "laughs", "cry", "cries", "smile", "smiles", "nod", "nods", "wave", "waves", "point", "points",
+    "push", "pushes", "pull", "pulls", "lift", "lifts", "drop", "drops",
+})
 _CJK_CLAUSE_MARKERS: Final = frozenset("我你您他她它咱了吗呢吧啊呀哦哈")
-_NON_SPEAKER_LABELS: Final = frozenset(
-    "note notes tip tips warning caution summary example examples effect effects description "
-    "details title time date location condition target step steps reason result conclusion "
-    "source translation context reference references status type kind mode".split()
-) | frozenset(
-    ["注意", "提示", "警告", "说明", "效果", "简介", "备注", "总结", "示例", "例子",
-     "标题", "时间", "日期", "地点", "条件", "目标", "步骤", "原因", "结果", "结论",
-     "原文", "译文", "参考", "状态", "类型", "模式", "来源"]
-)
+_NON_SPEAKER_LABELS: Final = frozenset({
+    "note", "notes", "tip", "tips", "warning", "caution", "summary", "example", "examples", "effect",
+    "effects", "description", "details", "title", "time", "date", "location", "condition", "target", "step",
+    "steps", "reason", "result", "conclusion", "source", "translation", "context", "reference", "references",
+    "status", "type", "kind", "mode",
+    "注意", "提示", "警告", "说明", "效果", "简介", "备注", "总结", "示例", "例子",
+    "标题", "时间", "日期", "地点", "条件", "目标", "步骤", "原因", "结果", "结论",
+    "原文", "译文", "参考", "状态", "类型", "模式", "来源",
+})
 _SENTENCE_PUNCT: Final = frozenset("。！？!?；;\n\r")
 _SPEAKER_BAD_PUNCT: Final = frozenset("。！？.!?,，;；\n\r")
-_HAN_RANGES: Final = ((0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xF900, 0xFAFF), (0x20000, 0x2FA1F), (0x30000, 0x323AF))
+_HAN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f\U00030000-\U000323af]")
 _QUOTED_SPAN = re.compile(r'《([^《》\n]{1,40})》|「([^「」\n]{1,40})」|『([^『』\n]{1,40})』|“([^“”\n]{1,50})”|"([^"\n]{1,50})"')
 _HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$")
 _SPEAKER_COLON = re.compile(r"[:：]")
@@ -873,36 +765,28 @@ class TermPromotionCandidate:
 
     @property
     def action(self) -> str:
-        """``update`` when the candidate would replace an existing entry's rendering."""
         return "update" if self.existing_entry_id is not None else "add"
 
 
 class _AlignedButRefused(Exception):
-    """An alignment was found, but the termbase already holds the pair (or the
-    update target cannot be told apart from other same-source entries).
-
-    Raised out of ``finalize`` inside ``extract_term_promotion_candidate`` so
-    the search stops there: falling through to the weaker short-segment or
-    verbatim heuristics after a real alignment matched a duplicate would
-    offer a bogus whole-sentence term instead of nothing.
-    """
+    """Stop fallback heuristics once a real alignment matched a duplicate or ambiguous target."""
 
 
 def find_matching_termbase_entry(
     entries: Iterable[TermbaseEntry], *, source: str, target: str, direction: str
 ) -> TermbaseEntry | None:
-    """The first entry with exactly this source, target and direction, if one sits there."""
     clean_source, clean_target = source.strip(), target.strip()
     if not clean_source or not clean_target:
         return None
+    low_source = clean_source.lower()
     for entry in entries:
-        if entry["direction"] == direction and entry["source"].strip().lower() == clean_source.lower() and entry["target"].strip() == clean_target:
+        if entry["direction"] == direction and entry["source"].strip().lower() == low_source and entry["target"].strip() == clean_target:
             return entry
     return None
 
 
 def _has_han(text: str) -> bool:
-    return any(low <= ord(ch) <= high for ch in text for low, high in _HAN_RANGES)
+    return _HAN_RE.search(text) is not None
 
 
 def _is_pure_number_or_punct(text: str) -> bool:
@@ -919,19 +803,16 @@ def _strip_noise(text: str) -> str:
 
 
 def _find_surface_spans(text: str, needle: str) -> list[tuple[int, int, str]]:
-    """Whole-word (for a Latin edge) case-insensitive literal spans of ``needle`` in ``text``."""
     if not text or not needle:
         return []
     check_before, check_after = _is_word(needle[0]), _is_word(needle[-1])
-    spans: list[tuple[int, int, str]] = []
-    for hit in re.finditer(re.escape(needle), text, re.IGNORECASE):
-        start, end = hit.start(), hit.end()
-        if (check_before and start > 0 and _is_word(text[start - 1])) or (
-            check_after and end < len(text) and _is_word(text[end])
-        ):
-            continue
-        spans.append((start, end, hit.group(0)))
-    return spans
+    text_len = len(text)
+    return [
+        (hit.start(), hit.end(), hit.group(0))
+        for hit in re.finditer(re.escape(needle), text, re.IGNORECASE)
+        if not ((check_before and hit.start() > 0 and _is_word(text[hit.start() - 1]))
+                or (check_after and hit.end() < text_len and _is_word(text[hit.end()])))
+    ]
 
 
 def _surface_match(text: str, needle: str) -> str | None:
@@ -940,69 +821,43 @@ def _surface_match(text: str, needle: str) -> str | None:
 
 
 def _surface_cuts_han(text: str, surface: str) -> bool:
-    """Whether ``surface`` as matched in ``text`` slices a Han run.
-
-    A one-character Han surface, or one sitting directly against another CJK
-    character in the source, is a cut through a longer word (``岸`` inside
-    ``黑海岸``), not a term surface of its own.
-    """
     if not _has_han(surface):
         return False
     spans = _find_surface_spans(text, surface)
     if not spans:
         return False
-    start, end, _matched = spans[0]
-    if end - start == 1:
-        return True
-    return (start > 0 and _is_cjk(text[start - 1])) or (end < len(text) and _is_cjk(text[end]))
+    start, end, _ = spans[0]
+    return end - start == 1 or (start > 0 and _is_cjk(text[start - 1])) or (end < len(text) and _is_cjk(text[end]))
 
 
 def _is_scattered_token_edit(before: str, after: str) -> bool:
-    """Whether the word-token diff changes in more than one separated place.
-
-    One contiguous replacement group (however many tokens it spans, as in
-    ``Dark Coast`` -> ``Black Shores``) is a single edit; two changes with
-    an unchanged token between them (``Red Iron Gate`` -> ``Blue Iron
-    Door``) are scattered edits, never one lexical change.
-    """
     old_tokens, new_tokens = before.split(), after.split()
     if len(old_tokens) < 2 or len(new_tokens) < 2:
         return False
     opcodes = difflib.SequenceMatcher(a=old_tokens, b=new_tokens, autojunk=False).get_opcodes()
-    return sum(1 for tag, *_rest in opcodes if tag != "equal") > 1
+    return sum(1 for tag, *_ in opcodes if tag != "equal") > 1
 
 
 def _single_token_group_edit(before: str, after: str) -> bool:
-    """Whether the word-token diff is one contiguous replacement group.
-
-    Common prefix/suffix tokens are stripped; what remains on either side
-    must be a single token. Two separated word changes
-    (``Attack the red target`` -> ``Defend the blue target``) leave a
-    multi-token middle group and are refused. Space-free (CJK) texts are
-    one token each here and are judged by the phrase checks instead.
-    """
     old_words, new_words = before.split(), after.split()
     if len(old_words) < 2 or len(new_words) < 2:
         return True
+    limit = min(len(old_words), len(new_words))
     prefix = 0
-    while prefix < min(len(old_words), len(new_words)) and old_words[prefix] == new_words[prefix]:
+    while prefix < limit and old_words[prefix] == new_words[prefix]:
         prefix += 1
     suffix = 0
-    while (prefix + suffix < min(len(old_words), len(new_words))
-           and old_words[-1 - suffix] == new_words[-1 - suffix]):
+    while prefix + suffix < limit and old_words[-1 - suffix] == new_words[-1 - suffix]:
         suffix += 1
-    old_mid = old_words[prefix:len(old_words) - suffix if suffix else None]
-    new_mid = new_words[prefix:len(new_words) - suffix if suffix else None]
-    return len(old_mid) <= 1 and len(new_mid) <= 1
+    return (len(old_words) - prefix - suffix) <= 1 and (len(new_words) - prefix - suffix) <= 1
 
 
 def _split_non_empty_lines(text: str) -> list[tuple[int, str]]:
-    """``(start offset, line)`` for each line holding anything but whitespace."""
     lines: list[tuple[int, str]] = []
     cursor = 0
     parts = text.split("\n")
     for index, part in enumerate(parts):
-        line = part[:-1] if part.endswith("\r") else part
+        line = part.removesuffix("\r")
         if line.strip():
             lines.append((cursor, line))
         cursor += len(part) + (1 if index < len(parts) - 1 else 0)
@@ -1026,75 +881,49 @@ def _extract_speaker_span(line_start: int, line: str) -> tuple[int, int, str] | 
             end -= len(closing)
             break
     label = line[start:end].strip()
-    if not label or _is_pure_number_or_punct(label) or any(ch in _SPEAKER_BAD_PUNCT for ch in label):
-        return None
-    if label.lower() in _NON_SPEAKER_LABELS:
+    if not label or _is_pure_number_or_punct(label) or any(ch in _SPEAKER_BAD_PUNCT for ch in label) or label.lower() in _NON_SPEAKER_LABELS:
         return None
     return (line_start + start, line_start + end, label)
 
 
 def _extract_heading_span(line_start: int, line: str) -> tuple[int, int, str] | None:
     match = _HEADING.match(line)
-    if match is None:
-        return None
-    heading = match.group(2).strip()
-    if not heading:
+    if match is None or not (heading := match.group(2).strip()):
         return None
     at = line.find(heading, len(match.group(1)))
-    if at < 0:
-        return None
-    return (line_start + at, line_start + at + len(heading), heading)
+    return None if at < 0 else (line_start + at, line_start + at + len(heading), heading)
 
 
 def _extract_quoted_spans(text: str) -> list[tuple[int, int, str]]:
     spans: list[tuple[int, int, str]] = []
     for match in _QUOTED_SPAN.finditer(text):
-        inner = next((group for group in match.groups() if group is not None), "").strip()
-        if not inner:
-            continue
-        at = match.group(0).find(inner)
-        if at < 0:
-            continue
-        spans.append((match.start() + at, match.start() + at + len(inner), inner))
+        inner = next((g for g in match.groups() if g is not None), "").strip()
+        if inner and (at := match.group(0).find(inner)) >= 0:
+            spans.append((match.start() + at, match.start() + at + len(inner), inner))
     return spans
 
 
 def _is_valid_term_side(value: str, max_scalars: int) -> bool:
     trimmed = value.strip()
-    if not trimmed or "\u0000" in trimmed or _has_lone_surrogate(trimmed):
-        return False
-    if _is_pure_number_or_punct(trimmed):
-        return False
-    if any(ch in _SENTENCE_PUNCT for ch in trimmed) or trimmed.endswith("."):
-        return False
-    if ", " in trimmed or "，" in trimmed:
-        return False
-    length = len(trimmed)
-    if length > max_scalars:
+    if (not trimmed or "\u0000" in trimmed or _has_lone_surrogate(trimmed)
+            or _is_pure_number_or_punct(trimmed) or any(ch in _SENTENCE_PUNCT for ch in trimmed)
+            or trimmed.endswith(".") or ", " in trimmed or "，" in trimmed or len(trimmed) > max_scalars):
         return False
     if _has_han(trimmed):
-        return length <= _MAX_PROMOTE_CJK_SCALARS
+        return len(trimmed) <= _MAX_PROMOTE_CJK_SCALARS
     words = trimmed.split()
-    if len(words) > _MAX_PROMOTE_LATIN_WORDS:
-        return False
-    return not (len(words) == 1 and length < 2)
-
-
-def _looks_like_short_clause(text: str) -> bool:
-    if any(ch in _CJK_CLAUSE_MARKERS for ch in text):
-        return True
-    return any(word in _ENGLISH_CLAUSE_WORDS for word in text.lower().split())
+    return len(words) <= _MAX_PROMOTE_LATIN_WORDS and not (len(words) == 1 and len(trimmed) < 2)
 
 
 def _is_concise_nominal_phrase(text: str, max_scalars: int) -> bool:
     if not _is_valid_term_side(text, max_scalars):
         return False
     trimmed = text.strip()
-    if "\n" in trimmed or _looks_like_short_clause(trimmed):
+    if "\n" in trimmed or any(ch in _CJK_CLAUSE_MARKERS for ch in trimmed) or any(
+        word in _ENGLISH_CLAUSE_WORDS for word in trimmed.lower().split()
+    ):
         return False
-    if _has_han(trimmed):
-        return len(trimmed) <= _MAX_SHORT_TERM_CJK_SCALARS
-    return 1 <= len(trimmed.split()) <= _MAX_SHORT_TERM_LATIN_WORDS
+    return len(trimmed) <= _MAX_SHORT_TERM_CJK_SCALARS if _has_han(trimmed) else 1 <= len(trimmed.split()) <= _MAX_SHORT_TERM_LATIN_WORDS
 
 
 def _has_shared_lexical_anchor(prefix_text: str, suffix_text: str) -> bool:
@@ -1104,8 +933,10 @@ def _has_shared_lexical_anchor(prefix_text: str, suffix_text: str) -> bool:
         return False
     if _has_han(lexical):
         return True
-    tokens = [word for word in re.split(r"[^a-z0-9'’-]+", unchanged.lower()) if len(word) >= 2 and word not in _ENGLISH_FUNCTION_WORDS]
-    return bool(tokens)
+    return any(
+        len(w) >= 2 and w not in _ENGLISH_FUNCTION_WORDS
+        for w in re.split(r"[^a-z0-9'’-]+", unchanged.lower())
+    )
 
 
 def _has_scattered_interior_match(old_text: str, new_text: str) -> bool:
@@ -1114,22 +945,17 @@ def _has_scattered_interior_match(old_text: str, new_text: str) -> bool:
         return False
     old_words, new_words = old_clean.split(), new_clean.split()
     if len(old_words) >= 4 and len(new_words) >= 4:
-        new_set = {word.lower() for word in new_words}
-        if sum(1 for word in old_words if word.lower() in new_set) >= 3:
+        new_set = {w.lower() for w in new_words}
+        if sum(1 for w in old_words if w.lower() in new_set) >= 3:
             return True
-    old_compact = "".join(old_clean.split())
-    new_compact = "".join(new_clean.split())
-    if len(old_compact) >= 8 and len(new_compact) >= 8:
-        return any(old_compact[i:i + 6] in new_compact for i in range(1, len(old_compact) - 6))
-    return False
+    old_compact, new_compact = "".join(old_words), "".join(new_words)
+    return len(old_compact) >= 8 and len(new_compact) >= 8 and any(
+        old_compact[i : i + 6] in new_compact for i in range(1, len(old_compact) - 6)
+    )
 
 
-def _is_latin_word_char(ch: str) -> bool:
-    return bool(ch) and (ch in "-'’" or _is_word(ch))
-
-
-def _latin_at(chars: list[str], index: int) -> bool:
-    return 0 <= index < len(chars) and _is_latin_word_char(chars[index])
+def _latin_at(text: str, index: int) -> bool:
+    return 0 <= index < len(text) and (text[index] in "-'’" or _is_word(text[index]))
 
 
 def extract_term_promotion_candidate(
@@ -1141,113 +967,76 @@ def extract_term_promotion_candidate(
     existing_entries: Iterable[TermbaseEntry] = (),
     term_references: Iterable[tuple[str, str]] = (),
 ) -> TermPromotionCandidate | None:
-    """The single clean lexical change between two versions of one segment's translation.
-
-    ``before_target`` is the translation before the person's edit (the machine
-    rendering, or the text the segment held when this session opened it) and
-    ``after_target`` the confirmed one. ``term_references`` are known
-    ``(source surface, target surface)`` pairs for this direction -- prompt
-    references or review findings -- whose source occurs in ``source_text``
-    and whose target encloses the edit; they align the change to a source
-    surface the way a dictionary reference would. ``existing_entries`` aligns
-    the same way against the person's own termbase and also decides the
-    duplicate (``None``) and in-place update (``existing_entry_id`` set)
-    outcomes. Anything that is not one clear word-level change returns None.
-    """
-    source = source_text.strip()
-    before = before_target.strip()
-    after = after_target.strip()
-    if not source or not before or not after or before == after:
+    """The single clean lexical change between two versions of one segment's translation."""
+    source, before, after = source_text.strip(), before_target.strip(), after_target.strip()
+    if (not source or not before or not after or before == after
+            or any("\n\n" in t or "\u0000" in t or _has_lone_surrogate(t) for t in (source, before, after))
+            or _strip_noise(before) == _strip_noise(after)):
         return None
-    if "\n\n" in source or "\n\n" in before or "\n\n" in after:
-        return None
-    if any("\u0000" in text or _has_lone_surrogate(text) for text in (source, before, after)):
-        return None
-    if _strip_noise(before) == _strip_noise(after):
-        return None
-    before_chars, after_chars = list(before), list(after)
-    common = min(len(before_chars), len(after_chars))
+    n_before, n_after = len(before), len(after)
+    common = min(n_before, n_after)
     prefix = 0
-    while prefix < common and before_chars[prefix] == after_chars[prefix]:
+    while prefix < common and before[prefix] == after[prefix]:
         prefix += 1
     suffix = 0
-    while prefix + suffix < common and before_chars[-1 - suffix] == after_chars[-1 - suffix]:
+    while prefix + suffix < common and before[-1 - suffix] == after[-1 - suffix]:
         suffix += 1
-    raw_old_start, raw_old_end = prefix, len(before_chars) - suffix
-    raw_new_end = len(after_chars) - suffix
-    delta = len(after_chars) - len(before_chars)
-    raw_old = "".join(before_chars[raw_old_start:raw_old_end])
-    raw_new = "".join(after_chars[raw_old_start:raw_new_end])
-    # A Latin word split by the raw edit is widened back to its whole word, so
-    # "carry" -> "DPS" inside a longer word cannot offer half a word.
+    raw_old_start, raw_old_end, raw_new_end = prefix, n_before - suffix, n_after - suffix
+    delta = n_after - n_before
+    raw_old, raw_new = before[raw_old_start:raw_old_end], after[raw_old_start:raw_new_end]
+
     exp_start, exp_old_end, exp_new_end = raw_old_start, raw_old_end, raw_new_end
-    touches_left = (
-        _latin_at(before_chars, raw_old_start)
-        or _latin_at(after_chars, raw_old_start)
-        or (raw_old_start > 0 and _latin_at(before_chars, raw_old_start - 1) and _latin_at(before_chars, raw_old_end))
-    )
-    if touches_left:
-        while exp_start > 0 and _latin_at(before_chars, exp_start - 1):
+    if (_latin_at(before, raw_old_start) or _latin_at(after, raw_old_start)
+            or (raw_old_start > 0 and _latin_at(before, raw_old_start - 1) and _latin_at(before, raw_old_end))):
+        while exp_start > 0 and _latin_at(before, exp_start - 1):
             exp_start -= 1
-    touches_right = (
-        (raw_old_end > raw_old_start and _latin_at(before_chars, raw_old_end - 1))
-        or (raw_new_end > raw_old_start and _latin_at(after_chars, raw_new_end - 1))
-        or (raw_old_end < len(before_chars) and _latin_at(before_chars, raw_old_end) and raw_old_start > 0 and _latin_at(before_chars, raw_old_start - 1))
-    )
-    if touches_right:
-        while exp_old_end < len(before_chars) and exp_new_end < len(after_chars) and _latin_at(before_chars, exp_old_end):
+    if ((raw_old_end > raw_old_start and _latin_at(before, raw_old_end - 1))
+            or (raw_new_end > raw_old_start and _latin_at(after, raw_new_end - 1))
+            or (raw_old_end < n_before and _latin_at(before, raw_old_end) and raw_old_start > 0 and _latin_at(before, raw_old_start - 1))):
+        while exp_old_end < n_before and exp_new_end < n_after and _latin_at(before, exp_old_end):
             exp_old_end += 1
             exp_new_end += 1
-    exp_old = "".join(before_chars[exp_start:exp_old_end]).strip()
-    exp_new = "".join(after_chars[exp_start:exp_new_end]).strip()
+    exp_old, exp_new = before[exp_start:exp_old_end].strip(), after[exp_start:exp_new_end].strip()
     existing = list(existing_entries)
 
-    def finalize(raw_source: str, raw_target: str, before_fragment: str, kind: str, is_short_segment: bool, hit_entry: TermbaseEntry | None = None) -> TermPromotionCandidate | None:
+    def finalize(
+        raw_source: str,
+        raw_target: str,
+        before_fragment: str,
+        kind: str,
+        is_short_segment: bool,
+        hit_entry: TermbaseEntry | None = None,
+    ) -> TermPromotionCandidate | None:
         cand_source, cand_target, old_fragment = raw_source.strip(), raw_target.strip(), before_fragment.strip()
-        if not old_fragment or cand_target == old_fragment:
+        if (not old_fragment or cand_target == old_fragment
+                or not _is_valid_term_side(cand_source, _MAX_PROMOTE_SOURCE_SCALARS)
+                or not _is_valid_term_side(cand_target, _MAX_PROMOTE_TARGET_SCALARS)):
             return None
-        if not _is_valid_term_side(cand_source, _MAX_PROMOTE_SOURCE_SCALARS):
+        if not is_short_segment and (
+            prefix + suffix < 3
+            or (n_before >= 16 and ((raw_old_end - raw_old_start) / n_before > _MAX_REWRITE_RATIO
+                                    or (raw_new_end - raw_old_start) / n_after > _MAX_REWRITE_RATIO))
+            or _has_scattered_interior_match(raw_old, raw_new)
+        ):
             return None
-        if not _is_valid_term_side(cand_target, _MAX_PROMOTE_TARGET_SCALARS):
-            return None
-        if not is_short_segment:
-            changed_old = raw_old_end - raw_old_start
-            changed_new = raw_new_end - raw_old_start
-            if prefix + suffix < 3:
-                return None
-            if len(before_chars) >= 16 and (changed_old / len(before_chars) > _MAX_REWRITE_RATIO or changed_new / len(after_chars) > _MAX_REWRITE_RATIO):
-                return None
-            if _has_scattered_interior_match(raw_old, raw_new):
-                return None
         if find_matching_termbase_entry(existing, source=cand_source, target=cand_target, direction=direction) is not None:
-            # An alignment matched a pair the termbase already holds. Stop:
-            # weaker heuristics downstream must not offer a bogus term.
             raise _AlignedButRefused
-        # The entry an update would rewrite. An entry that produced this
-        # alignment (strategy 2) is that entry, even among several
-        # same-source entries. Otherwise the old rendering must pick the
-        # entry out uniquely; with several same-source entries and no
-        # unique match the target cannot be told apart, so stop rather
-        # than overwrite the first entry that happens to share the source.
         if hit_entry is not None:
             update_entry: TermbaseEntry | None = hit_entry
         else:
             same_source = [
-                entry for entry in existing
-                if entry["direction"] == direction and entry["source"].strip().lower() == cand_source.lower()
+                e for e in existing
+                if e["direction"] == direction and e["source"].strip().lower() == cand_source.lower()
             ]
             if len(same_source) == 1:
                 update_entry = same_source[0]
             elif len(same_source) > 1:
-                exact = [entry for entry in same_source if entry["target"].strip() == old_fragment]
+                exact = [e for e in same_source if e["target"].strip() == old_fragment]
                 if len(exact) != 1:
                     raise _AlignedButRefused
                 update_entry = exact[0]
             else:
                 update_entry = None
-        # Updating an entry keeps its kind (a community term does not become
-        # preferred merely because it was re-rendered), except for an
-        # explicit keep-as-written candidate.
         effective_kind = update_entry["kind"] if update_entry is not None and kind != "do_not_translate" else kind
         return TermPromotionCandidate(
             source=cand_source,
@@ -1260,115 +1049,81 @@ def extract_term_promotion_candidate(
         )
 
     def enclosing_replacement(span_start: int, span_end: int) -> tuple[str, str] | None:
-        if span_start > raw_old_start or raw_old_end > span_end:
-            return None
         new_end = span_end + delta
-        if span_start < 0 or new_end <= span_start or new_end > len(after_chars):
+        if span_start > raw_old_start or raw_old_end > span_end or span_start < 0 or new_end <= span_start or new_end > n_after:
             return None
-        return ("".join(before_chars[span_start:span_end]), "".join(after_chars[span_start:new_end]))
+        return (before[span_start:span_end], after[span_start:new_end])
 
     try:
-        # 1. A known reference pair whose target surface encloses the whole edit.
+        # 1. Known reference pair enclosing the edit.
         for ref_source, ref_target in term_references:
             ref_source, ref_target = ref_source.strip(), ref_target.strip()
             if not ref_source or not ref_target or _surface_match(source, ref_source) is None:
                 continue
-            for span_start, span_end, _matched in _find_surface_spans(before, ref_target):
-                replacement = enclosing_replacement(span_start, span_end)
-                if replacement is not None:
-                    hit = finalize(ref_source, replacement[1], replacement[0], "preferred_term", False)
-                    if hit is not None:
-                        return hit
-        # 2. An existing personal entry whose old rendering was edited.
-        # Collect every entry whose rendering encloses the edit first: with
-        # several same-source entries ("Attacker" and "Main Attacker", or
-        # the same rendering twice with different notes) more than one can
-        # enclose it, and picking the first in list order would save the
-        # wrong slice ("DPS") or update the wrong entry. Ambiguity stops.
+            for span_start, span_end, _ in _find_surface_spans(before, ref_target):
+                if (
+                    (rep := enclosing_replacement(span_start, span_end)) is not None
+                    and (hit := finalize(ref_source, rep[1], rep[0], "preferred_term", False)) is not None
+                ):
+                    return hit
+        # 2. Existing personal entry whose rendering encloses the edit uniquely.
         enclosing: list[tuple[TermbaseEntry, tuple[str, str]]] = []
         enclosed_ids: set[str] = set()
         for entry in existing:
             if entry["direction"] != direction or _surface_match(source, entry["source"]) is None:
                 continue
-            for span_start, span_end, _matched in _find_surface_spans(before, entry["target"]):
-                replacement = enclosing_replacement(span_start, span_end)
-                if replacement is None or entry["id"] in enclosed_ids:
-                    continue
-                enclosed_ids.add(entry["id"])
-                enclosing.append((entry, replacement))
-                break
+            for span_start, span_end, _ in _find_surface_spans(before, entry["target"]):
+                if (rep := enclosing_replacement(span_start, span_end)) is not None and entry["id"] not in enclosed_ids:
+                    enclosed_ids.add(entry["id"])
+                    enclosing.append((entry, rep))
+                    break
         if len(enclosing) > 1:
             raise _AlignedButRefused
         if enclosing:
-            entry, replacement = enclosing[0]
-            hit = finalize(entry["source"], replacement[1], replacement[0], entry["kind"], False, hit_entry=entry)
-            if hit is not None:
+            entry, rep = enclosing[0]
+            if (hit := finalize(entry["source"], rep[1], rep[0], entry["kind"], False, hit_entry=entry)) is not None:
                 return hit
-        # 3. Structure both sides share line by line: speaker tag, heading, quotes.
-        source_lines = _split_non_empty_lines(source)
-        before_lines = _split_non_empty_lines(before)
+        # 3. Shared line structure: speaker tag, heading, single quoted span.
+        source_lines, before_lines = _split_non_empty_lines(source), _split_non_empty_lines(before)
         if source_lines and len(source_lines) == len(before_lines):
-            for (src_start, src_line), (before_start, before_line) in zip(source_lines, before_lines):
-                src_speaker = _extract_speaker_span(src_start, src_line)
-                before_speaker = _extract_speaker_span(before_start, before_line)
-                if src_speaker is not None and before_speaker is not None:
-                    replacement = enclosing_replacement(before_speaker[0], before_speaker[1])
-                    if replacement is not None:
-                        hit = finalize(src_speaker[2], replacement[1], replacement[0], "preferred_term", False)
-                        if hit is not None:
-                            return hit
-                src_heading = _extract_heading_span(src_start, src_line)
-                before_heading = _extract_heading_span(before_start, before_line)
-                if src_heading is not None and before_heading is not None:
-                    replacement = enclosing_replacement(before_heading[0], before_heading[1])
-                    if replacement is not None:
-                        hit = finalize(src_heading[2], replacement[1], replacement[0], "preferred_term", len(source_lines) == 1)
-                        if hit is not None:
-                            return hit
-                src_quotes = [span for span in _extract_quoted_spans(src_line) if _is_valid_term_side(span[2], _MAX_PROMOTE_SOURCE_SCALARS)]
-                before_quotes = [span for span in _extract_quoted_spans(before_line) if _is_valid_term_side(span[2], _MAX_PROMOTE_TARGET_SCALARS)]
+            for (src_start, src_line), (before_start, before_line) in zip(source_lines, before_lines, strict=True):
+                for extractor, short_flag in ((_extract_speaker_span, False), (_extract_heading_span, len(source_lines) == 1)):
+                    src_span, before_span = extractor(src_start, src_line), extractor(before_start, before_line)
+                    if (
+                        src_span is not None
+                        and before_span is not None
+                        and (rep := enclosing_replacement(before_span[0], before_span[1])) is not None
+                        and (hit := finalize(src_span[2], rep[1], rep[0], "preferred_term", short_flag)) is not None
+                    ):
+                        return hit
+                src_quotes = [s for s in _extract_quoted_spans(src_line) if _is_valid_term_side(s[2], _MAX_PROMOTE_SOURCE_SCALARS)]
+                before_quotes = [s for s in _extract_quoted_spans(before_line) if _is_valid_term_side(s[2], _MAX_PROMOTE_TARGET_SCALARS)]
                 if len(src_quotes) == 1 and len(before_quotes) == 1:
-                    quote = before_quotes[0]
-                    replacement = enclosing_replacement(before_start + quote[0], before_start + quote[1])
-                    # A quoted term changed in two separated places is a
-                    # scattered edit, not one lexical save.
-                    if replacement is not None and not _is_scattered_token_edit(before, after):
-                        standalone = len(source_lines) == 1 and len(before_chars) <= (quote[1] - quote[0]) + 2
-                        hit = finalize(src_quotes[0][2], replacement[1], replacement[0], "preferred_term", standalone)
-                        if hit is not None:
+                    q = before_quotes[0]
+                    if (rep := enclosing_replacement(before_start + q[0], before_start + q[1])) is not None and not _is_scattered_token_edit(before, after):
+                        standalone = len(source_lines) == 1 and n_before <= (q[1] - q[0]) + 2
+                        if (hit := finalize(src_quotes[0][2], rep[1], rep[0], "preferred_term", standalone)) is not None:
                             return hit
-        # 4. The whole segment is one concise nominal phrase with a shared anchor.
-        prefix_text = "".join(before_chars[:prefix])
-        suffix_text = "".join(before_chars[len(before_chars) - suffix:]) if suffix else ""
+        # 4. Concise nominal phrase with shared lexical anchor.
         if (
             _is_concise_nominal_phrase(source, _MAX_PROMOTE_SOURCE_SCALARS)
             and _is_concise_nominal_phrase(before, _MAX_PROMOTE_TARGET_SCALARS)
             and _is_concise_nominal_phrase(after, _MAX_PROMOTE_TARGET_SCALARS)
             and _single_token_group_edit(before, after)
-            and _has_shared_lexical_anchor(prefix_text, suffix_text)
+            and _has_shared_lexical_anchor(before[:prefix], before[n_before - suffix:] if suffix else "")
+            and (hit := finalize(source, after, before, "preferred_term", True)) is not None
         ):
-            hit = finalize(source, after, before, "preferred_term", True)
-            if hit is not None:
-                return hit
-        # 5. A surface kept verbatim from the source, or restored to it by the edit.
+            return hit
+        # 5. Surface kept verbatim from source, or restored to it.
         if exp_old and exp_new:
-            old_in_source = _surface_match(source, exp_old)
-            if (
-                old_in_source is not None
-                and old_in_source.lower() not in _ENGLISH_FUNCTION_WORDS
-                and not _surface_cuts_han(source, old_in_source)
-            ):
-                hit = finalize(old_in_source, exp_new, exp_old, "preferred_term", False)
-                if hit is not None:
-                    return hit
-            new_in_source = _surface_match(source, exp_new)
-            if (
-                new_in_source is not None
-                and new_in_source.lower() not in _ENGLISH_FUNCTION_WORDS
-                and not _surface_cuts_han(source, new_in_source)
-            ):
-                hit = finalize(new_in_source, new_in_source, exp_old, "do_not_translate", False)
-                if hit is not None:
+            for probe, target_val, kind in ((exp_old, exp_new, "preferred_term"), (exp_new, None, "do_not_translate")):
+                matched = _surface_match(source, probe)
+                if (
+                    matched is not None
+                    and matched.lower() not in _ENGLISH_FUNCTION_WORDS
+                    and not _surface_cuts_han(source, matched)
+                    and (hit := finalize(matched, target_val if target_val is not None else matched, exp_old, kind, False)) is not None
+                ):
                     return hit
     except _AlignedButRefused:
         return None

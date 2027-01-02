@@ -805,6 +805,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             if not self._payload["source"] or not self._payload["target"]:
                 card.l1_run_button.setText(strings.MANUSCRIPT_L1_RUN.format(count=0))
             return
+        if card.rendered_revision == review.revision:
+            card.set_busy(self.composing or self._translating(), review)
+            return
         card.render_structure(review, self._controller.edits.current_pairs(), self.composing or self._translating())
 
     def _select_l1_row(self, row: int) -> None:
@@ -2206,6 +2209,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _document_changed(self, review=None) -> None:
         self.segments_page.document_changed(review)
+        self._controller.reviews.document_changed(review)
         if review is None:
             self._render_document_labels()
         dirty = self.document_dirty
@@ -3157,12 +3161,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         schedule_lookup: bool = True,
         force: bool = False,
         defer: bool = False,
+        check_rules: bool = False,
     ) -> None:
         revision = self._controller.consistency_revision
-        if not force and (not self.terms_page.isVisibleTo(self) or
-                          self.consistency_card.rendered_revision == revision):
+        if not force and not self.terms_page.isVisibleTo(self):
             return
-        personal_entries = tuple(self._termbase_store.entries) if self._termbase_store.usable else ()
+        if not force and not check_rules and self.consistency_card.rendered_revision == revision:
+            self.consistency_card.issues_host.setEnabled(True)
+            return
+        personal_entries = tuple(self._termbase_store.raw_entries) if self._termbase_store.usable else ()
         if official is None:
             official = self._collect_official_terms()
         direction = self._payload.get("direction")
@@ -3173,32 +3180,48 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 schedule_lookup=schedule_lookup,
             )
             return
+        snapshot = self._controller.consistency_snapshot()
+        rules = clqa._prepare_rules(direction, personal_entries, official)
+        previous = self._consistency_scan
+        if (not force and previous.snapshot is not None and previous.snapshot.rules == rules
+                and previous.snapshot.document.revision is snapshot.document.revision
+                and previous.snapshot.direction == direction):
+            self._cancel_consistency_scan()
+            reused = previous if previous.snapshot == snapshot else replace(
+                previous, snapshot=replace(previous.snapshot, document=snapshot.document, revision=revision),
+            )
+            self._apply_consistency_scan(
+                reused, revision, personal_entries, official,
+                schedule_lookup=schedule_lookup,
+            )
+            return
+        scan_key = (revision, rules)
+        if (not force
+                and self._consistency_scan_task is not None
+                and not self._consistency_scan_task.done()
+                and self._consistency_scan_revision == scan_key):
+            return
         if defer and not force and self._controller.edits.long_now():
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 loop = None
             if loop is not None:
-                if (self._consistency_scan_task is not None
-                        and not self._consistency_scan_task.done()
-                        and self._consistency_scan_revision == revision):
-                    return
                 self._cancel_consistency_scan()
-                # Read immutable review_links on the main thread without calling
-                # edits.fork() (which would close an active native typing group).
-                rules = clqa._prepare_rules(direction, personal_entries, official)
-                reviewed_snapshot = self._controller.consistency_snapshot().reviewed(rules)
-                previous = self._consistency_scan
-                self._consistency_scan = clqa.EMPTY_CONSISTENCY_SCAN
-                self.consistency_card.clear_scan_results()
+                # Fork the immutable native session without calling edits.fork()
+                # (which would close an active typing group), offloading both
+                # review_links and lqa_scan off the GUI thread.
+                live_doc = snapshot.document
+                worker_snapshot = replace(snapshot, document=live_doc.fork())
+                self.consistency_card.issues_host.setEnabled(False)
                 self.layers_card.consistency_overview.setText(strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_CHECKING)
-                self._consistency_scan_revision = revision
+                self._consistency_scan_revision = scan_key
 
                 async def _run_deferred() -> None:
                     try:
                         scan = await asyncio.to_thread(
                             clqa.scan_consistency_lqa,
-                            reviewed_snapshot,
+                            worker_snapshot,
                             personal_terms=personal_entries,
                             official_terms=official,
                             previous=previous,
@@ -3207,7 +3230,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                         return
                     except Exception:
                         logging.getLogger(__name__).exception("deferred consistency LQA scan failed")
-                        if self._consistency_scan_revision == revision:
+                        if self._consistency_scan_revision == scan_key:
                             self._consistency_scan_revision = None
                             self._consistency_scan_task = None
                         if (self._closed
@@ -3222,6 +3245,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                             or self._controller.consistency_revision != revision
                             or not self.terms_page.isVisibleTo(self)):
                         return
+                    if scan.snapshot is not None:
+                        if scan.snapshot.review is not None:
+                            live_doc.__dict__.setdefault("review_links", scan.snapshot.review)
+                        scan = replace(scan, snapshot=replace(scan.snapshot, document=live_doc))
                     self._apply_consistency_scan(
                         scan, revision, personal_entries, official,
                         schedule_lookup=schedule_lookup,
@@ -3231,9 +3258,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 self._consistency_scan_task = task
                 return
         self._cancel_consistency_scan()
-        snapshot = self._controller.consistency_snapshot()
         scan = clqa.scan_consistency_lqa(
-            snapshot, personal_terms=personal_entries, official_terms=official, previous=self._consistency_scan,
+            snapshot, personal_terms=personal_entries, official_terms=official, previous=previous,
         )
         self._apply_consistency_scan(
             scan, revision, personal_entries, official,
@@ -3669,8 +3695,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _refresh_my_terms(self, *, completed=False, derived=False) -> None:
         """The person's own terms found in the source text now on screen."""
-        if not derived:
-            self.consistency_card.rendered_revision = None
+        official: clqa.OfficialTermIndex | None = None
         if self.reference_scroll.isVisibleTo(self):
             official = self._collect_official_terms()
             self.my_terms.set_context_and_official_terms(self._payload["source"], self._payload["direction"], official)
@@ -3680,9 +3705,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             if self._active_termbase_dialog is not None:
                 self._active_termbase_dialog.set_official_terms(official)
         elif self._active_termbase_dialog is not None:
-            self._active_termbase_dialog.set_official_terms(self._collect_official_terms())
+            official = self._collect_official_terms()
+            self._active_termbase_dialog.set_official_terms(official)
         if completed or not self._derived_timer.isActive():
-            self._refresh_consistency_lqa()
+            self._refresh_consistency_lqa(official=official, check_rules=not derived)
 
     def show_termbase_dialog(
         self,
