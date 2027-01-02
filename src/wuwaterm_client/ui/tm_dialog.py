@@ -132,10 +132,12 @@ class _Reader(QObject):
     def search(self, *filters):
         if self.stopped:
             return
-        self.reset()
+        self.cancel.set()
+        self.selection.set()
+        prev = self.rows
         self.rows = tm.ManagerRows(self.memory)
         self.cancel = Event()
-        self.pool.submit(self._read, self.rows, self.cancel, 0, filters)
+        self.pool.submit(self._read, self.rows, self.cancel, 0, filters, prev=prev)
 
     def request(self, start):
         if self.rows is not None:
@@ -165,7 +167,12 @@ class _Reader(QObject):
         if not self.stopped:
             self.write_done.emit(token, result, error)
 
-    def _read(self, rows, cancel, start, filters=None, selection=None, entry_id=None):
+    def _read(self, rows, cancel, start, filters=None, selection=None, entry_id=None, prev=None):
+        if prev is not None:
+            if cancel.is_set():
+                prev.close()
+                return
+            rows.adopt(prev)
         if cancel.is_set() or (selection and selection.is_set()):
             return
         try:

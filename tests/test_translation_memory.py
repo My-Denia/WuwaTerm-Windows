@@ -1651,6 +1651,99 @@ def test_concordance_special_unicode_casefold_expansions_and_limit_ordering(tmp_
         assert store.entries(query="FINAL") == []
 
 
+def test_manager_rows_lazy_paging_no_full_id_materialization_and_disjoint_union_all(tmp_path, monkeypatch):
+    """Filtered queries must never materialize full ID arrays in Python, must
+    deduplicate dual-match Unicode rows under UNION ALL, and must match exact
+    recall/ordering across sequential keyset pages, random jumps, detail(), and
+    select_id on out-of-order timestamps."""
+    import random
+
+    store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
+    rng = random.Random(7)
+    rows_data = []
+    for i in range(1, 321):
+        ts = f"2026-01-{(rng.randint(1, 28)):02d}T{(i % 24):02d}:{(i % 60):02d}:00Z"
+        direction = "en" if i % 4 != 0 else "zh"
+        src = f"档案记录{i}"
+        tgt = f"After {'skill ' if i % 2 == 0 else 'echo '}entry {i}"
+        if i <= 12 or i % 25 == 0:
+            src = f"尾部或稀疏对象今汐{i}"
+        if i % 9 == 0:
+            src += "施放共鸣解放"
+        if i in (20, 120, 220):
+            src, tgt = f"Straße ss {i}", f"After street {i}"
+        elif i in (30, 130, 230):
+            src, tgt = f"Kelvin kelvin {i}", f"After unit {i}"
+        elif i in (40, 140, 240):
+            src, tgt = f"Kelvin {i}", f"After special {i}"
+        elif i in (50, 150):
+            src, tgt = f"ﬁle {i}", f"After ligature {i}"
+        elif i in (60, 160):
+            src, tgt = f"Café {i}", f"After coffee {i}"
+        elif i == 70:
+            src, tgt = "µ-wave", "After micro"
+        rows_data.append({
+            "direction": direction,
+            "source_text": src,
+            "target_text": tgt,
+            "prev_source_hash": None,
+            "next_source_hash": None,
+            "origin": "human_confirmed",
+            "terms_db_revision": None,
+            "game_version": None,
+            "note": "",
+            "use_count": 1,
+            "created_at": ts,
+            "updated_at": ts,
+            "source_hash": f"{i:064x}",
+            "source_norm": src,
+            "source_masked": src,
+        })
+    with store._write_transaction() as conn:
+        conn.execute("DROP TRIGGER tm_entries_ai")
+        conn.executemany(tm._INSERT, rows_data)
+        conn.execute(tm._FTS_TRIGGER_AI)
+        conn.execute("INSERT INTO tm_fts(tm_fts) VALUES('rebuild')")
+
+    monkeypatch.setattr(tm.ManagerRows, "PAGE", 16)
+    monkeypatch.setattr(tm.ManagerRows, "_FTS_CAP", 60)
+    monkeypatch.setattr(tm.ManagerRows, "_PROBE", 64)
+
+    for query, direction in (
+        ("k", None), ("k", "en"), ("After", None), ("After", "zh"),
+        ("今汐", None), ("共鸣解放", None), ("kelvin", None),
+        ("STRASSE", None), ("ss", None), ("fi", None), ("Café", None), ("µ", None),
+    ):
+        expected = [e.id for e in store.entries(query=query, direction=direction)]
+        assert len(expected) == len(set(expected)), f"duplicate entries() IDs for {(query, direction)}"
+        with closing(tm.ManagerRows(store)) as rows:
+            preview_ids: list[int] = []
+            count, total, _ = rows.load(query, direction, None, lambda: False,
+                                        lambda p, out=preview_ids: out.extend(r["id"] for r in p))
+            assert count == len(expected) and total == 320
+            assert not hasattr(rows, "_ids")
+            assert len(rows._head_ids) <= rows.PAGE
+            assert not rows.db.in_transaction
+            assert rows.db.execute("SELECT name FROM sqlite_temp_master WHERE type = 'table'").fetchall() == []
+            assert expected[:len(preview_ids)] == preview_ids
+
+            # Sequential keyset paging across every page.
+            seq_ids = [r["id"] for start in range(0, count, rows.PAGE) for r in rows.page(start)]
+            assert seq_ids == expected
+
+            # Random jumps + out-of-page detail() + select_id past page 0.
+            if count > rows.PAGE * 2:
+                jump = (count - 1) - (count - 1) % rows.PAGE
+                assert [r["id"] for r in rows.page(jump)] == expected[jump : jump + rows.PAGE]
+                assert [r["id"] for r in rows.page(rows.PAGE)] == expected[rows.PAGE : rows.PAGE * 2]
+                target_idx = rows.PAGE + 5
+                detail = rows.detail(target_idx)
+                assert detail is not None and detail.id == expected[target_idx]
+                _, _, selected = rows.load(query, direction, expected[target_idx], lambda: False, lambda _p: None)
+                assert selected == target_idx
+                assert not rows.db.in_transaction
+
+
 def test_few_shot_isolation_source_column_df_bigrams_and_special_casefold(store):
     # 1. Single-query vs batched call isolation + 2-char bigram recall ("好好" vs "好好好").
     store.add("好好", "Good good", "en", terms_db_revision="r1")

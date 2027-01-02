@@ -394,3 +394,32 @@ def test_dialog_inflight_write_locks_form_and_preserves_modified_draft(qapp, mem
             assert widget.isEnabled()
     finally:
         dialog.close()
+
+
+def test_dialog_reuses_reader_connection_across_searches_and_releases_on_close(qapp, memory, tmp_path) -> None:
+    memory.add("今汐施放共鸣解放", "After Jinhsi casts Resonance Liberation", "en")
+    memory.add("Kelvin 温标", "Kelvin scale", "en")
+    dialog = TranslationMemoryDialog(memory)
+    _loaded(dialog)
+    first_rows = dialog._reader.rows
+    first_db = first_rows.db
+    assert first_db is not None and not first_db.in_transaction
+
+    for query, expected_rows in (("今汐", 1), ("共鸣解放", 1), ("kelvin", 1), ("After", 1)):
+        dialog.search_edit.setText(query)
+        _loaded(dialog)
+        assert dialog.table.model().rowCount() == expected_rows
+        assert dialog._reader.rows is not first_rows
+        assert dialog._reader.rows.db is first_db
+        assert not first_db.in_transaction
+    assert first_rows.db is None
+
+    final_rows = dialog._reader.rows
+    worker = dialog._reader.pool.submit(current_thread).result(timeout=1)
+    dialog.close()
+    _until(lambda: not worker.is_alive(), timeout=0.5)
+    assert final_rows.db is None
+
+    renamed = tmp_path / "tm_reused_renamed.sqlite3"
+    os.replace(memory.path, renamed)
+    assert renamed.exists() and not memory.path.exists()
