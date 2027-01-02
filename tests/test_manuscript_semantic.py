@@ -1481,8 +1481,13 @@ async def test_reopening_restores_the_selected_occurrence_of_a_repeated_issue(qa
     view.semantic_page.semantic_list.setCurrentRow(3)
     selected = view.semantic_page.semantic_list.current_row_id()
     assert selected.segment_index == 1
+    from wuwaterm_client.document.state import file_fields
+
     position = view.work_position()
+    saved = empty_workfile()
+    saved.update(source=source, target=target, direction="en", **file_fields(view._controller.edits.ownership, draft=False))
     reopened = make_view(Server(issues=two_issues), source, target)
+    reopened._replace_document(saved)
     reopened.restore_work_position(position)
     await review(reopened)
     restored = reopened.semantic_page.semantic_list.current_row_id()

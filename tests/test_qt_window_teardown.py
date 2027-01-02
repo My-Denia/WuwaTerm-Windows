@@ -51,7 +51,7 @@ def test_leaves_windows_behind(qapp, shared_window):
     unsaved.show()
     unsaved.manuscript_view.source_edit.insertPlainText("unsaved")
     view = unsaved.manuscript_view
-    assert view._payload != view._controller.edits.saved_payload
+    assert view.document_dirty
     LEFT_BEHIND.update(queued=queued, never_closed=never_closed, unsaved=unsaved)
 
 

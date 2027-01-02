@@ -216,3 +216,44 @@ class InspectorPanelMixin:
         if checked and (self._has_prompt_references() or self.prompt_references_panel.record is not None):
             self.prompt_references_panel.set_expanded(True)
             self._open_inspector(self.reference_scroll, self.prompt_references_panel)
+
+    def _finish_inspector_layout(self) -> None:
+        self._inspector_layout_pending = False
+        if self._recenter_editors_after_layout:
+            self._recenter_editors_after_layout = False
+            with self.scroll_sync.suspended():
+                self.source_edit.ensureCursorVisible()
+                self.target_edit.ensureCursorVisible()
+
+    def set_inspector_visible(self, visible: bool) -> None:
+        was_hidden = self.inspector.isHidden()
+        self._inspector_requested = visible
+        self.inspector.setVisible(visible)
+        if visible:
+            if was_hidden:
+                self._inspector_layout_pending = True
+                self._recenter_editors_after_layout = False
+                QTimer.singleShot(0, self, self._finish_inspector_layout)
+            self._flush_deferred_inspector_refresh()
+        else:
+            self._inspector_layout_pending = self._recenter_editors_after_layout = False
+        self._update_inspector_button()
+
+    def _flush_deferred_inspector_refresh(self) -> None:
+        """Compute deferred inspector-only cards once the visible tab needs them."""
+        if self.reference_scroll.isVisibleTo(self):
+            self._refresh_my_terms(derived=True)
+            if self._prompt_refs_dirty:
+                self._render_prompt_references()
+        elif self.memory_scroll.isVisibleTo(self):
+            self._refresh_tm_panel(following=True)
+        elif self.inspector_scroll.isVisibleTo(self):
+            self._refresh_review(opening=True)
+
+    def _update_inspector_button(self) -> None:
+        showing = not self.inspector.isHidden()
+        description = strings.MANUSCRIPT_INSPECTOR_HIDE if showing else strings.MANUSCRIPT_INSPECTOR_SHOW
+        self.inspector_button.setIcon(icon("panel-right-close" if showing else "panel-right-open"))
+        self.inspector_button.setIconSize(QSize(18, 18))
+        self.inspector_button.setToolTip(description)
+        self.inspector_button.setAccessibleName(description)

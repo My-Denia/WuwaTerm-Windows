@@ -67,11 +67,10 @@ class Document:
 
     def has_non_blank(self, side: str) -> bool:
         cached = self._source if side == "source" else self._target
-        if cached is not None:
-            return bool(cached.strip())
-        n = self.native.text_len(side)
-        return bool(n and (self.native.read_slice(side, 0, min(n, 256)).strip()
-                           or (n > 256 and getattr(self, side).strip())))
+        return bool(cached.strip()) if cached is not None else bool(self.stats[f"{side}_non_ws_chars"])
+
+    def state_digest(self) -> str:
+        return self.native.state_digest()
 
     def edit_utf16(self, side: str, from_u16: int, to_u16: int, text: str, *, coalesce: bool = False) -> Document:
         step = self.native.edit_utf16(side, from_u16, to_u16, text, coalesce=coalesce)

@@ -182,7 +182,9 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         edits: list[tuple[Any, ...]],
     ) -> bool:
         view = self._view
-        if document.source != view._payload["source"] or not view.target_edit.can_display(document.target):
+        own = view._controller.edits.ownership
+        same_source = document.session is own.session or document.source == view._payload["source"]
+        if not same_source or not view.target_edit.can_display(document.target):
             view.preview.display(None)
             return False
         view._apply_edit({"target": document.target}, edits=edits, landing=document)

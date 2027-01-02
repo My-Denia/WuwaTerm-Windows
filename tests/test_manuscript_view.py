@@ -389,9 +389,9 @@ def test_full_import_edit_undo_save_review_and_endpoint_lifecycle(qapp, tmp_path
         assert view._payload["history"][0] == value["history"][0] and len(view._payload["history"]) == 2
         assert view.document_dirty
         current = copy.deepcopy(view._payload)
-        saved = copy.deepcopy(view._controller.edits.saved_payload)
+        saved = copy.deepcopy(view._controller.edits.saved_baseline)
         view.reset_for_endpoint_change()
-        assert view._report is None and view._payload == current and view._controller.edits.saved_payload == saved
+        assert view._report is None and view._payload == current and view._controller.edits.saved_baseline == saved
         await client.aclose()
     asyncio.run(scenario())
 
@@ -1122,6 +1122,7 @@ def test_open_same_file_save_discard_cancel_preserves_disk_and_baseline(qapp, tm
     monkeypatch.setattr(QMessageBox, "exec", lambda self: answer)
     view = ManuscriptView(ApiClient(None))
     view.open_document()
+    saved = copy.deepcopy(view._controller.edits.saved_baseline)
     cursor = view.source_edit.textCursor()
     cursor.movePosition(QTextCursor.MoveOperation.End)
     cursor.insertText("!")
@@ -1138,7 +1139,7 @@ def test_open_same_file_save_discard_cancel_preserves_disk_and_baseline(qapp, tm
         assert not view.document_dirty and view._payload == _opened_draft(original)
     else:
         assert path.read_bytes() == original_bytes
-        assert view._payload == edited and view._controller.edits.saved_payload == _opened_draft(original)
+        assert view._payload == edited and view.document_dirty and view._controller.edits.saved_baseline == saved
 
 
 def test_actual_filesystem_failure_preserves_existing_path_bytes_and_dirty(qapp, tmp_path, monkeypatch) -> None:
@@ -1149,6 +1150,7 @@ def test_actual_filesystem_failure_preserves_existing_path_bytes_and_dirty(qapp,
     view = ManuscriptView(ApiClient(None))
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(path), ""))
     view.open_document()
+    saved = copy.deepcopy(view._controller.edits.saved_baseline)
     cursor = view.source_edit.textCursor()
     cursor.movePosition(QTextCursor.MoveOperation.End)
     cursor.insertText("!")
@@ -1159,7 +1161,7 @@ def test_actual_filesystem_failure_preserves_existing_path_bytes_and_dirty(qapp,
     assert "保存失败" in view.status_label.text()
     assert not missing_parent.exists()
     assert path.read_bytes() == original_bytes and view.document_path == path
-    assert view._payload == edited and view._controller.edits.saved_payload == _opened_draft(original)
+    assert view._payload == edited and view.document_dirty and view._controller.edits.saved_baseline == saved
 
 
 @pytest.mark.parametrize("operation", ["edit", "endpoint", "edit_then_endpoint", "new", "second", "source_preedit", "target_preedit"])
@@ -1225,7 +1227,7 @@ def test_delayed_review_cannot_leave_busy_state_or_overwrite_new_state(qapp, ope
         assert strings.MANUSCRIPT_REVIEWING not in view.report_label.text()
         assert not view.cancel_button.isEnabled()
         expected_payload = copy.deepcopy(view._payload)
-        expected_saved = copy.deepcopy(view._controller.edits.saved_payload)
+        expected_saved = copy.deepcopy(view._controller.edits.saved_baseline)
         expected_state = view._review_state
         expected_label = view.report_label.text()
         expected_request_id = view.request_id_label.text()
@@ -1234,7 +1236,7 @@ def test_delayed_review_cannot_leave_busy_state_or_overwrite_new_state(qapp, ope
         release.set()
         await asyncio.gather(old_task, return_exceptions=True)
         await asyncio.sleep(0)
-        assert view._payload == expected_payload and view._controller.edits.saved_payload == expected_saved
+        assert view._payload == expected_payload and view._controller.edits.saved_baseline == expected_saved
         assert view._review_state == expected_state and view.report_label.text() == expected_label
         assert view.request_id_label.text() == expected_request_id and view._report == expected_report
         assert view.review_button.isEnabled() == expected_review_enabled

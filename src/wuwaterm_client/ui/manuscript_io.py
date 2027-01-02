@@ -442,7 +442,7 @@ class ManuscriptIOMixin:
                     editor.verticalScrollBar().setValue(value)
 
     def _texts_tag(self) -> str:
-        return sessions.revision(self._payload["source"] + "\0" + self._payload["target"])[:16]
+        return self._controller.edits.ownership.state_digest()[:16]
 
     @staticmethod
     def _occurrence(issue: sessions.LiveIssue) -> str:

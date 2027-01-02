@@ -84,7 +84,8 @@ def supplied_for_selection(view, side, start, surface, direction):
         return []
     a, b = row[side]
     if not a <= start < start + len(surface) <= b or record.is_stale(
-        source_text=doc.source[slice(*row["source"])], target_text=doc.target[slice(*row["target"])]
+        source_text=doc.read_slice("source", *row["source"]),
+        target_text=doc.read_slice("target", *row["target"]),
     ):
         return []
     refs = record.references
@@ -114,10 +115,11 @@ def inspect_selection(view):
         view.status_label.setText(strings.MANUSCRIPT_LOOKUP_NO_SELECTION if not surface else "请选取不超过 200 字的词句")
         return
     start = selection[0] + len(raw) - len(raw.lstrip())
-    excerpt = editor.raw_text()[max(0, start - 100):start + 300]
+    doc = view._controller.edits.ownership
+    excerpt = doc.read_slice(editor.side, max(0, start - 100), min(doc.text_len(editor.side), start + 300))
     from_target = editor is view.target_edit
     destination = view.source_edit if from_target else view.target_edit
-    document_direction = view._payload["direction"]
+    document_direction = view._controller.edits.meta("direction")
     direction = ({"en": "zh", "zh": "en"}[document_direction] if from_target else document_direction)
     revision = view._controller.edits.document_revision
     view._open_inspector(view.reference_scroll)

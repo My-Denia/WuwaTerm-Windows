@@ -173,18 +173,19 @@ class ReviewCoordinator:
 
     def segment_records(self) -> Sequence[dict[str, Any]] | None:
         """Browsing should not create a check for every segment of a long file."""
-        payload = self._edits.payload
-        if payload.get("segments") or payload.get("segment_choice_history"):
+        if self._edits.meta("segments") or self._edits.meta("segment_choice_history"):
             return self._edits.records(self.term_basis)
         return None
 
     def segment_statuses(self, pairs: Sequence) -> list[str]:
         """Describe the requested rows in one pass over current evidence."""
         records = self.segment_records()
-        payload = self._edits.review_payload() if records else self._edits.payload
-        features = self.review_features()
         semantic = self.semantic_available()
-        reviewed = self.session.reviewed(pairs, payload["source"], payload["target"]) if semantic else ()
+        payload = self._edits.review_payload() if records else (
+            self._edits.payload if semantic and self.session.results else self._edits._payload
+        )
+        features = self.review_features()
+        reviewed = self.session.reviewed(pairs, payload["source"], payload["target"]) if semantic and self.session.results else ()
         document = "pending" if self._edits.long_now() else {
             "current": "current", "stale": "stale", "error": "failed",
         }.get(self.review_state, "pending")
@@ -232,12 +233,15 @@ class ReviewCoordinator:
 
     def restore_semantic(self) -> None:
         """Open verified file references without contacting the service or claiming current coverage."""
+        self.known_texts = sessions.verified_texts(self._edits.meta("semantic_texts") or [])
+        decisions = self._edits.meta("semantic_decisions")
+        history = self._edits.meta("semantic_history")
+        if not decisions and not history:
+            return
         value = self._edits.payload
-        self.known_texts = sessions.verified_texts(value.get("semantic_texts") or [])
-        if value.get("semantic_decisions"):
+        if decisions:
             self._remember(value["source"])
             self._remember(value["target"])
-        history = value.get("semantic_history")
         if not history or any(history[-1][k] != value[k] for k in ("source", "target", "direction")):
             return
         # The reader validated each report against these exact slices. Some
@@ -300,7 +304,12 @@ class ReviewCoordinator:
             edit = tr.TargetedRepairEdit(
                 tr.TargetedRepairSpan(span["start"] - start, span["end"] - start, span["text"]), replacement,
             )
-            return pair.index, (*sr.pair_cores(pair, document.source, document.target), self._edits.payload["direction"], edit)
+            return pair.index, (
+                document.read_slice("source", pair.source.core_start, pair.source.core_end),
+                document.read_slice("target", pair.target.core_start, pair.target.core_end),
+                self._edits.meta("direction"),
+                edit,
+            )
         return None
 
     def repair_preview_for(
@@ -378,12 +387,15 @@ class ReviewCoordinator:
         return not isinstance(preview, tr.TargetedRepairPreviewResult) or preview.safe_to_apply
 
     def can_adjust(self, issue: sessions.LiveIssue | None) -> bool:
+        if issue is None or (span := issue.edit_span()) is None:
+            return False
+        doc = self._edits.ownership
+        start, end = span["start"], span["end"]
         return (
-            issue is not None
-            and issue.edit_span() is not None
-            and self.basis_holds(issue)
+            self.basis_holds(issue)
             and self.issue_state(issue) in (sessions.STATE_PENDING, sessions.STATE_NEEDS_RECONFIRM)
-            and sessions.span_live(issue.edit_span(), self._edits.payload["target"])
+            and 0 <= start < end <= doc.text_len("target")
+            and doc.read_slice("target", start, end) == span["text"]
         )
 
     def can_ignore(self, issue: sessions.LiveIssue | None) -> bool:
@@ -775,7 +787,7 @@ class ReviewCoordinator:
         revision = getattr(resolved, "revision", None)
         if revision is not None and self._structure_counts_revision is revision:
             return self._structure_counts
-        source = self._edits.payload["source"]
+        source = self._edits.ownership
         if (
             revision is not None
             and self._structure_counts_flags is not None
@@ -1206,7 +1218,11 @@ class ReviewCoordinator:
                         continue
                     pairs = self._edits.current_pairs()
                     pair = pairs[positions[original]]
-                    texts = sr.pair_cores(pair, self._edits.ownership.source, self._edits.ownership.target)
+                    doc = self._edits.ownership
+                    texts = (
+                        doc.read_slice("source", pair.source.core_start, pair.source.core_end),
+                        doc.read_slice("target", pair.target.core_start, pair.target.core_end),
+                    )
                     allowed = {positions[i] for i in scope if i in positions} if scope is not None else None
                     before = self._edits.context_for(pair) if allowed is None or pair.index - 1 in allowed else None
                     precedents = []
@@ -1305,7 +1321,7 @@ class ReviewCoordinator:
             payload = self._edits.payload
             sessions.apply_reconcile(issues, self._edits.decisions(), self.texts_for_reconcile(),
                                      payload["source"], payload["target"])
-        self._edits.saved_payload = None
+        self._edits.clear_saved()
         self._edits.changed()
         self.session.failures.pop(pair.index, None)
         self.host.refresh_semantic(update_controls=True)

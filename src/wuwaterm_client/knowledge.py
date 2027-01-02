@@ -743,24 +743,29 @@ class PromptReferenceRecord:
     translation_kind: str
     references: PromptReferences | None
     request_id: str | None
-    source_text: str
-    target_text: str
+    source_text: str = ""
+    target_text: str = ""
     document_revision: int | None = None
     receipt: str | None = None
+    state_digest: str | None = None
 
     def is_stale(
         self,
         *,
-        source_text: str,
-        target_text: str,
+        source_text: str | None = None,
+        target_text: str | None = None,
         document_revision: int | None = None,
+        state_digest: str | None = None,
     ) -> bool:
+        if self.state_digest is not None and state_digest is not None:
+            if state_digest != self.state_digest:
+                return True
+        elif (source_text is not None and source_text != self.source_text) or (
+            target_text is not None and target_text != self.target_text
+        ):
+            return True
         return (
-            source_text != self.source_text
-            or target_text != self.target_text
-            or (
-                self.document_revision is not None
-                and document_revision is not None
-                and document_revision != self.document_revision
-            )
+            self.document_revision is not None
+            and document_revision is not None
+            and document_revision != self.document_revision
         )

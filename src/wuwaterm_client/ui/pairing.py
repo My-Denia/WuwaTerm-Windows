@@ -15,24 +15,29 @@ class _Lane(QAbstractListModel):
     """Format the visible rows straight from the inspected snapshot."""
 
     cells = ()
+    doc = None
+    side = "source"
 
-    def display(self, cells, text):
+    def display(self, cells, doc, side):
         self.beginResetModel()
-        self.cells, self.text = cells, text
+        self.cells, self.doc, self.side = cells, doc, side
         self.endResetModel()
 
     def rowCount(self, parent=QModelIndex()):  # noqa: N802
         return 0 if parent.isValid() else len(self.cells)
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
-        if role == Qt.ItemDataRole.DisplayRole and index.isValid():
+        if role == Qt.ItemDataRole.DisplayRole and index.isValid() and self.doc is not None:
             i = index.row()
             cell = self.cells[i]
             a, b = cell["span"]
             other = cell["other"]
             number = "" if other is None else f" ↔ {other + 1}"
-            snippet = " ".join(self.text[a:min(b, a + 120)].split())
-            return f"{i + 1}　{LABELS[cell['kind']]}{number}　{snippet}"
+            try:
+                raw = self.doc.read_slice(self.side, a, min(b, a + 120))
+            except ValueError:
+                return ""
+            return f"{i + 1}　{LABELS[cell['kind']]}{number}　{' '.join(raw.split())}"
 
 
 class PairingDialog(QDialog):
@@ -124,11 +129,10 @@ class PairingDialog(QDialog):
         self.buttons["next"].setVisible(bool(self.attention))
         for side, body in enumerate(self.lists):
             lane = self.lanes[side]
-            text = (doc.source, doc.target)[side]
             row = body.indexAt(QPoint(1, 1)).row()
             top = previous[side][row]["span"][0] if previous and row >= 0 else None
             with QSignalBlocker(body.selectionModel()):
-                body.model().display(lane, text)
+                body.model().display(lane, doc, ("source", "target")[side])
             first = max(0, bisect_right(lane, top, key=lambda cell: cell["span"][0]) - 1) if lane and top is not None else None
             if first is not None:
                 body.scrollTo(body.model().index(first), QTableView.ScrollHint.PositionAtTop)
@@ -157,7 +161,7 @@ class PairingDialog(QDialog):
             if span != self.displayed[side]:
                 self.displayed[side] = span
                 with QSignalBlocker(preview):
-                    preview.set_raw_text((doc.source, doc.target)[side][slice(*span)] if span else "")
+                    preview.set_raw_text(doc.read_slice(("source", "target")[side], *span) if span else "")
         self.actions_for_selection()
 
     def actions_for_selection(self):

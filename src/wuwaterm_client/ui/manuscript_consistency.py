@@ -246,15 +246,15 @@ class ConsistencyLqaMixin:
         target = None
         if link:
             x, y = link
-            target = {"start": x, "end": y, "text": doc.target[x:y]}
-        self._jump_to_span({"start": a, "end": b, "text": doc.source[a:b]}, target)
+            target = {"start": x, "end": y, "text": doc.read_slice("target", x, y)}
+        self._jump_to_span({"start": a, "end": b, "text": doc.read_slice("source", a, b)}, target)
 
     def _effective_subtitle_qa_preset(self) -> str:
         if self._subtitle_qa_preset in (
             "cjk_standard", "latin_standard", "cjk_strict", "latin_strict"
         ):
             return self._subtitle_qa_preset
-        return "cjk_standard" if self._payload.get("direction") == "zh" else "latin_standard"
+        return "cjk_standard" if self._controller.edits.meta("direction") == "zh" else "latin_standard"
 
     def _on_subtitle_qa_preset_changed(self, preset: str) -> None:
         if preset not in ("cjk_standard", "latin_standard", "cjk_strict", "latin_strict"):
