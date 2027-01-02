@@ -885,11 +885,15 @@ def test_manager_queries_sqlite_and_keeps_the_edited_row_selected(qapp, memory, 
     try:
         model = dialog.table.model()
         _loaded(dialog)
-        assert model.rowCount() == 122 and model.index(0, 0).data() == "今汐119"
-        _until(lambda: model.index(121, 1).data() == "街道")
+        assert model.rowCount() == 96 and model.canFetchMore() and model.index(0, 0).data() == "今汐119"
+        model.fetchMore()
+        _until(lambda: model.rowCount() == 122 and not model._fetching)
+        assert model.index(121, 1).data() == "街道"
         dialog.search_edit.setText("今汐")
         _loaded(dialog)
-        _until(lambda: model.index(119, 0).data() == "今汐0")
+        assert model.rowCount() == 96 and model.canFetchMore()
+        model.fetchMore()
+        _until(lambda: model.rowCount() == 120 and not model._fetching)
         assert model.rowCount() == 120 and model.index(119, 0).data() == "今汐0"
         dialog.search_edit.setText(" STRASSE ")
         _loaded(dialog)
@@ -903,6 +907,8 @@ def test_manager_queries_sqlite_and_keeps_the_edited_row_selected(qapp, memory, 
         dialog.search_edit.clear()
         _loaded(dialog)
         assert dialog.count_label.text() == strings.TM_ENTRY_COUNT.format(n=122)
+        model.fetchMore()
+        _until(lambda: model.rowCount() == 122 and not model._fetching)
         dialog.table.selectRow(121)
         _until(dialog.edit_button.isEnabled)
         assert threads and get_ident() not in threads
@@ -920,66 +926,68 @@ def test_manager_queries_sqlite_and_keeps_the_edited_row_selected(qapp, memory, 
         QTimer.singleShot(0, confirm)
         dialog.remove_button.click()
         _loaded(dialog)
-        assert memory.entry(match.id) is None and model.rowCount() == 121
+        assert memory.entry(match.id) is None
+        assert dialog.count_label.text() == strings.TM_ENTRY_COUNT.format(n=121)
         assert not dialog.edit_button.isEnabled()
     finally:
         dialog.close()
 
 
-def test_manager_reads_a_page_only_once_after_external_deletions(qapp, memory, monkeypatch):
+def test_manager_reloads_once_after_external_deletions_on_fetch_more(qapp, memory, monkeypatch):
     memory.add("今汐", "Jinhsi", "en")
     payload = json.loads(memory.export_tm_json().data)
     payload["entries"] = [dict(payload["entries"][0], source_text=f"今汐{i}") for i in range(100)]
     memory.import_tm_json_bytes(json.dumps(payload).encode())
-    reads = []
-    page = tm.ManagerRows.page
+    fetches = 0
+    orig_next = tm.ManagerRows.next_page
 
-    def traced(rows, start):
-        reads.append(start)
-        return page(rows, start)
+    def traced(rows):
+        nonlocal fetches
+        fetches += 1
+        return orig_next(rows)
 
-    monkeypatch.setattr(tm.ManagerRows, "page", traced)
+    monkeypatch.setattr(tm.ManagerRows, "next_page", traced)
     dialog = TranslationMemoryDialog(memory)
     try:
         _loaded(dialog)
+        old_rows = dialog._reader.rows
         with sqlite3.connect(memory.path) as writer:
             writer.execute("DELETE FROM tm_entries")
         model = dialog.table.model()
-        assert model.rowCount() == 101
-        for _ in range(2):
-            for row in range(96, 101):
-                for column in range(model.columnCount()):
-                    assert model.index(row, column).data() is None
-            _until(lambda: not model.pending)
-            assert reads.count(96) == 1
-        dialog.table.selectRow(96)
-        dialog.search_edit.setText("今汐")
+        assert model.rowCount() == 96 and model.canFetchMore()
+        model.fetchMore()
+        _until(lambda: dialog._reader.rows is not old_rows)
         _loaded(dialog)
-        assert model.rowCount() == 0 and not dialog.edit_button.isEnabled()
+        assert fetches == 1
+        assert model.rowCount() == 0 and not model.canFetchMore()
+        assert not dialog.edit_button.isEnabled()
     finally:
         dialog.close()
 
 
-def test_manager_refreshes_changed_preview_when_count_grows(qapp, memory, monkeypatch):
+def test_manager_fetches_incrementally_and_reloads_on_external_delete(qapp, memory, monkeypatch):
     memory.add("甲", "First", "en")
     latest = memory.add("乙", "Second", "en")
     monkeypatch.setattr(tm.ManagerRows, "PAGE", 1)
-    page = tm.ManagerRows.page
+    orig_next = tm.ManagerRows.next_page
+    deleted = False
 
-    def delete_before_first_fetch(rows, start):
-        if start == 0:
+    def delete_on_first_next(rows):
+        nonlocal deleted
+        if not deleted:
+            deleted = True
             with closing(sqlite3.connect(memory.path)) as db, db:
                 db.execute("DELETE FROM tm_entries WHERE id = ?", (latest.id,))
-        return page(rows, start)
+        return orig_next(rows)
 
-    monkeypatch.setattr(tm.ManagerRows, "page", delete_before_first_fetch)
+    monkeypatch.setattr(tm.ManagerRows, "next_page", delete_on_first_next)
     dialog = TranslationMemoryDialog(memory)
     try:
         model = dialog.table.model()
-        changed = QSignalSpy(model.dataChanged)
-        _loaded(dialog)
-        assert model.rowCount() == 2 and model.index(0, 0).data() is None
-        assert changed.count() and [index.row() for index in changed.at(0)[:2]] == [0, 0]
+        # With PAGE=1 inside the viewport, QTableView natively triggers fetchMore(),
+        # hits the external delete's stale data_version, and reloads cleanly to ["甲"].
+        _until(lambda: deleted and dialog.count_label.text() == strings.TM_ENTRY_COUNT.format(n=1))
+        assert model.rowCount() == 1 and model.index(0, 0).data() == "甲" and not model.canFetchMore()
     finally:
         dialog.close()
 
