@@ -1439,3 +1439,26 @@ def test_bilingual_list_keeps_position_and_choices_through_lookup_and_undo(qapp,
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
+
+
+def test_hidden_inspector_termbase_addition_detects_drift_on_reopen(qapp, tmp_path) -> None:
+    store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-14T00:00:00Z")
+    view = ManuscriptView(_dummy_client(), termbase_store=store)
+    try:
+        payload = empty_workfile()
+        payload.update(source="Skyward: Watch out.", target="苍穹：小心。", direction="zh")
+        view.set_inspector_visible(True)
+        open_paired(view, payload)
+        assert len(view._consistency_scan.glossary_drifts) == 0
+
+        # Hide inspector, add a preferred rendering to the termbase, then reopen.
+        view.set_inspector_visible(False)
+        store.add(source="Skyward", target="天际", direction="zh", kind="preferred_term")
+        view._refresh_my_terms()
+        view.set_inspector_visible(True)
+        assert len(view._consistency_scan.glossary_drifts) == 1
+        assert view._consistency_scan.glossary_drifts[0].expected_target == "天际"
+        assert view.layers_card.consistency_overview.text() == strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT.format(n=1)
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()

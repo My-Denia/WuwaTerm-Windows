@@ -380,7 +380,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._document_token: int = 1
         self._consistency_scan: clqa.ConsistencyScanResult = clqa.EMPTY_CONSISTENCY_SCAN
         self._consistency_scan_task: asyncio.Task | None = None
-        self._consistency_scan_revision: tuple[object, int] | None = None
+        self._consistency_scan_revision: tuple[object, object] | None = None
+        self._consistency_termbase_sig: tuple[int, bool] | None = None
+        self._consistency_rules_dirty: bool = False
         self._consistency_feedback: str = ""
         self._changed_review: tuple[object, tuple[int, ...]] | None = None
         self._active_termbase_dialog: TermbaseDialog | None = None
@@ -3136,6 +3138,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         schedule_lookup: bool,
     ) -> None:
         self.consistency_card.rendered_revision = revision
+        self._consistency_termbase_sig = (self._termbase_store.version, self._termbase_store.usable)
+        self._consistency_rules_dirty = False
         self._consistency_scan = scan
         self.layers_card.consistency_overview.setText(
             strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT.format(n=len(scan.issues))
@@ -3164,11 +3168,17 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         check_rules: bool = False,
     ) -> None:
         revision = self._controller.consistency_revision
+        termbase_sig = (self._termbase_store.version, self._termbase_store.usable)
         if not force and not self.terms_page.isVisibleTo(self):
+            if check_rules:
+                self._consistency_rules_dirty = True
             return
-        if not force and not check_rules and self.consistency_card.rendered_revision == revision:
+        if (not force and not check_rules and not self._consistency_rules_dirty
+                and self.consistency_card.rendered_revision == revision
+                and self._consistency_termbase_sig == termbase_sig):
             self.consistency_card.issues_host.setEnabled(True)
             return
+        self._consistency_rules_dirty = False
         personal_entries = tuple(self._termbase_store.raw_entries) if self._termbase_store.usable else ()
         if official is None:
             official = self._collect_official_terms()
@@ -4667,6 +4677,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.status_label.setText("")
         self._document_token += 1
         self._changed_review = None
+        self._consistency_termbase_sig = None
+        self._consistency_rules_dirty = False
         self._cancel_consistency_scan()
         self._consistency_scan = clqa.EMPTY_CONSISTENCY_SCAN
         self.consistency_card.reset()

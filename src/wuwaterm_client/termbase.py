@@ -117,6 +117,16 @@ def termbase_now(now: datetime.datetime | None = None) -> str:
 # -- strict JSON reader -------------------------------------------------------
 
 _FORBIDDEN_KEYS = frozenset({"__proto__", "constructor", "prototype"})
+_WS_RE = re.compile(r"[ \t\n\r]*")
+_NUM_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+_STR_BODY_RE = re.compile(r'[^"\\\x00-\x1f]*')
+_HEX4_RE = re.compile(r"[0-9a-fA-F]{4}")
+_LOW_SURR_RE = re.compile(r"\\u([dD][c-fC-F][0-9a-fA-F]{2})")
+_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+
+class _JsonRefusal(Exception):
+    """Sentinel triggering left-to-right first-error diagnosis on rejected JSON."""
 
 
 def _has_lone_surrogate(text: str) -> bool:
@@ -130,71 +140,203 @@ def _check_json_string(value: str, where: str) -> None:
         raise TermbaseError("termbase_surrogate", where)
 
 
-def _parse_constant(word: str) -> object:
-    raise TermbaseError("termbase_non_finite", word)
+def _fast_parse_constant(_word: str) -> object:
+    raise _JsonRefusal
 
 
-def _parse_float(literal: str) -> float:
+def _fast_parse_float(literal: str) -> float:
     number = float(literal)
     if not math.isfinite(number):
-        raise TermbaseError("termbase_non_finite", "number out of range")
+        raise _JsonRefusal
     return number
 
 
-def _parse_int(literal: str) -> int:
+def _fast_parse_int(literal: str) -> int:
     if len(literal) > 308 and not math.isfinite(float(literal)):
-        raise TermbaseError("termbase_non_finite", "number out of range")
+        raise _JsonRefusal
     return int(literal)
 
 
-def _object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+def _fast_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     obj: dict[str, object] = {}
     for key, value in pairs:
-        _check_json_string(key, "escape")
-        if key in _FORBIDDEN_KEYS:
-            raise TermbaseError("termbase_forbidden_key", key)
-        if key in obj:
-            raise TermbaseError("termbase_duplicate_key", key[:40])
-        if isinstance(value, str):
-            _check_json_string(value, "escape")
+        if ("\u0000" in key or _has_lone_surrogate(key) or key in _FORBIDDEN_KEYS or key in obj
+                or (isinstance(value, str) and ("\u0000" in value or _has_lone_surrogate(value)))):
+            raise _JsonRefusal
         obj[key] = value
     return obj
 
 
+def _first_json_error(text: str) -> TermbaseError:
+    """Walk ``text`` strictly left-to-right to report the first contract refusal."""
+    n = len(text)
+    pos = 0
+
+    def not_json(what: str) -> TermbaseError:
+        return TermbaseError("termbase_not_json", f"{what} at character {pos} of {n}")
+
+    def skip() -> None:
+        nonlocal pos
+        pos = _WS_RE.match(text, pos).end()  # type: ignore[union-attr]
+
+    def read_str() -> str:
+        nonlocal pos
+        pos += 1
+        out: list[str] = []
+        while True:
+            chunk = _STR_BODY_RE.match(text, pos)
+            if chunk and chunk.end() > pos:
+                out.append(text[pos:chunk.end()])
+                pos = chunk.end()
+            if pos >= n:
+                raise not_json("unterminated string")
+            ch = text[pos]
+            if ch == '"':
+                pos += 1
+                return "".join(out)
+            if ch == "\u0000":
+                raise TermbaseError("termbase_nul", f"character {pos}")
+            if ch < " ":
+                raise not_json("control character in string")
+            esc = text[pos + 1] if pos + 1 < n else None
+            if esc is None:
+                raise not_json("unterminated escape")
+            if esc != "u":
+                if esc not in _ESCAPES:
+                    raise not_json("unknown escape")
+                out.append(_ESCAPES[esc])
+                pos += 2
+                continue
+            digits = text[pos + 2 : pos + 6]
+            if not _HEX4_RE.fullmatch(digits):
+                raise not_json("bad unicode escape")
+            unit, at = int(digits, 16), pos
+            pos += 6
+            if unit == 0:
+                raise TermbaseError("termbase_nul", f"escape at character {at}")
+            if 0xD800 <= unit <= 0xDBFF:
+                low_m = _LOW_SURR_RE.match(text, pos)
+                if low_m is None:
+                    raise TermbaseError("termbase_surrogate", f"escape at character {at}")
+                out.append(chr(0x10000 + ((unit - 0xD800) << 10) + (int(low_m.group(1), 16) - 0xDC00)))
+                pos += 6
+            elif 0xDC00 <= unit <= 0xDFFF:
+                raise TermbaseError("termbase_surrogate", f"escape at character {at}")
+            else:
+                out.append(chr(unit))
+
+    def walk(depth: int) -> None:
+        nonlocal pos
+        if depth > _MAX_DEPTH:
+            raise TermbaseError("termbase_invalid_content", f"nesting deeper than {_MAX_DEPTH}")
+        skip()
+        if pos >= n:
+            raise not_json("unexpected end")
+        ch = text[pos]
+        if ch == "{":
+            pos += 1
+            seen: set[str] = set()
+            skip()
+            if pos < n and text[pos] == "}":
+                pos += 1
+                return
+            while True:
+                skip()
+                if pos >= n or text[pos] != '"':
+                    raise not_json("expected a key")
+                key = read_str()
+                if key in _FORBIDDEN_KEYS:
+                    raise TermbaseError("termbase_forbidden_key", key)
+                if key in seen:
+                    raise TermbaseError("termbase_duplicate_key", key[:40])
+                seen.add(key)
+                skip()
+                if pos >= n or text[pos] != ":":
+                    raise not_json("expected a colon")
+                pos += 1
+                walk(depth + 1)
+                skip()
+                if pos < n and text[pos] == ",":
+                    pos += 1
+                    continue
+                if pos < n and text[pos] == "}":
+                    pos += 1
+                    return
+                raise not_json("expected a comma or a closing brace")
+        if ch == "[":
+            pos += 1
+            skip()
+            if pos < n and text[pos] == "]":
+                pos += 1
+                return
+            while True:
+                walk(depth + 1)
+                skip()
+                if pos < n and text[pos] == ",":
+                    pos += 1
+                    continue
+                if pos < n and text[pos] == "]":
+                    pos += 1
+                    return
+                raise not_json("expected a comma or a closing bracket")
+        if ch == '"':
+            read_str()
+            return
+        for word in ("true", "false", "null"):
+            if text.startswith(word, pos):
+                pos += len(word)
+                return
+        for word in ("NaN", "Infinity", "-Infinity"):
+            if text.startswith(word, pos):
+                raise TermbaseError("termbase_non_finite", word)
+        m = _NUM_RE.match(text, pos)
+        if m is None:
+            raise not_json("unexpected character")
+        pos = m.end()
+        if not math.isfinite(float(m.group(0))):
+            raise TermbaseError("termbase_non_finite", "number out of range")
+
+    try:
+        walk(0)
+        skip()
+        if pos < n:
+            raise not_json("content after the value")
+    except TermbaseError as err:
+        return err
+    return TermbaseError("termbase_not_json", "invalid JSON")
+
+
 def _read_json(text: str) -> object:
-    """RFC 8259 JSON via stdlib ``json.loads`` with contract refusal codes and depth cap."""
+    """RFC 8259 JSON via stdlib ``json.loads`` fast path with left-to-right refusal order."""
     try:
         root = json.loads(
             text,
-            object_pairs_hook=_object_pairs,
-            parse_float=_parse_float,
-            parse_int=_parse_int,
-            parse_constant=_parse_constant,
+            object_pairs_hook=_fast_object_pairs,
+            parse_float=_fast_parse_float,
+            parse_int=_fast_parse_int,
+            parse_constant=_fast_parse_constant,
         )
-    except json.JSONDecodeError as exc:
-        raise TermbaseError("termbase_not_json", f"{exc.msg} at character {exc.pos} of {len(text)}") from None
-    except RecursionError:
-        raise TermbaseError("termbase_invalid_content", f"nesting deeper than {_MAX_DEPTH}") from None
-
-    stack: list[tuple[object, int]] = [(root, 0)]
-    while stack:
-        val, depth = stack.pop()
-        if depth > _MAX_DEPTH:
-            raise TermbaseError("termbase_invalid_content", f"nesting deeper than {_MAX_DEPTH}")
-        if isinstance(val, str):
-            _check_json_string(val, "escape")
-        elif isinstance(val, list):
-            next_depth = depth + 1
-            for item in val:
-                stack.append((item, next_depth))
-        elif isinstance(val, dict):
-            next_depth = depth + 1
-            for item in val.values():
-                if isinstance(item, (list, dict)):
-                    stack.append((item, next_depth))
-                elif next_depth > _MAX_DEPTH:
-                    raise TermbaseError("termbase_invalid_content", f"nesting deeper than {_MAX_DEPTH}")
-    return root
+        stack: list[tuple[object, int]] = [(root, 0)]
+        while stack:
+            val, depth = stack.pop()
+            if depth > _MAX_DEPTH:
+                raise _JsonRefusal
+            if isinstance(val, str):
+                if "\u0000" in val or _has_lone_surrogate(val):
+                    raise _JsonRefusal
+            elif isinstance(val, list):
+                next_depth = depth + 1
+                stack.extend((item, next_depth) for item in val)
+            elif isinstance(val, dict):
+                next_depth = depth + 1
+                for item in val.values():
+                    if isinstance(item, (list, dict)):
+                        stack.append((item, next_depth))
+                    elif next_depth > _MAX_DEPTH:
+                        raise _JsonRefusal
+        return root
+    except (_JsonRefusal, json.JSONDecodeError, RecursionError):
+        raise _first_json_error(text) from None
 
 
 # -- validation ---------------------------------------------------------------
@@ -595,38 +737,52 @@ def _utf16_cut(text: str, limit: int) -> tuple[str, bool]:
     return (text[:cut], True) if cut < len(text) else (text, False)
 
 
+_SCAN_CHUNK_SCALARS: Final = 1024
+
+# Exact 1-to-1 Python ``re.IGNORECASE`` canonical folding map beyond ``str.lower()``.
+_EXTRA_CASE_FOLD: dict[int, int] = {
+    0x0131: 0x0069, 0x017F: 0x0073, 0x03BC: 0x00B5, 0x03B9: 0x0345, 0x1FBE: 0x0345,
+    0x1FD3: 0x0390, 0x1FE3: 0x03B0, 0x03D0: 0x03B2, 0x03F5: 0x03B5, 0x03D1: 0x03B8,
+    0x03F0: 0x03BA, 0x03D6: 0x03C0, 0x03F1: 0x03C1, 0x03C3: 0x03C2, 0x03D5: 0x03C6,
+    0x1C80: 0x0432, 0x1C81: 0x0434, 0x1C82: 0x043E, 0x1C83: 0x0441, 0x1C84: 0x0442,
+    0x1C85: 0x0442, 0x1C86: 0x044A, 0x1C87: 0x0463, 0xA64B: 0x1C88, 0x1E9B: 0x1E61,
+    0xFB06: 0xFB05,
+}
+try:
+    import re._casefix as _re_casefix  # type: ignore[import-not-found]
+
+    for _cp, _others in _re_casefix._EXTRA_CASES.items():
+        _rep = min(_cp, *_others)
+        if _cp != _rep:
+            _EXTRA_CASE_FOLD[_cp] = _rep
+except (ImportError, AttributeError):
+    pass
+_EXTRA_CASE_FOLD_RE = re.compile("[" + "".join(re.escape(chr(cp)) for cp in sorted(_EXTRA_CASE_FOLD)) + "]")
+
+
+def _fold_ignorecase(text: str) -> str:
+    """Exact 1-to-1 length-preserving case fold matching Python ``re.IGNORECASE``."""
+    if text.isascii():
+        return text.lower()
+    if "\u0130" in text:
+        text = text.replace("\u0130", "i")
+    folded = text.lower()
+    if _EXTRA_CASE_FOLD_RE.search(folded):
+        folded = folded.translate(_EXTRA_CASE_FOLD)
+    return folded
+
+
 @lru_cache(maxsize=16)
 def _term_scanner(surfaces: tuple[str, ...]) -> TermScanner:
     return TermScanner(surfaces)
 
 
-def _match_regex_entry(entry: TermbaseEntry, scanned: str) -> TermbaseMatch | None:
-    surface = entry["source"]
-    check_before, check_after = _is_word(surface[0]), _is_word(surface[-1])
-    pattern = re.compile(re.escape(surface), re.IGNORECASE)
-    spans: list[TermbaseSpan] = []
-    count = at = 0
-    scanned_len = len(scanned)
-    while (hit := pattern.search(scanned, at)) is not None:
-        start, end = hit.start(), hit.end()
-        if (check_before and start > 0 and _is_word(scanned[start - 1])) or (
-            check_after and end < scanned_len and _is_word(scanned[end])
-        ):
-            at = start + 1
-            continue
-        count += 1
-        if len(spans) < MATCH_SPANS_PER_ENTRY:
-            spans.append(TermbaseSpan(start, end))
-        at = end
-    return TermbaseMatch(entry, count, tuple(spans)) if count else None
-
-
 def match_termbase(entries: Iterable[TermbaseEntry], text: str, direction: str) -> TermbaseMatches:
     """Entries of ``direction`` whose source surface occurs literally in ``text``.
 
-    Uses a single-pass Rust Aho-Corasick ``TermAutomaton`` over lowered surfaces
-    when lower-casing preserves scalar length (the common path), falling back to
-    literal regex only for rare Unicode case-expansion characters.
+    Uses a chunked Rust Aho-Corasick ``TermAutomaton`` over exact 1-to-1
+    ``re.IGNORECASE``-folded surfaces so peak memory stays bounded even on
+    pathologically overlapping patterns.
     """
     if not text:
         return TermbaseMatches((), False)
@@ -634,55 +790,59 @@ def match_termbase(entries: Iterable[TermbaseEntry], text: str, direction: str) 
     if not dir_entries:
         return TermbaseMatches((), False)
     scanned, truncated = _utf16_cut(text, MATCH_TEXT_LIMIT)
-    lowered = scanned.lower()
-    ordered_hits: list[tuple[int, int, TermbaseMatch]] = []
+    folded = _fold_ignorecase(scanned)
 
-    if len(lowered) == len(scanned):
-        fast_groups: dict[str, list[tuple[int, TermbaseEntry]]] = {}
-        fallback: list[tuple[int, TermbaseEntry]] = []
-        for order, entry in enumerate(dir_entries):
-            surface = entry["source"]
-            low = surface.lower()
-            if len(low) == len(surface):
-                fast_groups.setdefault(low, []).append((order, entry))
-            else:
-                fallback.append((order, entry))
+    groups: dict[str, dict[tuple[bool, bool], list[tuple[int, TermbaseEntry]]]] = {}
+    for order, entry in enumerate(dir_entries):
+        surface = entry["source"]
+        key = _fold_ignorecase(surface)
+        bounds = (_is_word(surface[0]), _is_word(surface[-1]))
+        groups.setdefault(key, {}).setdefault(bounds, []).append((order, entry))
 
-        if fast_groups:
-            surfaces = tuple(fast_groups)
-            scanner = _term_scanner(surfaces)
-            scanned_len = len(scanned)
-            states: dict[int, list] = {}
-            for start, end, pat_id in scanner.find_all(lowered):
-                state = states.get(pat_id)
-                if state is None:
-                    surf = surfaces[pat_id]
-                    state = [0, 0, [], _is_word(surf[0]), _is_word(surf[-1])]
-                    states[pat_id] = state
-                if start < state[0]:
+    surfaces = tuple(groups)
+    scanner = _term_scanner(surfaces)
+    pat_specs: list[list[tuple[bool, bool, list[tuple[int, TermbaseEntry]]]]] = [
+        [(cb, ca, bucket) for (cb, ca), bucket in by_bounds.items()]
+        for by_bounds in groups.values()
+    ]
+    # Per (pat_id, spec_idx) state: [last_end, count, spans]
+    states: dict[tuple[int, int], list] = {}
+    scanned_len = len(scanned)
+    max_len = max(len(s) for s in surfaces)
+
+    for emit_start in range(0, scanned_len, _SCAN_CHUNK_SCALARS):
+        emit_end = min(emit_start + _SCAN_CHUNK_SCALARS, scanned_len)
+        win_end = min(emit_end + max_len - 1, scanned_len)
+        window = folded if (emit_start == 0 and win_end == scanned_len) else folded[emit_start:win_end]
+        limit_local = emit_end - emit_start
+        for ls, le, pat_id in scanner.find_all(window):
+            if ls >= limit_local:
+                continue
+            start, end = emit_start + ls, emit_start + le
+            for spec_idx, (check_before, check_after, _) in enumerate(pat_specs[pat_id]):
+                state_key = (pat_id, spec_idx)
+                state = states.get(state_key)
+                if state is not None and start < state[0]:
                     continue
-                if (state[3] and start > 0 and _is_word(scanned[start - 1])) or (
-                    state[4] and end < scanned_len and _is_word(scanned[end])
+                if (check_before and start > 0 and _is_word(scanned[start - 1])) or (
+                    check_after and end < scanned_len and _is_word(scanned[end])
                 ):
                     continue
-                state[0] = end
-                state[1] += 1
-                if len(state[2]) < MATCH_SPANS_PER_ENTRY:
-                    state[2].append(TermbaseSpan(start, end))
-            for pat_id, state in states.items():
-                if state[1]:
-                    spans_t = tuple(state[2])
-                    first_start = spans_t[0].start
-                    for order, entry in fast_groups[surfaces[pat_id]]:
-                        ordered_hits.append((first_start, order, TermbaseMatch(entry, state[1], spans_t)))
+                if state is None:
+                    state = [end, 1, [TermbaseSpan(start, end)]]
+                    states[state_key] = state
+                else:
+                    state[0] = end
+                    state[1] += 1
+                    if len(state[2]) < MATCH_SPANS_PER_ENTRY:
+                        state[2].append(TermbaseSpan(start, end))
 
-        for order, entry in fallback:
-            if (match := _match_regex_entry(entry, scanned)) is not None:
-                ordered_hits.append((match.spans[0].start, order, match))
-    else:
-        for order, entry in enumerate(dir_entries):
-            if (match := _match_regex_entry(entry, scanned)) is not None:
-                ordered_hits.append((match.spans[0].start, order, match))
+    ordered_hits: list[tuple[int, int, TermbaseMatch]] = []
+    for (pat_id, spec_idx), state in states.items():
+        spans_t = tuple(state[2])
+        first_start = spans_t[0].start
+        for order, entry in pat_specs[pat_id][spec_idx][2]:
+            ordered_hits.append((first_start, order, TermbaseMatch(entry, state[1], spans_t)))
 
     ordered_hits.sort(key=lambda item: (item[0], item[1]))
     return TermbaseMatches(tuple(item[2] for item in ordered_hits), truncated)
