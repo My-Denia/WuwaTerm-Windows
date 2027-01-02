@@ -102,6 +102,7 @@ class _Reader(QObject):
 
     page_ready = Signal(object, int, object, object)
     entry_ready = Signal(object, object)
+    stale = Signal(object)
     write_done = Signal(object, object, object)
     failed = Signal(object, object)
 
@@ -132,10 +133,12 @@ class _Reader(QObject):
     def search(self, *filters):
         if self.stopped:
             return
-        self.reset()
+        self.cancel.set()
+        self.selection.set()
+        prev = self.rows
         self.rows = tm.ManagerRows(self.memory)
         self.cancel = Event()
-        self.pool.submit(self._read, self.rows, self.cancel, 0, filters)
+        self.pool.submit(self._read, self.rows, self.cancel, 0, filters, prev=prev)
 
     def request(self, start):
         if self.rows is not None:
@@ -165,20 +168,33 @@ class _Reader(QObject):
         if not self.stopped:
             self.write_done.emit(token, result, error)
 
-    def _read(self, rows, cancel, start, filters=None, selection=None, entry_id=None):
+    def _read(self, rows, cancel, start, filters=None, selection=None, entry_id=None, prev=None):
+        if prev is not None:
+            if cancel.is_set():
+                prev.close()
+                return
+            rows.adopt(prev)
         if cancel.is_set() or (selection and selection.is_set()):
             return
         try:
             with tm._sqlite_guard():
                 if selection:
-                    self.entry_ready.emit(selection, rows.detail(start, entry_id=entry_id))
+                    entry = rows.detail(start, entry_id=entry_id)
+                    if rows.stale:
+                        self.stale.emit(rows)
+                    else:
+                        self.entry_ready.emit(selection, entry)
                     return
                 counts = None
                 if filters:
                     counts = rows.load(*filters, cancel.is_set,
                                        lambda page: self.page_ready.emit(rows, 0, page, (len(page), None, None)))
                 if not cancel.is_set():
-                    self.page_ready.emit(rows, start, rows.page(start), counts)
+                    page = rows.page(start)
+                    if rows.stale:
+                        self.stale.emit(rows)
+                    else:
+                        self.page_ready.emit(rows, start, page, counts)
         except (tm.TmError, OSError) as error:
             rows.close()
             if not cancel.is_set():
@@ -211,15 +227,19 @@ class _MemoryTable(QAbstractTableModel):
             return self.headers[section]
         return super().headerData(section, orientation, role)
 
+    def ensure_page(self, row: int) -> None:
+        start = row - row % tm.ManagerRows.PAGE
+        if start not in self.pages and start not in self.pending:
+            self.pending.add(start)
+            self.reader.request(start)
+
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid() or role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
             return None
         row = index.row()
         start = row - row % tm.ManagerRows.PAGE
         if start not in self.pages:
-            if start not in self.pending:
-                self.pending.add(start)
-                self.reader.request(start)
+            self.ensure_page(row)
             return None
         self.pages.move_to_end(start)
         page = self.pages[start]
@@ -312,12 +332,17 @@ class TranslationMemoryDialog(QDialog):
         self.table.setMinimumHeight(160)
         header = self.table.horizontalHeader()
         header.setStretchLastSection(True)
-        for column in (0, 1):
+        fm = self.table.fontMetrics()
+        # Interactive widths avoid QHeaderView.ResizeToContents scanning all rows and thrashing the 4-page LRU cache.
+        widths = (
+            200,
+            200,
+            max(fm.horizontalAdvance(t) for t in (strings.TM_TABLE_DIRECTION, *_DIRECTION_LABELS.values())) + 24,
+            max(fm.horizontalAdvance(t) for t in (strings.TM_TABLE_USE, "99999")) + 24,
+        )
+        for column, width in enumerate(widths):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
-            self.table.setColumnWidth(column, 200)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        header.setResizeContentsPrecision(0)  # Size from visible rows only.
+            self.table.setColumnWidth(column, width)
         self.table.selectionModel().selectionChanged.connect(self._on_selection_changed)
         self.table.doubleClicked.connect(lambda _item: self._edit_selected())
 
@@ -436,6 +461,7 @@ class TranslationMemoryDialog(QDialog):
         self._reader = self._model.reader
         self._reader.page_ready.connect(self._receive)
         self._reader.entry_ready.connect(self._receive_entry)
+        self._reader.stale.connect(self._on_stale)
         self._reader.write_done.connect(self._on_write_done)
         self._reader.failed.connect(self._read_failed)
         self.finished.connect(self._reader.stop)
@@ -510,10 +536,29 @@ class TranslationMemoryDialog(QDialog):
             self._on_selection_changed()
             self.count_label.setText(refusal_text(error))
 
+    @Slot(object)
+    def _on_stale(self, rows):
+        if rows is not self._reader.rows:
+            return
+        if self._pending_write is None:
+            self._reload_rows()
+        else:
+            self._pending_write["stale"] = True
+
     @Slot(object, object)
     def _receive_entry(self, selection, entry):
         if selection.is_set():
             return
+        if entry is not None:
+            sel_row = self._selected_row()
+            if sel_row is None:
+                self._show_entry(None)
+                return
+            cached, entry_id = self._model.cached_entry_id(sel_row)
+            if cached and entry_id != entry.id:
+                self.table.clearSelection()
+                self._show_entry(None)
+                return
         self._show_entry(entry)
         if self._edit_pending and entry:
             self._edit_selected()
@@ -525,10 +570,13 @@ class TranslationMemoryDialog(QDialog):
         count, total, selected = result or (None, None, None)
         self._model.receive(start, page, count)
         sel_row = self._selected_row()
-        if self._selected is not None and sel_row is not None and start <= sel_row < start + tm.ManagerRows.PAGE:
+        if sel_row is not None and start <= sel_row < start + tm.ManagerRows.PAGE:
             cached, entry_id = self._model.cached_entry_id(sel_row)
-            if not cached or entry_id != self._selected.id:
-                self.table.clearSelection()
+            if self._selected is not None:
+                if not cached or entry_id != self._selected.id:
+                    self.table.clearSelection()
+            elif cached and entry_id is not None:
+                self._reader.select(sel_row, entry_id=entry_id)
         if total is not None:
             self._total_count = total
             self.empty_label.setVisible(not count)
@@ -559,7 +607,8 @@ class TranslationMemoryDialog(QDialog):
         if cached:
             self._reader.select(None if entry_id is None else row, entry_id=entry_id)
         else:
-            self._reader.select(row)
+            self._reader.select(None)
+            self._model.ensure_page(row)
 
     def _show_entry(self, entry):
         self._selected = entry
@@ -706,14 +755,18 @@ class TranslationMemoryDialog(QDialog):
                 elif kind == "remove":
                     self._reload_rows()
                 return
-            if (pending["count_text"] is not None and self._reader.rows is pending["rows"]
-                    and self.count_label.text() == strings.STATUS_LOADING):
-                self.count_label.setText(pending["count_text"])
             message = self._write_error_text(kind, error)
             if kind in ("add", "update"):
                 self.form_error.show_error(message)
             else:
                 self.banner.show_message(message, SEVERITY_DANGER)
+            if pending["rows"] is not None and self._reader.rows is pending["rows"] and (
+                pending.get("stale") or self._reader.rows.stale
+            ):
+                self._reload_rows()
+            elif (pending["count_text"] is not None and self._reader.rows is pending["rows"]
+                    and self.count_label.text() == strings.STATUS_LOADING):
+                self.count_label.setText(pending["count_text"])
             return
         if kind in ("add", "update"):
             if pending["form"] == self._form_snapshot():
