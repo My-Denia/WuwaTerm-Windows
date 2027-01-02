@@ -1,6 +1,7 @@
 """Structured file import/export, clipboard continuity and work-position persistence."""
 from __future__ import annotations
 
+import hashlib
 import sys
 from pathlib import Path
 
@@ -442,7 +443,22 @@ class ManuscriptIOMixin:
                     editor.verticalScrollBar().setValue(value)
 
     def _texts_tag(self) -> str:
-        return self._controller.edits.ownership.state_digest()[:16]
+        doc = self._controller.edits.ownership
+        key = (doc.revision, doc.step_id, doc.state_digest())
+        cached = getattr(self, "_texts_tag_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        digest = hashlib.sha256()
+        chunk = 65536
+        for i, side in enumerate(("source", "target")):
+            if i:
+                digest.update(b"\0")
+            length = doc.text_len(side)
+            for start in range(0, length, chunk):
+                digest.update(doc.read_slice(side, start, min(length, start + chunk)).encode("utf-8"))
+        tag = digest.hexdigest()[:16]
+        self._texts_tag_cache = (key, tag)
+        return tag
 
     @staticmethod
     def _occurrence(issue: sessions.LiveIssue) -> str:

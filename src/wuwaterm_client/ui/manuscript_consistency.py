@@ -725,14 +725,16 @@ class ConsistencyLqaMixin:
         issue = self._current_issue()
         if issue is None:
             return
-        direction = self._payload["direction"]
+        direction = self._controller.edits.meta("direction")
         source_text = (
             issue.source_span["text"]
             if issue.source_span and issue.source_span.get("text")
             else (issue.issue.get("source_excerpt") or "")
         )
         decision = sessions.decision_for(issue, self._controller.edits.decision_index())
-        option = self._selected_option(issue)
+        option = self._controller.reviews.selected_option(
+            issue, self.semantic_page.issue_alternative_button.isChecked()
+        )
         if self.semantic_page.adjust_area.isVisible() and self.semantic_page.adjust_edit.toPlainText().strip():
             target_text = self.semantic_page.adjust_edit.toPlainText().strip()
         elif decision is not None and decision.get("applied_text"):
