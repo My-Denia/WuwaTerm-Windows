@@ -228,15 +228,15 @@ class _Reader(QObject):
             self._cond.notify_all()
         return dropped
 
-    def select(self, row: int | None) -> None:
+    def select(self, entry_id: int | None) -> None:
         with self._lock:
             self.selection.set()
-            if row is None or self.stopped or self.rows is None:
+            if entry_id is None or self.stopped or self.rows is None:
                 self._pending_selection = None
                 return
             sel = Event()
             self.selection = sel
-            self._pending_selection = (self.rows, self.cancel, sel, row)
+            self._pending_selection = (self.rows, self.cancel, sel, entry_id)
             self._cond.notify_all()
 
     def submit_write(self, op_name: str, *args, **kwargs) -> int:
@@ -306,11 +306,11 @@ class _Reader(QObject):
                         continue
                     return ("page", rows, cancel, start)
                 if self._pending_selection is not None:
-                    rows, cancel, sel, row_idx = self._pending_selection
+                    rows, cancel, sel, entry_id = self._pending_selection
                     self._pending_selection = None
                     if cancel.is_set() or sel.is_set():
                         continue
-                    return ("select", rows, cancel, sel, row_idx)
+                    return ("select", rows, cancel, sel, entry_id)
                 if self._pending_prefetch is not None:
                     rows, cancel, start = self._pending_prefetch
                     self._pending_prefetch = None
@@ -437,7 +437,7 @@ class _Reader(QObject):
         except (tm.TmError, sqlite3.Error, OSError) as error:
             self._handle_read_error(rows, cancel, error)
 
-    def _do_select(self, rows: tm.ManagerRows, cancel: Event, sel: Event, row_idx: int) -> None:
+    def _do_select(self, rows: tm.ManagerRows, cancel: Event, sel: Event, entry_id: int) -> None:
         if cancel.is_set() or sel.is_set():
             return
         try:
@@ -447,7 +447,7 @@ class _Reader(QObject):
             if self._db is not None:
                 self._db.set_progress_handler(cancel.is_set, tm.ManagerRows._PROGRESS_STEPS)
             try:
-                detail = rows.detail(row_idx)
+                detail = rows.detail_by_id(entry_id)
             finally:
                 if self._db is not None:
                     self._db.set_progress_handler(None, 0)
@@ -514,7 +514,9 @@ class _MemoryTable(QAbstractTableModel):
         return super().headerData(section, orientation, role)
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
-        if not index.isValid() or role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+        if not index.isValid() or role not in (
+            Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.UserRole,
+        ):
             return None
         row = index.row()
         start = row - row % tm.ManagerRows.PAGE
@@ -532,6 +534,8 @@ class _MemoryTable(QAbstractTableModel):
         entry = page[offset]
         if entry is None or entry["id"] is None:
             return None
+        if role == Qt.ItemDataRole.UserRole:
+            return entry["id"]
         return (entry["source_text"], entry["target_text"], direction_label(entry["direction"]),
                 str(entry["use_count"]), entry["note"])[index.column()]
 
@@ -638,6 +642,7 @@ class TranslationMemoryDialog(QDialog):
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         header.setResizeContentsPrecision(0)  # Size from visible rows only.
         self.table.selectionModel().selectionChanged.connect(self._on_selection_changed)
+        self._model.dataChanged.connect(self._on_rows_changed)
         self.table.doubleClicked.connect(lambda _item: self._edit_selected())
 
         self.empty_label = QLabel(strings.TM_LIST_EMPTY, self)
@@ -879,8 +884,18 @@ class TranslationMemoryDialog(QDialog):
 
     def _on_selection_changed(self) -> None:
         self._edit_pending = False
+        self._load_selected_entry(self._selected_row())
+
+    def _on_rows_changed(self, first, last) -> None:
+        row = self._selected_row()
+        if row is not None and first.row() <= row <= last.row():
+            self._load_selected_entry(row)
+
+    def _load_selected_entry(self, row: int | None) -> None:
+        # Reading UserRole requests a missing page. Its dataChanged retries with the displayed ID.
+        entry_id = self._model.index(row, 0).data(Qt.ItemDataRole.UserRole) if row is not None else None
         self._show_entry(None)
-        self._reader.select(self._selected_row())
+        self._reader.select(entry_id)
 
     def _show_entry(self, entry):
         self._selected = entry

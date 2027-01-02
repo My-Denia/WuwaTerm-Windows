@@ -2389,3 +2389,19 @@ def test_manager_rowid_scan_stops_at_first_live_id(store):
         assert rows.step_scan(lambda: False)
         assert rows.count == 16
         assert not rows.db.in_transaction
+
+
+def test_manager_reloads_first_page_after_id_cache_eviction_and_insert(store):
+    store.import_tm_json_bytes(_bytes(_file([_entry(i) for i in range(6240)])))
+    with closing(tm.ManagerRows(store)) as rows:
+        rows.load("", None, None, lambda: False, None)
+        assert rows.page(0)[0]["id"] == 6240
+        for start in range(96, 6240, 96):
+            assert rows.page(start)[0]["id"] == 6240 - start
+        assert 0 not in rows._page_ids_cache
+        newest = store.add("latest", "latest", "en")
+        assert newest.id == 6241
+        displayed = rows.page(0)[0]
+        assert displayed["id"] == newest.id
+        assert rows.detail(0).id == displayed["id"]
+        assert not rows.db.in_transaction

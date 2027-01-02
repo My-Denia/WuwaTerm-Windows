@@ -977,9 +977,9 @@ def test_manager_refreshes_changed_preview_when_count_grows(qapp, memory, monkey
     try:
         model = dialog.table.model()
         _loaded(dialog)
-        # Path 1 pins Page 0 IDs during load so external deletion leaves a None hole,
-        # without emitting a redundant preview before Page 0.
-        assert model.rowCount() == 2 and model.index(0, 0).data() is None
+        # A changed database version refreshes Page 0 while preserving the loaded row count.
+        assert model.rowCount() == 2 and model.index(0, 0).data() == "甲"
+        assert model.index(1, 0).data() is None
         # When an existing cached page is later refreshed as count grows, dataChanged fires.
         changed = QSignalSpy(model.dataChanged)
         replacement = [{"id": 99, "source_text": "新", "target_text": "New",
@@ -3785,5 +3785,46 @@ def test_manager_clear_during_reload_and_failed_write_count(qapp, memory, monkey
         dialog._receive(dialog._reader.rows, -1, None, (1, 1, None))
         dialog._on_write_done(42, "add", None, tm.TmError("tm_duplicate_entry"))
         assert dialog.count_label.text() == strings.TM_ENTRY_COUNT.format(n=1)
+    finally:
+        dialog.close()
+
+
+def test_manager_binds_actions_to_displayed_id_after_external_insert(qapp, memory, monkeypatch):
+    memory.add("seed", "seed", "en")
+    payload = json.loads(memory.export_tm_json().data)
+    payload["entries"] = [dict(payload["entries"][0], source_text=f"source {i}") for i in range(100)]
+    memory.import_tm_json_bytes(json.dumps(payload).encode())
+    # Evict the reader's IDs while the view still displays the original page.
+    monkeypatch.setattr(tm.ManagerRows, "_MAX_PAGE_ID_CACHE", 1)
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        _loaded(dialog)
+        model = dialog.table.model()
+        _until(lambda: model.index(96, 0).data() is not None)
+        newest = memory.add("latest", "latest", "en")
+        assert model.index(0, 0).data() == "source 99"
+        dialog.table.selectRow(0)
+        _until(dialog.edit_button.isEnabled)
+        assert dialog._selected.id == newest.id - 1
+        dialog.edit_button.click()
+        assert dialog._editing == newest.id - 1
+        assert dialog.source_edit.text() == model.index(0, 0).data()
+        monkeypatch.setattr(dialog, "_ask", lambda *args: True)
+        dialog.remove_button.click()
+        _loaded(dialog)
+        assert memory.entry(newest.id - 1) is None
+        assert memory.entry(newest.id) == newest
+
+        # Refreshing a page can replace the selected row without a selectionChanged signal.
+        dialog.table.selectRow(0)
+        _until(dialog.edit_button.isEnabled)
+        dialog.edit_button.click()
+        assert dialog._editing == newest.id
+        replacement = memory.add("replacement", "replacement", "en")
+        dialog._reader.request(0)
+        _until(lambda: model.index(0, 0).data() == "replacement")
+        _until(dialog.edit_button.isEnabled)
+        assert dialog._selected.id == replacement.id
+        assert not dialog.submit_button.isEnabled()
     finally:
         dialog.close()

@@ -2484,14 +2484,17 @@ class ManagerRows:
                 return self._fetch_display_rows(db, page_ids)
             if self._mode != "keyset":
                 return []
-            if start == 0 and self._page0_ids is not None:
-                return self._fetch_display_rows(db, self._page0_ids)
             if start >= self._count:
                 return []
             version = self._cache.sync(db)
             if version != self._cursor_version:
                 self._page_cursors.clear()
+                self._page0_ids = None
+                self._page_ids_cache.clear()
                 self._cursor_version = version
+            if start == 0 and self._page0_ids is not None:
+                self._cache_page_ids(0, list(self._page0_ids))
+                return self._fetch_display_rows(db, self._page0_ids)
             rows = self._keyset_page_rows(db, start)
             page_ids = [rid for rid, _ in rows]
             self._cache_page_ids(start, page_ids)
@@ -2558,7 +2561,13 @@ class ManagerRows:
                     row_id = hit[0][0]
         if row_id is None:
             return None
-        row = db.execute("SELECT * FROM tm_entries WHERE id = ?", (row_id,)).fetchone()
+        return self.detail_by_id(row_id)
+
+    def detail_by_id(self, entry_id: int) -> TmEntry | None:
+        """Resolve the identity displayed by the view, independent of the current sort order."""
+        if self.db is None:
+            return None
+        row = self.db.execute("SELECT * FROM tm_entries WHERE id = ?", (entry_id,)).fetchone()
         return TmEntry(**row) if row else None
 
     def _cache_page_ids(self, start: int, ids: list[int]) -> None:
