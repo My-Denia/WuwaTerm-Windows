@@ -1541,15 +1541,19 @@ def test_a_recovered_draft_knows_which_line_translates_which(qapp, tmp_path, rea
         view._save_recovery_snapshot()
         view._drafts.wait()
         envelope = json.loads(path.read_text(encoding="utf-8"))
-        workfile = json.loads(envelope["workfile_json"])
+        workfile = envelope["workfile"] if "workfile" in envelope else json.loads(envelope["workfile_json"])
         assert workfile["format"] == "wuwaterm-manuscript-v8" and "translation_state" not in envelope
         assert workfile["translation_state"]["version"] == 3
         if not readable:
             workfile["translation_state"]["version"] = 0
         if legacy:
+            envelope["format"] = "wuwaterm-recovery-v1"
             envelope["translation_state"] = workfile.pop("translation_state")
             workfile["format"] = "wuwaterm-manuscript-v7"
-        envelope["workfile_json"] = json.dumps(workfile)
+            envelope.pop("workfile", None)
+            envelope["workfile_json"] = json.dumps(workfile)
+        else:
+            envelope["workfile"] = workfile
         path.write_text(json.dumps(envelope), encoding="utf-8")
         view._restore_recovery_draft(load_recovery(path))
         restored = plan(view._controller.edits.ownership)

@@ -1,8 +1,9 @@
 """Atomic local crash-recovery draft storage for the Windows desktop workbench.
 
 Saves and reloads an in-progress manuscript workfile in the v8
-JSON representation wrapped in a ``wuwaterm-recovery-v1`` envelope under
-``%APPDATA%/WuwaTerm/recovery/`` (or an injected path).
+JSON representation embedded directly in a ``wuwaterm-recovery-v2`` envelope
+under ``%APPDATA%/WuwaTerm/recovery/`` (or an injected path). Legacy
+``wuwaterm-recovery-v1`` string-escaped envelopes remain readable.
 
 Each window writes a ``draft-<id>.json`` of its own and holds
 ``<draft>.lock`` while that file is there, so a draft nobody holds was left by a
@@ -42,7 +43,8 @@ from wuwaterm_client.file_io import (
 )
 
 _LOG = logging.getLogger(__name__)
-RECOVERY_FORMAT = "wuwaterm-recovery-v1"
+RECOVERY_FORMAT_V1 = "wuwaterm-recovery-v1"
+RECOVERY_FORMAT = "wuwaterm-recovery-v2"
 RECOVERY_DIR_NAME = "recovery"
 LEGACY_DRAFT_NAME = "draft.json"
 _MAX_ENVELOPE_BYTES = manuscript.MAX_V3_BYTES * 2 + 65536
@@ -54,7 +56,7 @@ _STRING_CHUNK = 65536
 
 
 def _dump_compact(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
 def _write_json_string(handle: Any, text: str) -> None:
@@ -65,21 +67,83 @@ def _write_json_string(handle: Any, text: str) -> None:
     handle.write(b'"')
 
 
-def _write_envelope(handle: Any, envelope: Mapping[str, Any]) -> None:
-    """Write ``envelope`` as compact UTF-8 JSON (identical to ``json.dumps``) in
-    chunks, releasing the GIL between chunks."""
+def _write_raw_utf8(handle: Any, text: str) -> None:
+    for i in range(0, len(text), _STRING_CHUNK):
+        handle.write(text[i:i + _STRING_CHUNK].encode("utf-8"))
+        time.sleep(0)
+
+
+def _write_json_value(handle: Any, value: Any) -> None:
+    if isinstance(value, str):
+        if len(value) > _STRING_CHUNK:
+            _write_json_string(handle, value)
+        else:
+            handle.write(_dump_compact(value).encode("utf-8"))
+    elif isinstance(value, dict):
+        handle.write(b"{")
+        first = True
+        for key, item in value.items():
+            if not first:
+                handle.write(b",")
+            first = False
+            handle.write((_dump_compact(key) + ":").encode("utf-8"))
+            _write_json_value(handle, item)
+        handle.write(b"}")
+    else:
+        handle.write(_dump_compact(value).encode("utf-8"))
+
+
+def _write_workfile_object(
+    handle: Any,
+    written: Mapping[str, Any],
+    raw_translation_state: str | None = None,
+) -> None:
     handle.write(b"{")
     first = True
-    for key, value in envelope.items():
+    for key, value in written.items():
         if not first:
             handle.write(b",")
         first = False
         handle.write((_dump_compact(key) + ":").encode("utf-8"))
-        if key == "workfile_json" and isinstance(value, str) and len(value) > _STRING_CHUNK:
+        if key == "translation_state" and raw_translation_state is not None:
+            _write_raw_utf8(handle, raw_translation_state)
+        elif key in ("source", "target") and isinstance(value, str) and len(value) > _STRING_CHUNK:
             _write_json_string(handle, value)
+        elif key == "format_envelope" and isinstance(value, dict):
+            _write_json_value(handle, value)
+        elif key in ("semantic_texts", "semantic_history") and isinstance(value, list) and value:
+            handle.write(b"[")
+            for idx, item in enumerate(value):
+                if idx:
+                    handle.write(b",")
+                _write_json_value(handle, item)
+            handle.write(b"]")
         else:
             handle.write(_dump_compact(value).encode("utf-8"))
+    handle.write(b"}")
+
+
+def _write_recovery_envelope(
+    handle: Any,
+    header: Mapping[str, Any],
+    written: Mapping[str, Any] | None,
+    raw_payload: str | None,
+) -> int:
+    """Write a ``wuwaterm-recovery-v2`` envelope as compact UTF-8 JSON in one
+    pass, releasing the GIL between chunks. Returns the workfile byte count."""
+    handle.write(b"{")
+    for key, value in header.items():
+        handle.write((_dump_compact(key) + ":" + _dump_compact(value) + ",").encode("utf-8"))
+    handle.write(b'"workfile":')
+    start = handle.tell()
+    if written is not None:
+        _write_workfile_object(handle, written, raw_payload)
+    else:
+        assert raw_payload is not None
+        _write_raw_utf8(handle, raw_payload)
+    workfile_bytes = handle.tell() - start
     handle.write(b"}\n")
+    return workfile_bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -329,27 +393,57 @@ def save_recovery(
     payload: Mapping[str, Any],
     *,
     source_path: Path | str | None = None,
+    frozen: Any = None,
 ) -> None:
     """Atomically save the workfile, including its local unit snapshot."""
     dropped_conflicts = 0
+    trusted_state = False
+    if frozen is not None:
+        from wuwaterm_client.document.state import FileSnapshot, _FrozenSnapshot
+
+        if isinstance(frozen, FileSnapshot):
+            to_prepare: Mapping[str, Any] = {
+                **payload,
+                "alignments": None,
+                "paragraph_protection": frozen.protection_entries(),
+            }
+            raw_state: str | None = frozen.state
+            trusted_state = isinstance(frozen, _FrozenSnapshot)
+        else:
+            to_prepare = {**payload, **frozen.fields()}
+            raw_state = None
+    else:
+        to_prepare = payload
+        raw_state = None
     try:
-        workfile_json = manuscript.serialize_workfile(payload)
+        written, raw_payload, snapshots = manuscript.prepare_recovery_workfile(
+            to_prepare, raw_translation_state=raw_state, trusted_translation_state=trusted_state,
+        )
     except manuscript.WorkfileError as exc:
         if exc.code != "workfile_duplicate_choices":
             raise
-        sanitized, dropped_conflicts = manuscript.sanitize_duplicate_choices(payload)
-        workfile_json = manuscript.serialize_workfile(sanitized)
-    envelope = {
+        sanitized, dropped_conflicts = manuscript.sanitize_duplicate_choices(to_prepare)
+        written, raw_payload, snapshots = manuscript.prepare_recovery_workfile(
+            sanitized, raw_translation_state=raw_state, trusted_translation_state=trusted_state,
+        )
+    header = {
         "format": RECOVERY_FORMAT,
         "saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "source_path": None if source_path is None else str(source_path),
         "dropped_conflicting_choices": dropped_conflicts,
-        "workfile_json": workfile_json,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     with atomic_writer(path) as handle:
-        _write_envelope(handle, envelope)
-        # The envelope escapes the workfile JSON a second time.
+        while True:
+            workfile_bytes = _write_recovery_envelope(handle, header, written, raw_payload)
+            if workfile_bytes > manuscript.MAX_V3_BYTES:
+                if snapshots:
+                    snapshots.pop(0)
+                    handle.seek(0)
+                    handle.truncate(0)
+                    continue
+                raise manuscript.WorkfileError("workfile_too_large", "自动保存的稿件超过大小上限。")
+            break
         if handle.tell() > _MAX_ENVELOPE_BYTES:
             raise manuscript.WorkfileError("workfile_too_large", "自动保存的稿件超过大小上限。")
         handle.seek(0)
@@ -367,13 +461,30 @@ def load_recovery(path: Path) -> RecoveryState:
             return RecoveryState(status="corrupt", error="recovery file exceeds size cap")
         raw = path.read_bytes()
         _SEEN[path] = hashlib.sha256(raw).hexdigest()
-        data = json.loads(raw.decode("utf-8"))
-        if not isinstance(data, dict) or data.get("format") != RECOVERY_FORMAT:
+        data, has_workfile_duplicate_keys = manuscript.parse_json_envelope(raw.decode("utf-8"))
+        if not isinstance(data, dict):
             return RecoveryState(status="corrupt", error="unrecognized recovery format")
-        workfile_json = data.get("workfile_json")
-        if not isinstance(workfile_json, str):
-            return RecoveryState(status="corrupt", error="missing workfile payload")
-        payload = manuscript.parse_workfile(workfile_json)
+        fmt = data.get("format")
+        if fmt == RECOVERY_FORMAT:
+            workfile = data.get("workfile")
+            if not isinstance(workfile, dict):
+                return RecoveryState(status="corrupt", error="missing workfile payload")
+            if has_workfile_duplicate_keys:
+                return RecoveryState(status="corrupt", error="duplicate workfile keys")
+            cap = manuscript.workfile_byte_cap(workfile)
+            workfile_size = (
+                len(_dump_compact(workfile).encode("utf-8"))
+                if size > cap
+                else size
+            )
+            payload = manuscript.validate_workfile_object(workfile, workfile_size)
+        elif fmt == RECOVERY_FORMAT_V1:
+            workfile_json = data.get("workfile_json")
+            if not isinstance(workfile_json, str):
+                return RecoveryState(status="corrupt", error="missing workfile payload")
+            payload = manuscript.parse_workfile(workfile_json)
+        else:
+            return RecoveryState(status="corrupt", error="unrecognized recovery format")
         saved_at = data.get("saved_at")
         source_path = data.get("source_path")
         dropped_raw = data.get("dropped_conflicting_choices", 0)

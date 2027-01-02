@@ -351,7 +351,7 @@ def test_reopening_hidden_inspector_avoids_reset_double_sort_structure_plan_and_
     """Re-expanding the review panel after a hidden edit must diff into the retained
     findings model, skip structure.plan()/batches(), skip redundant sort(0) and
     skip hidden TM refreshes."""
-    from wuwaterm_client import structure
+    from wuwaterm_client import strings, structure
     from wuwaterm_client.api import ApiClient
     from wuwaterm_client.ui.manuscript_view import ManuscriptView
 
@@ -423,18 +423,53 @@ def test_reopening_hidden_inspector_avoids_reset_double_sort_structure_plan_and_
 
         changes = RowChanges(view.terms_page.findings.source_model)
         view.set_inspector_visible(False)
+        progress_calls: list[int] = []
+        pairs_calls: list[int] = []
+        orig_progress = view._progress
+        orig_pairs = view._controller.edits.current_pairs
+
+        def tracked_progress(*args, **kwargs):
+            progress_calls.append(1)
+            return orig_progress(*args, **kwargs)
+
+        def tracked_pairs(*args, **kwargs):
+            pairs_calls.append(1)
+            return orig_pairs(*args, **kwargs)
+
+        monkeypatch.setattr(view, "_progress", tracked_progress)
+        monkeypatch.setattr(view._controller.edits, "current_pairs", tracked_pairs)
         qapp.processEvents()
         # Edit one segment while the inspector is hidden.
         view.target_edit.textCursor().insertText("!")
         view._refresh_derived()
         qapp.processEvents()
 
+        # Hidden review panel performs zero full-document progress/pairs scans.
+        assert progress_calls == [] and pairs_calls == []
         # Model was NOT reset/cleared while hidden.
         assert changes.resets.count() == 0
         assert view.terms_page.findings.source_model.rowCount() == initial_rows
 
-        # Re-expand the inspector.
+        # Re-expand the inspector: flushes deferred progress once.
         tm_calls.clear()
+        view.set_inspector_visible(True)
+        qapp.processEvents()
+        assert len(progress_calls) == 1
+
+        # Pause -> collapse -> resume finishes: review_button must reset back to "检查"
+        # without running full-document pairs/progress scans while collapsed.
+        view._controller.reviews.semantic_state = "paused"
+        view._render_semantic_progress()
+        assert view.review_button.text() == strings.MANUSCRIPT_REVIEW_CONTINUE
+        view.set_inspector_visible(False)
+        progress_calls.clear()
+        pairs_calls.clear()
+        view._controller.reviews.semantic_state = "done"
+        view._payload["segments"] = []
+        view._session.failures.clear()
+        view._render_semantic_progress()
+        assert progress_calls == [] and pairs_calls == []
+        assert view.review_button.text() == strings.MANUSCRIPT_REVIEW
         view.set_inspector_visible(True)
         qapp.processEvents()
 

@@ -28,6 +28,7 @@ from .tm_panel import TranslationMemoryPanel
 # Core evaluation's M' gates (same-sense reuse, led astray) were met with
 # them (C2 receipt, round 1). Re-read the receipt when the Core pin moves.
 PRECEDENTS_DEFAULT_ON = True
+TRACK_TERMS, TRACK_SEMANTIC, TRACK_SEGMENTS = 0, 1, 2
 
 
 class InspectorPanelMixin:
@@ -212,6 +213,6 @@ class InspectorPanelMixin:
         self.inspector.currentChanged.connect(self._flush_deferred_inspector_refresh)
 
     def _show_requested_references(self, checked: bool) -> None:
-        if checked and self.prompt_references_panel.record is not None:
+        if checked and (self._has_prompt_references() or self.prompt_references_panel.record is not None):
             self.prompt_references_panel.set_expanded(True)
             self._open_inspector(self.reference_scroll, self.prompt_references_panel)

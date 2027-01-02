@@ -116,6 +116,19 @@ _HISTORY_CHOICE_KEYS = {"source_hash", "source_span", "choice", "candidate", "of
 _DECISION_KEYS = {"issue_id", "fingerprint", "category", "segment_index", "source_revision",
                   "target_revision", "source_span", "target_span", "decision", "applied_text", "basis"}
 _VERDICTS = {"verified_constraint", "confirmed_conflict", "needs_review", "not_evaluated"}
+_V3_TO_V8_FORMATS = frozenset((
+    WORKFILE_FORMAT_V3,
+    WORKFILE_FORMAT_V4,
+    WORKFILE_FORMAT_V5,
+    WORKFILE_FORMAT_V6,
+    WORKFILE_FORMAT_V7,
+    WORKFILE_FORMAT_V8,
+))
+_V6_TO_V8_FORMATS = frozenset((
+    WORKFILE_FORMAT_V6,
+    WORKFILE_FORMAT_V7,
+    WORKFILE_FORMAT_V8,
+))
 _FORBIDDEN_KEYS = frozenset(("__proto__", "constructor", "prototype"))
 
 _MSG_NOT_JSON = "无法读取 JSON 稿件文件。"
@@ -1226,6 +1239,57 @@ def parse_workfile(content: str) -> dict[str, Any]:
     return _parse_workfile(content, size)
 
 
+def parse_json_envelope(content: str) -> tuple[Any, bool]:
+    """Parse a recovery envelope in one pass, rejecting forbidden keys and
+    detecting duplicate keys strictly inside the ``workfile`` subtree (when
+    any top-level ``format`` pair on ``workfile`` is v6–v8, matching
+    ``_parse_json``)."""
+    # Keep object references alongside ids so GC cannot recycle an id mid-parse.
+    dup_objs: dict[int, dict[str, Any]] = {}
+    v6_plus_objs: dict[int, dict[str, Any]] = {}
+
+    def _contains_dup(node: Any) -> bool:
+        if not dup_objs:
+            return False
+        if isinstance(node, dict):
+            return dup_objs.get(id(node)) is node
+        if isinstance(node, list):
+            return any(_contains_dup(item) for item in node)
+        return False
+
+    def hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = dict(pairs)
+        if "__proto__" in obj or "constructor" in obj or "prototype" in obj:
+            raise WorkfileError("workfile_forbidden_field", "稿件文件含不支持的字段。")
+        if len(obj) != len(pairs) or (dup_objs and any(_contains_dup(v) for _, v in pairs)):
+            dup_objs[id(obj)] = obj
+        if any(k == "format" and v in _V6_TO_V8_FORMATS for k, v in pairs):
+            v6_plus_objs[id(obj)] = obj
+        return obj
+
+    value = json.loads(content, object_pairs_hook=hook, parse_float=_json_number,
+                       parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+    workfile = value.get("workfile") if isinstance(value, dict) else None
+    workfile_dup = (
+        isinstance(workfile, dict)
+        and dup_objs.get(id(workfile)) is workfile
+        and v6_plus_objs.get(id(workfile)) is workfile
+    )
+    return value, workfile_dup
+
+
+def validate_workfile_object(value: Any, size: int) -> dict[str, Any]:
+    """Validate an already-parsed JSON workfile object using its UTF-8 byte count."""
+    return _validate_workfile_value(value, size)
+
+
+def workfile_byte_cap(value: Any) -> int:
+    """UTF-8 byte cap for a parsed workfile object (44 MiB for v3–v8, 1 MiB otherwise)."""
+    if isinstance(value, dict) and value.get("format") in _V3_TO_V8_FORMATS:
+        return MAX_V3_BYTES
+    return MAX_WORKFILE_BYTES
+
+
 def _validate_workfile_value(value: Any, size: int) -> dict[str, Any]:
     """Validate a parsed or writer-built workfile value using its UTF-8 byte count."""
     if size > MAX_V3_BYTES:
@@ -1443,45 +1507,131 @@ def with_file_features(payload: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _build_v8_dict(payload: Mapping[str, Any]) -> tuple[dict[str, Any], list[Any]]:
+    payload = with_file_features(payload)
+    try:
+        records = [_order_record(r) for r in payload.get("segments") or ()]
+        entries = [_order_history_choice(c) for c in payload.get("segment_choice_history") or ()]
+    except (KeyError, TypeError) as exc:
+        raise _segment_invalid() from exc
+    progress = payload.get("progress")
+    if progress is None:
+        progress = {"current": None, "completed": []}
+    try:
+        ordered = {"current": progress["current"], "completed": list(progress["completed"])}
+    except (KeyError, TypeError) as exc:
+        raise WorkfileError("workfile_progress_invalid", _MSG_PROGRESS) from exc
+    snapshots = list(payload.get("semantic_history") or ())[-MAX_SEMANTIC_HISTORY:]
+    written = {
+        "format": WORKFILE_FORMAT_V8,
+        "source": payload["source"],
+        "target": payload["target"],
+        "direction": payload["direction"],
+        "alignments": payload["alignments"],
+        "choices": payload["choices"],
+        "history": list(payload["history"])[-MAX_HISTORY:],
+        "semantic_decisions": list(payload.get("semantic_decisions") or ()),
+        "semantic_texts": _semantic_texts_needed(payload),
+        "semantic_history": snapshots,
+        "segments": records,
+        "segment_choice_history": entries,
+        "progress": ordered,
+        "review_features": payload["review_features"],
+        "format_envelope": _order_format_envelope(payload.get("format_envelope")),
+        "paragraph_protection": _order_paragraph_protection(payload.get("paragraph_protection")),
+        "entity_profiles": _order_entity_profiles(payload.get("entity_profiles", [])),
+        "translation_state": payload.get("translation_state"),
+    }
+    return written, snapshots
+
+
+def prepare_recovery_workfile(
+    payload: Mapping[str, Any],
+    *,
+    raw_translation_state: str | None = None,
+    trusted_translation_state: bool = False,
+) -> tuple[dict[str, Any] | None, str | None, list[Any]]:
+    """Validate a v8 workfile for single-pass recovery streaming.
+
+    Returns ``(written, raw_state_or_workfile, snapshots)``. When ``written``
+    is a dict, the caller streams it directly and splices
+    ``raw_state_or_workfile`` verbatim as ``translation_state`` when provided.
+    When ``written`` is ``None``, ``raw_state_or_workfile`` is the complete
+    encoded v8 JSON string (for legacy state migration or non-JSON-native
+    normalization).
+    """
+    if not isinstance(payload, Mapping):
+        raise WorkfileError("workfile_invalid_content", "稿件内容无效。")
+    if raw_translation_state is not None:
+        if (
+            not isinstance(raw_translation_state, str)
+            or not raw_translation_state.startswith("{")
+            or not raw_translation_state.endswith("}")
+            or _LONE_SURROGATE.search(raw_translation_state) is not None
+        ):
+            raise WorkfileError("workfile_invalid_content", "稿件内容无效，无法保存。")
+        if trusted_translation_state:
+            if any(f'"{key}":' in raw_translation_state for key in _FORBIDDEN_KEYS):
+                try:
+                    parsed_state, _ = parse_json_envelope(raw_translation_state)
+                except WorkfileError:
+                    raise
+                except (ValueError, RecursionError) as exc:
+                    raise WorkfileError("workfile_invalid_content", "稿件内容无效，无法保存。") from exc
+                if not isinstance(parsed_state, dict):
+                    raise WorkfileError("workfile_invalid_content", "稿件内容无效，无法保存。")
+        else:
+            try:
+                parsed_state, _ = parse_json_envelope(raw_translation_state)
+            except WorkfileError:
+                raise
+            except (ValueError, RecursionError) as exc:
+                raise WorkfileError("workfile_invalid_content", "稿件内容无效，无法保存。") from exc
+            if not isinstance(parsed_state, dict):
+                raise WorkfileError("workfile_invalid_content", "稿件内容无效，无法保存。")
+            if parsed_state.get("version") in (1, 2):
+                fallback = {**payload, "translation_state": parsed_state}
+                return None, _encode_v8_workfile(fallback, isolate=False)[0], []
+    try:
+        written, snapshots = _build_v8_dict(payload)
+        if raw_translation_state is not None:
+            written["translation_state"] = None
+        else:
+            state = written["translation_state"]
+            if state is None or (isinstance(state, dict) and state.get("version") in (1, 2)):
+                return None, _encode_v8_workfile(payload, isolate=False)[0], []
+        try:
+            _check_json_native(written)
+            _validate_workfile_value(written, 0)
+        except WorkfileError as exc:
+            if exc.code in ("workfile_duplicate_choices", "workfile_forbidden_field"):
+                raise
+            fallback = (
+                {**payload, "translation_state": json.loads(raw_translation_state)}
+                if raw_translation_state is not None
+                else payload
+            )
+            return None, _encode_v8_workfile(fallback, isolate=False)[0], []
+        except (_NeedsReparse, TypeError):
+            fallback = (
+                {**payload, "translation_state": json.loads(raw_translation_state)}
+                if raw_translation_state is not None
+                else payload
+            )
+            return None, _encode_v8_workfile(fallback, isolate=False)[0], []
+        return written, raw_translation_state, snapshots
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
+        if isinstance(exc, WorkfileError):
+            raise
+        raise WorkfileError("workfile_invalid_content", "稿件内容无效，无法保存。") from exc
+
+
 def _encode_v8_workfile(payload: Mapping[str, Any], *, isolate: bool = True) -> tuple[str, dict[str, Any]]:
     """Emit one compact container. Only old semantic snapshots may yield to the byte limit."""
     if not isinstance(payload, Mapping):
         raise WorkfileError("workfile_invalid_content", "稿件内容无效。")
     try:
-        payload = with_file_features(payload)
-        try:
-            records = [_order_record(r) for r in payload.get("segments") or ()]
-            entries = [_order_history_choice(c) for c in payload.get("segment_choice_history") or ()]
-        except (KeyError, TypeError) as exc:
-            raise _segment_invalid() from exc
-        progress = payload.get("progress")
-        if progress is None:
-            progress = {"current": None, "completed": []}
-        try:
-            ordered = {"current": progress["current"], "completed": list(progress["completed"])}
-        except (KeyError, TypeError) as exc:
-            raise WorkfileError("workfile_progress_invalid", _MSG_PROGRESS) from exc
-        snapshots = list(payload.get("semantic_history") or ())[-MAX_SEMANTIC_HISTORY:]
-        written = {
-            "format": WORKFILE_FORMAT_V8,
-            "source": payload["source"],
-            "target": payload["target"],
-            "direction": payload["direction"],
-            "alignments": payload["alignments"],
-            "choices": payload["choices"],
-            "history": list(payload["history"])[-MAX_HISTORY:],
-            "semantic_decisions": list(payload.get("semantic_decisions") or ()),
-            "semantic_texts": _semantic_texts_needed(payload),
-            "semantic_history": snapshots,
-            "segments": records,
-            "segment_choice_history": entries,
-            "progress": ordered,
-            "review_features": payload["review_features"],
-            "format_envelope": _order_format_envelope(payload.get("format_envelope")),
-            "paragraph_protection": _order_paragraph_protection(payload.get("paragraph_protection")),
-            "entity_profiles": _order_entity_profiles(payload.get("entity_profiles", [])),
-            "translation_state": payload.get("translation_state"),
-        }
+        written, snapshots = _build_v8_dict(payload)
         while True:
             content = json.dumps(written, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
             size = len(content.encode("utf-8"))
