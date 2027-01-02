@@ -3847,7 +3847,7 @@ def test_hidden_term_rows_and_uncached_progress_stay_idle(qapp):
     assert view._progress() is None
 
 
-def test_keystrokes_and_undo_to_saved_never_call_state_digest_while_equal_length_falls_back(
+def test_keystrokes_equal_length_replace_save_and_undo_never_call_state_digest(
     qapp, tmp_path: Path, monkeypatch
 ) -> None:
     from wuwaterm_client import knowledge
@@ -3865,8 +3865,7 @@ def test_keystrokes_and_undo_to_saved_never_call_state_digest_while_equal_length
         qapp.processEvents()
         assert not view.document_dirty
 
-        # Even with a document prompt-reference record and the reference panel open,
-        # multi-segment keystrokes short-circuit on document_revision without state_digest.
+        # Document prompt-reference record tracks Rust state_rev without calling state_digest.
         view._record_prompt_references(
             knowledge.PromptReferenceRecord(
                 scope="document",
@@ -3876,7 +3875,7 @@ def test_keystrokes_and_undo_to_saved_never_call_state_digest_while_equal_length
                 references=None,
                 request_id=None,
                 document_revision=view._controller.edits.document_revision,
-                state_digest=view._controller.edits.ownership.state_digest(),
+                state_rev=view._controller.edits.ownership.state_rev,
             )
         )
         view._open_inspector(view.reference_scroll)
@@ -3906,46 +3905,9 @@ def test_keystrokes_and_undo_to_saved_never_call_state_digest_while_equal_length
         assert not view.document_dirty
         assert digest_calls == 0
 
-        # Close reference panel so equal-length checks isolate edit_store.dirty fallback behavior.
-        view.set_inspector_visible(False)
-        qapp.processEvents()
-
-        # On a drafted (unprotected) paragraph, typing 'a' then Backspace restores text
-        # but adds hand protection, so the digest fallback accurately reports dirty == True.
+        # Equal-length replacement ('J' -> 'K') + Undo + Redo + Undo: zero state_digest calls.
         t = [100_000.0]
         view._controller.edits.clock = lambda: t[0]
-        view.target_edit.set_raw_cursor_offset(len(tgt))
-        QTest.keyClick(view.target_edit, Qt.Key.Key_A)
-        qapp.processEvents()
-        assert view.document_dirty and digest_calls == 0
-        t[0] += 5000.0
-        QTest.keyClick(view.target_edit, Qt.Key.Key_Backspace)
-        qapp.processEvents()
-        assert view.document_dirty and digest_calls >= 1
-
-        # Save the now hand-edited manuscript, then type 'a' and Backspace back to the exact
-        # same text and protection state (different step_id, equal length) -> clean via fallback.
-        saved_path = tmp_path / "resaved_o1.wuwaterm.json"
-        digest_calls = 0
-        assert save_manuscript_as(view, saved_path)
-        assert not view.document_dirty
-        assert digest_calls == 1
-
-        digest_calls = 0
-        t[0] += 5000.0
-        view.target_edit.set_raw_cursor_offset(len(tgt))
-        QTest.keyClick(view.target_edit, Qt.Key.Key_A)
-        qapp.processEvents()
-        assert view.document_dirty and digest_calls == 0
-        t[0] += 5000.0
-        QTest.keyClick(view.target_edit, Qt.Key.Key_Backspace)
-        qapp.processEvents()
-        assert not view.document_dirty
-        assert digest_calls >= 1
-
-        # Equal-length replacement ('J' -> 'K') -> dirty via digest fallback.
-        digest_calls = 0
-        t[0] += 5000.0
         cursor = view.target_edit.textCursor()
         cursor.setPosition(0)
         cursor.setPosition(1, QTextCursor.MoveMode.KeepAnchor)
@@ -3953,20 +3915,46 @@ def test_keystrokes_and_undo_to_saved_never_call_state_digest_while_equal_length
         QTest.keyClick(view.target_edit, Qt.Key.Key_K)
         qapp.processEvents()
         assert view.document_dirty
-        assert digest_calls >= 1
+        QTest.keyClick(view.target_edit, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+        qapp.processEvents()
+        assert not view.document_dirty
+        QTest.keyClick(view.target_edit, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+        qapp.processEvents()
+        assert view.document_dirty
+        QTest.keyClick(view.target_edit, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+        qapp.processEvents()
+        assert not view.document_dirty
+        assert digest_calls == 0
 
-        # Save again, then continue typing: explicit save hashes once, subsequent keystrokes hash zero times.
-        digest_calls = 0
+        # Typing 'a' then manual Backspace (non-Undo) stays dirty via state_rev until Undo returns to saved rev.
+        t[0] += 5000.0
+        view.target_edit.set_raw_cursor_offset(len(tgt))
+        QTest.keyClick(view.target_edit, Qt.Key.Key_A)
+        qapp.processEvents()
+        assert view.document_dirty
+        t[0] += 5000.0
+        QTest.keyClick(view.target_edit, Qt.Key.Key_Backspace)
+        qapp.processEvents()
+        assert view.document_dirty
+        QTest.keyClick(view.target_edit, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+        QTest.keyClick(view.target_edit, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+        qapp.processEvents()
+        assert not view.document_dirty
+        assert digest_calls == 0
+
+        # Explicit save, immediate typing (breaks coalescing), and Undo back to saved point: zero state_digest calls.
+        saved_path = tmp_path / "resaved_o1.wuwaterm.json"
         assert save_manuscript_as(view, saved_path)
         assert not view.document_dirty
-        assert digest_calls == 1
-        digest_calls = 0
         view.target_edit.set_raw_cursor_offset(len(tgt))
         for _ in range(10):
             t[0] += 50.0
             QTest.keyClick(view.target_edit, Qt.Key.Key_B)
         qapp.processEvents()
         assert view.document_dirty
+        QTest.keyClick(view.target_edit, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+        qapp.processEvents()
+        assert not view.document_dirty
         assert digest_calls == 0
     finally:
         view.cancel_background_work(clear_recovery_draft=True)

@@ -34,17 +34,18 @@ class ConsistencyLqaMixin:
         return template.format(source=source_label) if template else None
 
     def retry_official_collision_check(self, source: str | None = None) -> None:
-        self.provenance.retry_collisions(source, self._payload["direction"])
+        self.provenance.retry_collisions(source, self._controller.edits.meta("direction"))
 
     def _on_official_collision_state_changed(self) -> None:
         self._refresh_my_terms(completed=True)
 
     def _collect_official_terms(self) -> clqa.OfficialTermIndex:
-        reports = list(self._payload.get("history") or ())
-        reports.append({"direction": self._payload["direction"], "report": {"findings": self._reference_findings()}})
+        edits = self._controller.edits
+        reports = list(edits.meta("history") or ())
+        reports.append({"direction": edits.meta("direction"), "report": {"findings": self._reference_findings()}})
         return clqa.collect_session_official_terms(
             reports=reports,
-            segments=self._payload.get("segments"),
+            segments=edits.meta("segments"),
             prompt_records=(
                 self._segment_prompt_refs[key] for key in self._controller.edits.ownership.query("receipts")
                 if key in self._segment_prompt_refs
@@ -82,7 +83,7 @@ class ConsistencyLqaMixin:
             feedback_text=self._consistency_feedback,
             enabled=not self._translating(),
             collisions=self.provenance.scan_collisions(
-                personal_entries, scan, official, self._payload["direction"], schedule=schedule_lookup,
+                personal_entries, scan, official, self._controller.edits.meta("direction"), schedule=schedule_lookup,
             ),
             on_retry_collision=self.retry_official_collision_check,
         )
@@ -113,7 +114,7 @@ class ConsistencyLqaMixin:
         personal_entries = tuple(self._termbase_store.raw_entries) if self._termbase_store.usable else ()
         if official is None:
             official = self._collect_official_terms()
-        direction = self._payload.get("direction")
+        direction = self._controller.edits.meta("direction")
         if direction not in ("en", "zh"):
             self._cancel_consistency_scan()
             self._apply_consistency_scan(
@@ -411,7 +412,7 @@ class ConsistencyLqaMixin:
             return None
         personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
         official = self._collect_official_terms() if refresh is None else refresh
-        direction = self._payload.get("direction")
+        direction = self._controller.edits.meta("direction")
         if direction not in ("en", "zh"):
             return None
         collision_state = self._collision_gate_state_for_request(
@@ -474,7 +475,7 @@ class ConsistencyLqaMixin:
     ) -> clqa.ConsistencyPropagationPreview | None:
         if expected_identity is not None and expected_identity != self._current_manuscript_identity():
             return None
-        direction = self._payload.get("direction")
+        direction = self._controller.edits.meta("direction")
         if entry.get("direction") != direction or direction not in ("en", "zh"):
             feedback = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_DIRECTION_MISMATCH
             self._consistency_feedback = feedback
@@ -501,7 +502,7 @@ class ConsistencyLqaMixin:
         preview = self.consistency_card.active_preview
         if preview is None or not self._input_ready() or self._translating():
             return
-        direction = self._payload.get("direction")
+        direction = self._controller.edits.meta("direction")
         if direction in ("en", "zh"):
             state = self.provenance.official_collision_state(preview.request.source, direction)
             if state == "failed":
@@ -531,7 +532,7 @@ class ConsistencyLqaMixin:
             return
         personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
         official = self._collect_official_terms()
-        direction = self._payload.get("direction")
+        direction = self._controller.edits.meta("direction")
         if direction not in ("en", "zh"):
             return
         collision_state = self._collision_gate_state_for_request(
@@ -633,7 +634,11 @@ class ConsistencyLqaMixin:
         official: clqa.OfficialTermIndex | None = None
         if self.reference_scroll.isVisibleTo(self):
             official = self._collect_official_terms()
-            self.my_terms.set_context_and_official_terms(self._payload["source"], self._payload["direction"], official)
+            edits = self._controller.edits
+            self.my_terms.set_context_and_official_terms(
+                edits.ownership, edits.meta("direction"), official,
+                text_key=(edits.ownership.journal, edits.source_revision),
+            )
             queries = [(hit.entry["source"], hit.entry["direction"]) for hit in self.my_terms.matches.matches]
             if queries:
                 self.provenance.check_terms(queries)
@@ -677,7 +682,7 @@ class ConsistencyLqaMixin:
             dialog.prefill(
                 source=source,
                 target=target,
-                direction=direction or self._payload["direction"],
+                direction=direction or self._controller.edits.meta("direction"),
                 kind=kind or "preferred_term",
                 note=note,
             )
@@ -703,7 +708,7 @@ class ConsistencyLqaMixin:
         if not self._current_report_index(index):
             return
         finding = self._report["findings"][index]
-        direction = self._payload["direction"]
+        direction = self._controller.edits.meta("direction")
         source_text = (finding.get("source_span") or {}).get("text") or ""
         target_text = self.terms_page.replacement_edit.text().strip()
         if not target_text:
@@ -775,6 +780,6 @@ class ConsistencyLqaMixin:
         self.show_termbase_dialog(
             source=source_selected,
             target=target_selected,
-            direction=self._payload["direction"],
+            direction=self._controller.edits.meta("direction"),
             kind="preferred_term",
         )

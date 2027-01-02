@@ -216,19 +216,25 @@ class MyTermsPanel(QFrame):
         self.set_context_and_official_terms(text, direction, self._official_terms)
 
     def set_context_and_official_terms(
-        self, text: str, direction: str, official_terms: clqa.OfficialTermIndex | None,
+        self, source: object, direction: str, official_terms: clqa.OfficialTermIndex | None, *, text_key: object = None,
     ) -> None:
-        self._text = text
         self._direction = direction if direction in tb.TERMBASE_DIRECTION_VALUES else "en"
         self._official_terms = official_terms
-        self.refresh()
+        is_str = isinstance(source, str)
+        self._text = source[:tb.MATCH_TEXT_LIMIT + 1] if is_str else ""
+        self.refresh(source=None if is_str else source, text_key=text_key)
 
-    def refresh(self) -> None:
-        inputs = self._text, self._direction, self._official_terms, self._store.version, self._store.error
+    def refresh(self, *, source: object = None, text_key: object = None) -> None:
+        inputs = (self._text if text_key is None else text_key, self._direction,
+                  self._official_terms, self._store.version, self._store.error)
         if inputs == self._last_inputs:
             return
         entries = self._store.raw_entries
-        self._matches = tb.match_termbase(entries, self._text, self._direction)
+        sample = "" if not entries else (
+            source.read_slice("source", 0, min(source.text_len("source"), tb.MATCH_TEXT_LIMIT + 1))
+            if source is not None else self._text
+        )
+        self._matches = tb.match_termbase(entries, sample, self._direction) if sample else tb.TermbaseMatches((), False)
         self._last_inputs = inputs
         self.count_label.setText(
             strings.TERMBASE_ENTRY_COUNT.format(n=len(entries))

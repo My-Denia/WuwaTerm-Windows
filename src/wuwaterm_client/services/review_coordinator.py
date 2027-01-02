@@ -211,7 +211,7 @@ class ReviewCoordinator:
         return not structure.native_check_available()
 
     def texts_for_reconcile(self) -> dict[str, str]:
-        texts = sessions.verified_texts(self._edits.payload.get("semantic_texts") or [])
+        texts = sessions.verified_texts(self._edits.meta("semantic_texts") or [])
         texts.update(self.known_texts)
         return texts
 

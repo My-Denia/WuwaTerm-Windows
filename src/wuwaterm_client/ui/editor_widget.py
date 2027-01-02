@@ -227,6 +227,23 @@ class LosslessEditor(QPlainTextEdit):
         self._probe_doc.clear()
         return ok
 
+    def _restore_mapped_view(self, cursor: QTextCursor, mapped, anchor: int, head: int, *, to_qt=None) -> None:
+        (start, end, _), (new_top, _, _), *rest = mapped
+        pos = (lambda x: x) if to_qt is None else to_qt
+        if rest:
+            bm = self.textCursor()
+            bm.setPosition(pos(rest[0][0]))
+            bm.setPosition(pos(rest[0][1]), QTextCursor.MoveMode.KeepAnchor)
+            self._bookmark = bm
+        if anchor == head:
+            start = end
+        elif anchor > head:
+            start, end = end, start
+        cursor.setPosition(pos(start))
+        cursor.setPosition(pos(end), QTextCursor.MoveMode.KeepAnchor)
+        self.setTextCursor(cursor)
+        scroll_to_position(self, pos(new_top))
+
     def _apply_qt_splices(self, ops: Sequence[tuple[int, int, str]]) -> None:
         """Apply sequential UTF-16 splices directly to QTextDocument and remap caret/scroll/bookmark."""
         cursor = self.textCursor()
@@ -248,20 +265,7 @@ class LosslessEditor(QPlainTextEdit):
         finally:
             if len(ops) > 1:
                 cursor.endEditBlock()
-        (start, end, _), (new_top, _, _), *rest = mapped
-        if rest:
-            bm = self.textCursor()
-            bm.setPosition(rest[0][0])
-            bm.setPosition(rest[0][1], QTextCursor.MoveMode.KeepAnchor)
-            self._bookmark = bm
-        if anchor == head:
-            start = end
-        elif anchor > head:
-            start, end = end, start
-        cursor.setPosition(start)
-        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-        self.setTextCursor(cursor)
-        scroll_to_position(self, new_top)
+        self._restore_mapped_view(cursor, mapped, anchor, head)
 
     def apply_session_utf16_splices(self, utf16_splices: Sequence[dict]) -> bool:
         """Apply sequential Rust UTF-16 splices in direct mode with 0 read_text / 0 setPlainText."""
@@ -290,19 +294,18 @@ class LosslessEditor(QPlainTextEdit):
         """Apply sequential native splices in fallback mode when all are local-safe."""
         if self._direct or not splices or self._ime_active or len(splices) > 32:
             return False
-        cur = self._raw
+        orig = cur = self._raw
+        ops: list[tuple[int, int, str]] = []
         for a, b, inserted in splices:
             if not (0 <= a <= b <= len(cur)) or not self._safe_local_splice(cur, a, b, inserted):
+                self._set_fallback_raw(orig)
                 return False
-            cur = cur[:a] + inserted + cur[b:]
-        if cur != raw:
-            return False
-        ops: list[tuple[int, int, str]] = []
-        cur = self._raw
-        for a, b, inserted in splices:
             self._set_fallback_raw(cur)
             ops.append((self.position_of_raw_offset(a), self.position_of_raw_offset(b), inserted))
             cur = cur[:a] + inserted + cur[b:]
+        if cur != raw:
+            self._set_fallback_raw(orig)
+            return False
         self._apply_qt_splices(ops)
         self._set_fallback_raw(raw)
         return True
@@ -366,17 +369,7 @@ class LosslessEditor(QPlainTextEdit):
             else:
                 self._set_fallback_raw(raw)
             if mapped:
-                (start, end, _), (new_top, _, _), *rest = mapped
-                if rest:
-                    self.bookmark = tuple(rest[0][:2])
-                if anchor == head:
-                    start = end
-                elif anchor > head:
-                    start, end = end, start
-                cursor.setPosition(self.position_of_raw_offset(start))
-                cursor.setPosition(self.position_of_raw_offset(end), QTextCursor.MoveMode.KeepAnchor)
-                self.setTextCursor(cursor)
-                self.scroll_to_raw_offset(new_top)
+                self._restore_mapped_view(cursor, mapped, anchor, head, to_qt=self.position_of_raw_offset)
         finally:
             self._setting = False
 

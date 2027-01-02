@@ -69,12 +69,35 @@ class Document:
         cached = self._source if side == "source" else self._target
         return bool(cached.strip()) if cached is not None else bool(self.stats[f"{side}_non_ws_chars"])
 
+    @property
+    def state_rev(self) -> int:
+        return self.native.state_rev()
+
+    def mark_saved(self) -> None:
+        self.native.mark_saved()
+
+    def clear_saved(self) -> None:
+        self.native.clear_saved()
+
+    def is_dirty(self) -> bool:
+        return self.native.is_dirty()
+
     def state_digest(self) -> str:
         return self.native.state_digest()
 
-    def edit_utf16(self, side: str, from_u16: int, to_u16: int, text: str, *, coalesce: bool = False) -> Document:
-        step = self.native.edit_utf16(side, from_u16, to_u16, text, coalesce=coalesce)
+    def edit_utf16(
+        self, side: str, from_u16: int, to_u16: int, text: str,
+        *, coalesce: bool = False, pasted: bool = False, inferred: bool = False,
+    ) -> Document:
+        step = self.native.edit_utf16_with_flags(
+            side, from_u16, to_u16, text, coalesce=coalesce, pasted=pasted, inferred=inferred,
+        )
         return self.advanced(step, (None, self._target) if side == "source" else (self._source, None))
+
+    def edit_batch_utf16(self, edits, *, coalesce: bool = False) -> Document:
+        touched = {side for side, *_ in edits}
+        texts = (None if "source" in touched else self._source, None if "target" in touched else self._target)
+        return self.advanced(self.native.edit_batch_utf16(edits, coalesce=coalesce), texts)
 
     @property
     def step_id(self):
@@ -196,18 +219,16 @@ class Document:
 
 def edit(doc, side, start=None, end=None, text=None, *, texts=None, coalesce=False):
     if isinstance(side, str):
-        step = doc.native.edit_text(side, start, end, text, coalesce=coalesce)
-        touched = {side}
+        step, touched = doc.native.edit_text(side, start, end, text, coalesce=coalesce), {side}
     elif not side:
         return doc
     else:
         touched = {r["side"] for r in side}
+        if texts is None:
+            texts = (None if "source" in touched else doc._source, None if "target" in touched else doc._target)
         if any(r.get(k) for r in side for k in ("hand", "transfer", "pasted", "inferred")):
-            if texts is None:
-                texts = (None if "source" in touched else doc._source, None if "target" in touched else doc._target)
             return doc.change("edit", edits=side, texts=texts)
-        edits = [(r["side"], r["start"], r["end"], r["text"]) for r in side]
-        step = doc.native.edit_batch(edits)
+        step = doc.native.edit_batch([(r["side"], r["start"], r["end"], r["text"]) for r in side])
     if texts is None:
         texts = (None if "source" in touched else doc._source, None if "target" in touched else doc._target)
     return doc.advanced(step, texts)
