@@ -1483,8 +1483,29 @@ async def test_reopening_restores_the_selected_occurrence_of_a_repeated_issue(qa
     assert selected.segment_index == 1
     position = view.work_position()
     reopened = make_view(Server(issues=two_issues), source, target)
+    assert reopened._controller.edits.ownership._source is None
+    assert reopened._texts_tag() == sessions.revision(source + "\0" + target)[:16]
+    assert reopened._controller.edits.ownership._source is None
     reopened.restore_work_position(position)
     await review(reopened)
     restored = reopened.semantic_page.semantic_list.current_row_id()
     assert restored is not None and restored.segment_index == 1
     assert restored.target_span == selected.target_span
+
+
+async def test_promote_from_semantic_issue_uses_selected_or_alternative_option(qapp, monkeypatch) -> None:
+    def issue_with_alternative(source, target):
+        return [issue(source, target, source_quote="第三天", target_quote="second day",
+                      replace="second day", replacement="third day", alternative="day three")]
+
+    view = await reviewed(Server(issues=issue_with_alternative), SOURCE, TARGET)
+    view.semantic_page.semantic_list.setCurrentRow(0)
+    captured: list[dict] = []
+    monkeypatch.setattr(view, "show_termbase_dialog", lambda **kwargs: captured.append(kwargs))
+
+    view._promote_from_semantic_issue()
+    assert captured[-1]["source"] == "第三天" and captured[-1]["target"] == "third day"
+
+    view.semantic_page.issue_alternative_button.setChecked(True)
+    view._promote_from_semantic_issue()
+    assert captured[-1]["source"] == "第三天" and captured[-1]["target"] == "day three"

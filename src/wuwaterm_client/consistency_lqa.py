@@ -144,9 +144,13 @@ class ConsistencyDraftSnapshot:
 
     def inputs(self):
         # Native manuscript strings already contain only Unicode scalars.
-        source, target = self.document.source, self.document.target
+        doc = self.document
         return {**json.loads(self.rules[0]), "segments": [
-            {"source": source[a:b].replace("\0", ""), "target": target[x:y].replace("\0", ""), "protected": protected}
+            {
+                "source": doc.read_slice("source", a, b).replace("\0", ""),
+                "target": doc.read_slice("target", x, y).replace("\0", ""),
+                "protected": protected,
+            }
             for _, (a, b), (x, y), protected in self.review
         ]}
 
@@ -207,12 +211,12 @@ class ConsistencyPropagationPreview:
         """Resolve an excerpt only for a displayed row or an explicit jump."""
         draft = self.snapshot
         _, (s, e), (t, u), _ = draft.review[draft.positions[patch.segment_index]]
-        source = draft.document.source[s:e]
+        source = draft.document.read_slice("source", s, e)
         span = _locate_doc_span(s, source, self.request.source)
         return (
             span,
             _context_excerpt(source, span.start - s, span.end - s) if span else "",
-            _context_excerpt(draft.document.target[t:u], patch.doc_span.start - t, patch.doc_span.end - t),
+            _context_excerpt(draft.document.read_slice("target", t, u), patch.doc_span.start - t, patch.doc_span.end - t),
         )
 
     def checked_patches(
@@ -557,14 +561,14 @@ def scan_consistency_lqa(
             seg_ids: set[int] = set()
             for pos, a, b, x, y in info["positions"]:
                 index, (s, e), (t, u), _ = review[pos]
-                source = doc.source[s:e]
+                source = doc.read_slice("source", s, e)
                 seg_ids.add(index)
                 if first is None or (pos, a) < first[:2]:
                     first = (pos, a, clean_control_text(source)[a:b])
                 occs.append(Occurrence(
                     segment_index=index,
                     source_span=_observed_span(s, source, a, b),
-                    target_span=_observed_span(t, doc.target[t:u], x, y),
+                    target_span=_observed_span(t, doc.read_slice("target", t, u), x, y),
                 ))
             issue_segs.update(seg_ids)
             variants.append(RenderingVariant(
@@ -593,8 +597,8 @@ def scan_consistency_lqa(
             seg_ids.append(index)
             drift_segs.append(Occurrence(
                 segment_index=index,
-                source_span=_locate_doc_span(s, doc.source[s:e], rule.source),
-                target_span=DocSpan(t, u, doc.target[t:u]),
+                source_span=_locate_doc_span(s, doc.read_slice("source", s, e), rule.source),
+                target_span=DocSpan(t, u, doc.read_slice("target", t, u)),
             ))
         if drift_segs:
             glossary_drifts.append(PersonalDriftIssue(
@@ -690,8 +694,8 @@ def plan_consistency_propagation(
         old = item["expected_slice"]
         # Native positions refer to this immutable snapshot. Never authorize
         # a cleaned-up paste at offsets in the original document.
-        if (doc.source.find("\0", s, e) >= 0 or doc.target.find("\0", t, u) >= 0
-                or not t <= start < end <= u or doc.target[start:end] != old):
+        if ("\0" in doc.read_slice("source", s, e) or "\0" in doc.read_slice("target", t, u)
+                or not t <= start < end <= u or doc.read_slice("target", start, end) != old):
             skipped.append(ConsistencySkippedSegment(index, "stale_selection"))
             continue
         patches.append(ConsistencySegmentPatch(index, DocSpan(start, end, old), item["replacement"]))
@@ -815,10 +819,10 @@ def apply_consistency_patches_to_draft(
     """One checked native transaction. A changed or overlapping range cancels it all."""
     ordered = sorted(patches, key=lambda p: p.doc_span.start, reverse=True)
     operations, edits = [], []
-    prev = len(document.target)
+    prev = document.text_len("target")
     for patch in ordered:
         start, end = patch.doc_span.start, patch.doc_span.end
-        if not 0 <= start <= end <= prev or document.target[start:end] != patch.doc_span.text:
+        if not 0 <= start <= end <= prev or document.read_slice("target", start, end) != patch.doc_span.text:
             return ConsistencyAppliedDraft(document, [], 0, ())
         operations.append({"side": "target", "start": start, "end": end, "text": patch.replacement})
         edits.append(("target", start, end, len(patch.replacement)))

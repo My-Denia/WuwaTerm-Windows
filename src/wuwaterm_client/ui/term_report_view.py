@@ -5,7 +5,9 @@ from PySide6.QtCore import QSignalBlocker
 
 from .. import segment_records as sr
 from .. import strings
+from ..document_edits import REASON_FAILED, REASON_FULL, CommandOutcome
 from . import review_states
+from .icons import icon
 from .review_models import ReviewRow
 
 # The term-view status filters: the key a filter stores, in the order the combo
@@ -45,7 +47,7 @@ class TermReportMixin:
         self._review_position = self._finding_position()
         self._terms = None
         self._term_summary = None
-        self._term_rows_dirty = not force and not self.terms_page.isVisibleTo(self) and bool(self._payload.get("segments"))
+        self._term_rows_dirty = not force and not self.terms_page.isVisibleTo(self) and bool(self._controller.edits.meta("segments"))
         if not self._term_rows_dirty:
             self._clear_term_lists()
 
@@ -66,7 +68,7 @@ class TermReportMixin:
         self._update_controls()
 
     def _can_restore_segment_terms(self) -> bool:
-        return bool(self._payload.get("segments")) and self._review_state in (
+        return bool(self._controller.edits.meta("segments")) and self._review_state in (
             "none", "history", "stale", "saved", "current",
         )
 
@@ -92,7 +94,7 @@ class TermReportMixin:
 
     def _show_segment_term_report(self, *, details: bool = False) -> bool:
         edits, reviews = self._controller.edits, self._controller.reviews
-        if not self._payload.get("segments") or edits.records(reviews.term_basis) is None:
+        if not edits.meta("segments") or edits.records(reviews.term_basis) is None:
             return False
         state = "saved" if reviews.term_basis is None else "current"
         payload, pairs = edits.review_payload(), edits.current_pairs()
@@ -226,3 +228,260 @@ class TermReportMixin:
         self.terms_page.terms_note.setToolTip(header)
         self.terms_page.terms_note.setText("\n".join(line[:77] + "…" if len(line) > 78 else line
                                           for line in header.splitlines()[:4]))
+
+    def _flush_terms(self) -> None:
+        if not self.terms_page.isVisibleTo(self):
+            return
+        self._restore_segment_terms()
+        if self._term_rows_dirty:
+            self._clear_term_rows(force=True) if self._terms is None else self._show_term_rows(quiet=True)
+        self._refresh_consistency_lqa(defer=True)
+
+    def current_finding_index(self) -> int:
+        return self.terms_page.findings.current_source_row()
+
+    def select_finding_index(self, index: int) -> bool:
+        proxy_row = self.terms_page.findings.proxy_row_for_source(index) if index >= 0 else -1
+        self.terms_page.findings.setCurrentRow(proxy_row)
+        return proxy_row >= 0
+
+    def is_finding_visible(self, index: int) -> bool:
+        return self._current_report_index(index) and self.terms_page.findings.proxy_row_for_source(index) >= 0
+
+    def _current_report_index(self, index: int) -> bool:
+        return bool(self._terms and not self._term_rows_dirty and 0 <= index < len(self._terms.places))
+
+    def _effective_term_view(self) -> str:
+        return self._term_view_override or ("grouped" if self._controller.edits.long_now() else "order")
+
+    def _render_finding(self, index: int, *, locate: bool = False) -> None:
+        finding = self._report["findings"][index] if self._current_report_index(index) else None
+        self._show_position()
+        self._show_distribution(index)
+        self._render_inspector_hint()
+        reliable = finding is not None and self.target_edit.matches_span(self._terms.places[index]["target_span"])
+        self.terms_page.render_finding(
+            self._terms, index, self._controller.edits.meta("segments"), self.report_label.text(),
+            verified=self._term_basis is not None, reliable=reliable,
+        )
+        if finding is None:
+            self._update_replacement()
+            return
+        self._update_term_actions()
+        self._offer_replacement(finding)
+        if not locate:
+            return
+        with self.scroll_sync.suspended():
+            source_ok = self.source_edit.select_raw_span(finding.get("source_span"))
+            target_ok = self.target_edit.select_raw_span(finding.get("target_span"))
+            passage = self._terms.places[index]["passage"]
+            if source_ok and not target_ok and passage:
+                self.target_edit.set_raw_cursor_offset(passage[0])
+        if self._inspector_layout_pending:
+            self._recenter_editors_after_layout = True
+        self.status_label.setText(strings.MANUSCRIPT_LOCATED if source_ok and target_ok
+                                  else strings.MANUSCRIPT_TERM_PAIRED_NOTE if source_ok and passage
+                                  else strings.MANUSCRIPT_PARTIAL_LOCATION)
+
+    def _current_place(self):
+        index = self.current_finding_index()
+        return self._terms.places[index] if self._current_report_index(index) else None
+
+    def _update_term_actions(self) -> None:
+        place = self._current_place() if self._term_basis is not None else None
+        current = self._current_ambiguous()
+        self.terms_page.set_busy(
+            self._translating(), self.composing,
+            can_choose=place is not None and place["ref"] is not None,
+            can_remove=place is not None and place["choice"] is not None,
+            can_resolve=current is not None and self._ambiguous_choosable(current[1]),
+        )
+
+    def _apply_parts_edit(self, outcome: CommandOutcome, message: str) -> None:
+        if outcome.reason == REASON_FAILED:
+            self.status_label.setText(strings.MANUSCRIPT_TERM_CHOICE_FAILED)
+        elif self._commit(outcome, editors=False):
+            self.status_label.setText(message)
+            self._refresh_derived(parts_changed=True)
+
+    def _choose_term(self) -> None:
+        place = self._current_place()
+        if not self._input_ready() or self._term_basis is None or not place or (ref := place["ref"]) is None:
+            return
+        candidate_id = self.terms_page.choice_combo.currentData()
+        choice = sr.OFFICIAL_PAIR if candidate_id else sr.NOT_A_TERM
+        self._apply_parts_edit(self._controller.edits.choose_term(*ref, choice, candidate_id or None),
+                               strings.MANUSCRIPT_TERM_CHOICE_RECORDED)
+
+    def _unchoose_term(self) -> None:
+        if self._input_ready() and (place := self._current_place()) and place["choice"] and (ref := place["ref"]) is not None:
+            self._apply_parts_edit(self._controller.edits.unchoose_term(*ref), strings.MANUSCRIPT_TERM_CHOICE_REMOVED)
+
+    def _ambiguous_choice(self, finding: dict, ref: tuple[int, int, int] | None) -> dict | None:
+        if ref is not None:
+            segments = self._controller.edits.meta("segments") or ()
+            if ref[0] >= len(segments):
+                return None
+            return next((c for c in segments[ref[0]]["choices"]
+                         if (c["source_span"]["start"], c["source_span"]["end"]) == ref[1:]), None)
+        return self._controller.edits.document_choice_at(finding)
+
+    def _ambiguous_row_text(self, finding: dict, ref: tuple[int, int, int] | None) -> str:
+        span = finding["source_span"]
+        text = (strings.MANUSCRIPT_AMBIGUOUS_ITEM.format(text=span["text"], number=ref[0] + 1) if ref is not None
+                else strings.MANUSCRIPT_AMBIGUOUS_ITEM_DOCUMENT.format(
+                    text=span["text"], start=span["start"] + 1, end=span["end"]))
+        if (choice := self._ambiguous_choice(finding, ref)) is not None:
+            staged = (strings.MANUSCRIPT_FINDING_CHOSEN if ref is not None and choice["confirmed"]
+                      else strings.MANUSCRIPT_FINDING_RECONFIRM if ref is not None
+                      else strings.MANUSCRIPT_AMBIGUOUS_STAGED)
+            text += f"\n{self.terms_page.describe_choice(choice)} · {staged}"
+        return text
+
+    def _render_ambiguous(self) -> None:
+        items = self._terms.ambiguous if self._terms is not None else ()
+        count, page = len(items), self.terms_page
+        expanded = page.ambiguous_toggle.isChecked()
+        page.ambiguous_toggle.setText((strings.MANUSCRIPT_AMBIGUOUS_HIDE if expanded
+                                       else strings.MANUSCRIPT_AMBIGUOUS_SHOW).format(count=count))
+        page.ambiguous_toggle.setIcon(icon("chevron-down" if expanded else "chevron-right"))
+        page.ambiguous_toggle.setVisible(bool(count))
+        listing = page.ambiguous_list
+        row = listing.currentRow()
+        if count or listing.count():
+            with QSignalBlocker(listing):
+                listing.set_rows([ReviewRow(text=self._ambiguous_row_text(finding, ref), state=review_states.UNEVALUATED,
+                                            state_label=strings.MANUSCRIPT_VERDICT_NOT_EVALUATED)
+                                  for finding, ref in items])
+                listing.setCurrentRow(row if 0 <= row < count else (0 if count else -1))
+        page.ambiguous_area.setVisible(bool(count) and expanded)
+        self._render_ambiguous_actions()
+
+    def _current_ambiguous(self) -> tuple[dict, tuple[int, int, int] | None] | None:
+        row = self.terms_page.ambiguous_list.currentRow()
+        return self._terms.ambiguous[row] if self._terms and 0 <= row < len(self._terms.ambiguous) else None
+
+    def _ambiguous_choosable(self, ref: tuple[int, int, int] | None) -> bool:
+        if self.composing or self._translating():
+            return False
+        if ref is not None:
+            return self._term_basis is not None
+        latest = self._controller.edits.latest_trusted()
+        return latest is not None and not latest["report"]["truncated"]
+
+    def _render_ambiguous_actions(self) -> None:
+        current, page = self._current_ambiguous(), self.terms_page
+        page.ambiguous_actions.setVisible(current is not None)
+        if current is None:
+            page.ambiguous_combo.clear()
+            page.ambiguous_state.clear()
+            page.ambiguous_state.hide()
+            return
+        finding, ref = current
+        choice = self._ambiguous_choice(finding, ref)
+        page.fill_candidates(page.ambiguous_combo, finding["candidates"], choice)
+        self._update_term_actions()
+        free = self._ambiguous_choosable(ref)
+        state = (strings.MANUSCRIPT_TERM_CHOICE_WAIT if not free and (ref is None or self._term_basis is None)
+                 else strings.MANUSCRIPT_AMBIGUOUS_NONE if choice is None
+                 else strings.MANUSCRIPT_TERM_CHOICE_CHOSEN.format(choice=page.describe_choice(choice)))
+        page.ambiguous_state.setText(state)
+        page.ambiguous_state.show()
+
+    def _adopt_ambiguous(self) -> None:
+        if (current := self._current_ambiguous()) is None:
+            return
+        wanted = self.terms_page.ambiguous_combo.currentData()
+        if (candidate := next((c for c in current[0]["candidates"] if c["candidate_id"] == wanted), None)) is not None:
+            self._choose_ambiguous(candidate)
+
+    def _select_ambiguous(self, _row: int) -> None:
+        self._render_ambiguous_actions()
+        if (current := self._current_ambiguous()) is None:
+            return
+        with self.scroll_sync.suspended():
+            located = self.source_edit.select_raw_span(current[0]["source_span"])
+        self.target_edit.setExtraSelections([])
+        self.status_label.setText(strings.MANUSCRIPT_LOCATED if located else strings.MANUSCRIPT_PARTIAL_LOCATION)
+
+    def _choose_ambiguous(self, candidate: dict | None) -> None:
+        current = self._current_ambiguous()
+        if current is None or not self._input_ready() or not self._ambiguous_choosable(current[1]):
+            return
+        finding, ref = current
+        message = (strings.MANUSCRIPT_AMBIGUOUS_ADOPTED.format(zh=candidate["zh"], en=candidate["en"])
+                   if candidate is not None else strings.MANUSCRIPT_AMBIGUOUS_IGNORED.format(text=finding["source_span"]["text"]))
+        row = self.terms_page.ambiguous_list.currentRow()
+        if ref is not None:
+            choice = sr.OFFICIAL_PAIR if candidate is not None else sr.NOT_A_TERM
+            self._apply_parts_edit(self._controller.edits.choose_term(
+                *ref, choice, candidate["candidate_id"] if candidate is not None else None), message)
+        else:
+            latest = self._controller.edits.latest_trusted()
+            outcome = self._controller.edits.choose_document(finding, candidate)
+            if outcome.reason == REASON_FULL:
+                self.status_label.setText(strings.MANUSCRIPT_TERM_CHOICE_FAILED)
+                return
+            if not outcome.committed or latest is None:
+                return
+            self._commit(outcome, editors=False)
+            self._show_term_report(latest["report"])
+            self.status_label.setText(message)
+        if 0 <= row < self.terms_page.ambiguous_list.count():
+            self.terms_page.ambiguous_list.setCurrentRow(row)
+
+    def _update_replacement(self) -> None:
+        place = self._current_place()
+        span = place and place["target_span"]
+        value = self.terms_page.replacement_edit.text()
+        self.terms_page.replace_button.setEnabled(bool(
+            value and span and value != span.get("text") and not self.composing and self.target_edit.matches_span(span)
+        ))
+
+    def _preview_term_choice(self, option: int) -> None:
+        index = self.current_finding_index()
+        if (self.terms_page.replacement_area.isHidden() or self.terms_page.replacement_edit.isModified()
+                or not self._current_report_index(index)):
+            return
+        finding = self._report["findings"][index]
+        if not self.target_edit.matches_span(finding.get("target_span")):
+            return
+        chosen = self.terms_page.choice_combo.itemData(option)
+        direction = self._controller.edits.meta("direction")
+        offer = next((c[direction] for c in finding["candidates"] if c["candidate_id"] == chosen), "")
+        self.terms_page.replacement_edit.setText(offer)
+
+    def _offer_replacement(self, finding: dict) -> None:
+        candidates = finding["candidates"]
+        offer = candidates[0][self._controller.edits.meta("direction")] if len(candidates) == 1 else ""
+        owner = (self.terms_page.findings.current_row_id(), finding["source_span"]["text"], offer)
+        if owner != self._replacement_owner:
+            self._replacement_owner = owner
+            with QSignalBlocker(self.terms_page.replacement_edit):
+                self.terms_page.replacement_edit.setText(offer)
+        self._update_replacement()
+
+    def _reveal_finding(self, index: int) -> None:
+        if not self.is_finding_visible(index):
+            self.terms_page.term_filter_combo.setCurrentIndex(max(0, self.terms_page.term_filter_combo.findData("all")))
+        if self.current_finding_index() == index or not self.select_finding_index(index):
+            self._render_finding(index, locate=True)
+
+    def _replace_one(self) -> None:
+        if not self._input_ready() or not (place := self._current_place()):
+            return
+        span = place["target_span"]
+        if not span or not self.target_edit.select_raw_span(span):
+            self.status_label.setText(strings.MANUSCRIPT_PARTIAL_LOCATION)
+            return
+        replacement = self.terms_page.replacement_edit.text()
+        if not replacement or replacement == span["text"]:
+            return
+        raw = self._payload["target"]
+        changed = raw[:span["start"]] + replacement + raw[span["end"]:]
+        if not self.target_edit.can_display(changed, splice=(span["start"], span["end"], replacement)):
+            self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED)
+            return
+        self._replacement_owner = None
+        self._apply_edit({"target": changed}, edits=[("target", span["start"], span["end"], len(replacement))])
+        self.status_label.setText(strings.MANUSCRIPT_REPLACED)

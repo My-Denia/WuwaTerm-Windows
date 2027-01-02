@@ -588,3 +588,17 @@ def test_merge_prompt_references_and_stale_detection() -> None:
     assert record.is_stale(source_text="今汐。", target_text="Jinhsi", document_revision=3)
     assert record.is_stale(source_text="今汐", target_text="Jinhsi!", document_revision=3)
     assert record.is_stale(source_text="今汐", target_text="Jinhsi", document_revision=4)
+
+    digest_record = knowledge.PromptReferenceRecord(
+        scope="document",
+        segment_index=None,
+        entry_kind="translation",
+        translation_kind="llm",
+        references=merged,
+        request_id="req-2",
+        document_revision=3,
+        state_digest="digest-a",
+    )
+    assert not digest_record.is_stale(state_digest="digest-a", document_revision=3)
+    assert digest_record.is_stale(state_digest="digest-b", document_revision=3)
+    assert digest_record.is_stale(state_digest="digest-a", document_revision=4)

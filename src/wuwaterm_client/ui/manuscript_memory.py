@@ -109,6 +109,11 @@ class MemoryReferencesMixin:
             return
         if chosen.scope == "segment" and active is not None:
             stale = chosen.is_stale(source_text=active.source, target_text=active.target)
+        elif chosen.state_digest is not None:
+            stale = chosen.is_stale(
+                state_digest=self._controller.edits.ownership.state_digest(),
+                document_revision=None if single else self._controller.edits.document_revision,
+            )
         else:
             stale = chosen.is_stale(
                 source_text=self._payload["source"],
@@ -144,10 +149,11 @@ class MemoryReferencesMixin:
         pair, prev_raw, next_raw = triple
         prev_text, prev_unhashable = tm.memory_neighbour(prev_raw)
         next_text, next_unhashable = tm.memory_neighbour(next_raw)
+        doc = self._controller.edits.ownership
         return ActiveSegment(
-            source=self._payload["source"][pair.source.core_start:pair.source.core_end],
-            target=self._payload["target"][pair.target.core_start:pair.target.core_end],
-            direction=self._payload["direction"], occurrence=pair, confirmable=pair.status == STATUS_READY,
+            source=doc.read_slice("source", pair.source.core_start, pair.source.core_end),
+            target=doc.read_slice("target", pair.target.core_start, pair.target.core_end),
+            direction=self._controller.edits.meta("direction"), occurrence=pair, confirmable=pair.status == STATUS_READY,
             prev_source=prev_text, prev_unhashable=prev_unhashable,
             next_source=next_text, next_unhashable=next_unhashable,
             terms_db_revision=self.provenance.terms_db_revision(), game_version=self.provenance.game_version(),

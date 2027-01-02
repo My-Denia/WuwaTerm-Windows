@@ -13,6 +13,7 @@ from .. import segment_records as sr
 from .. import semantic
 from .. import semantic_session as sessions
 from ..document_edits import (
+    PART_KEYS,
     REASON_FAILED,
     REASON_FULL,
     REASON_NOT_APPLICABLE,
@@ -22,6 +23,7 @@ from ..document_edits import (
     CommandOutcome,
     EditOutcome,
     HistoryOutcome,
+    _clone,
     compute_minimal_splice,
     copy_payload,
     draft_of,
@@ -47,6 +49,14 @@ from ..segmentation import (
 from .ownership import Document, realign
 from .ownership import edit as edit_ownership
 from .state import decode
+
+
+_TEXT_KEYS = frozenset(("source", "target"))
+
+
+def _meta_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Deep-copy only non-text metadata so save baselines never pin full texts."""
+    return {k: v if k in PART_KEYS else _clone(v) for k, v in payload.items() if k not in _TEXT_KEYS}
 
 
 @dataclass(frozen=True)
@@ -172,6 +182,17 @@ class DocumentEditStore:
         """Read a non-text payload field without materializing lazy text sides."""
         return self._payload.get(key, default)
 
+    def release_cached_text(self) -> None:
+        """Drop Python full-text mirrors once Qt and Rust hold the document."""
+        for side in _TEXT_KEYS:
+            object.__setattr__(self.ownership, f"_{side}", None)
+            self._payload[side] = None
+            self._stale_sides.add(side)
+
+    def clear_saved(self) -> None:
+        self.saved_baseline: tuple[str, dict[str, Any]] | None = None
+        self._saved_revision = None
+
     def open_document(self, value: dict[str, Any], read: Document | None = None) -> bool:
         """Open files and drafts alike. Report unreadable links without losing either text."""
         payload = dict(value)
@@ -189,7 +210,7 @@ class DocumentEditStore:
         payload.pop("paragraph_protection", None)
         self.payload = _draft(payload)
         self.clear_history()
-        self.saved_payload = None
+        self.clear_saved()
         self._opened_parts = None
         self.trusted_snapshots.clear()
         self._service_start = 0
@@ -197,7 +218,7 @@ class DocumentEditStore:
         self._memory = self._review = None
         self._basis = None
         self._screening = None
-        if self.payload["segments"]:
+        if self._payload["segments"]:
             self.records(None, reopening=True)
         self.changed()
         return saved and read is None
@@ -210,9 +231,9 @@ class DocumentEditStore:
     def mark_saved(self, original: sr.Parts | None = None, cursor: int | None = None) -> None:
         # The current review partition can invalidate an imported result.
         # Keep the immutable file records for an unedited save only.
-        self._opened_parts = original if original and original != sr.parts_of(self.payload) else None
+        self._opened_parts = original if original and original != sr.parts_of(self._payload) else None
         self._opened_cursor = cursor
-        self.saved_payload = copy_payload(self.payload)
+        self.saved_baseline = (self.ownership.state_digest(), _meta_snapshot(self._payload))
         self._saved_revision = self.ownership.revision
         self.changed(revise=False)
 
@@ -225,23 +246,24 @@ class DocumentEditStore:
 
     @property
     def dirty(self) -> bool:
-        saved = self.saved_payload
-        if saved is None or self.ownership.revision is not self._saved_revision:
+        saved = self.saved_baseline
+        if saved is None:
             return True
-        if self._stale_sides:
-            for side in tuple(self._stale_sides):
-                text = saved[side]
-                object.__setattr__(self.ownership, f"_{side}", text)
-                self._payload[side] = text
-            self._stale_sides.clear()
+        saved_digest, saved_meta = saved
+        if self.ownership.revision is not self._saved_revision and self.ownership.state_digest() != saved_digest:
+            return True
         payload = self._payload
-        return len(payload) != len(saved) or any(payload.get(k) is not v and payload.get(k) != v for k, v in saved.items())
+        return (
+            sum(1 for k in payload if k not in _TEXT_KEYS) != len(saved_meta)
+            or any(payload.get(k) is not v and payload.get(k) != v for k, v in saved_meta.items())
+        )
 
     def replace_side(self, side: str, text: str) -> EditOutcome:
         """File and clipboard replacements use the same transaction as typing, never join it."""
-        if text == self.payload[side]:
+        current_len = self.ownership.text_len(side)
+        if current_len == len(text) and text == self.payload[side]:
             return EditOutcome()
-        return self.edit_text(side, text, edit=(0, len(self.payload[side]), len(text)), pasted=True)
+        return self.edit_text(side, text, edit=(0, current_len, len(text)), pasted=True)
 
     def record_alignment(self, shown: Document, action="align", source=None, target=None):
         """Commit the decision against the exact snapshot the author inspected."""
@@ -276,7 +298,7 @@ class DocumentEditStore:
     # -- snapshots & normalization ------------------------------------------
 
     def decisions(self) -> list[dict[str, Any]]:
-        return self.payload.get("semantic_decisions", [])
+        return self._payload.get("semantic_decisions", [])
 
     def decision_index(self) -> sessions.DecisionIndex:
         decisions = self.decisions()
@@ -306,8 +328,8 @@ class DocumentEditStore:
         if prev.status != STATUS_READY:
             return None
         return semantic.context_before(
-            self.ownership.source[prev.source.core_start:prev.source.core_end],
-            self.ownership.target[prev.target.core_start:prev.target.core_end],
+            self.ownership.read_slice("source", prev.source.core_start, prev.source.core_end),
+            self.ownership.read_slice("target", prev.target.core_start, prev.target.core_end),
         )
 
     def cached_pairs(self):
@@ -336,11 +358,11 @@ class DocumentEditStore:
                                doc.source, doc.target)
 
     def dispatch_keys(self):
-        return self.ownership.info["id"], self.ownership.revision, self.payload["direction"], self.current_pairs().keys()
+        return self.ownership.info["id"], self.ownership.revision, self._payload["direction"], self.current_pairs().keys()
 
     def locations(self, sent):
         document, identity, direction, keys = sent
-        if document != self.ownership.info["id"] or direction != self.payload["direction"]:
+        if document != self.ownership.info["id"] or direction != self._payload["direction"]:
             return {}
         if identity is self.ownership.revision:
             return {i: i for i in keys}
@@ -352,26 +374,26 @@ class DocumentEditStore:
 
     def records(self, term_basis, *, reopening=False):
         long = self.long_now()
-        if not long and not self.payload["segments"]:
+        if not long and not self._payload["segments"]:
             return None
         self._basis = term_basis
-        if reopening or not long or not self.payload["segments"]:
+        if reopening or not long or not self._payload["segments"]:
             self._set_parts(sr.rebuild(self.payload, self.current_pairs() if long else [], term_basis,
                                        check_limits=False, version=self.pairs_version, reopening=reopening))
-        return self.payload["segments"] if long else None
+        return self._payload["segments"] if long else None
 
     def restore_progress(self, term_basis: dict[str, Any] | None) -> int | None:
-        parts = sr.parts_of(self.payload)
+        parts = sr.parts_of(self._payload)
         if not parts.segments:
             return None
         self.records(term_basis)
-        current = sr.parts_of(self.payload).progress["current"]
+        current = sr.parts_of(self._payload).progress["current"]
         # A reading position alone is not a session of checks. Discard
         # only empty placeholders, after mapping the sparse file position.
         if not parts.history and not parts.progress["completed"] and all(
             r["status"] == "pending" and not r["choices"] and not r.get("features") for r in parts.segments
         ):
-            self._set_parts(sr.without_records(self.payload))
+            self._set_parts(sr.without_records(self._payload))
         return current
 
     def reset_session_tracking(self) -> None:
@@ -479,7 +501,7 @@ class DocumentEditStore:
         pair = MemoryPair(focus["index"], status, False, Region(a, b, a, b), Region(x, y, x, y), doc.revision, row)
 
         def neighbour(span):
-            return doc.source[slice(*span)] if span else None
+            return doc.read_slice("source", *span) if span else None
 
         return pair, neighbour(focus["prev"]), neighbour(focus["next"])
 
@@ -516,6 +538,11 @@ class DocumentEditStore:
     ) -> EditOutcome:
         # Commands describe the change, never a second copy of the workfile.
         # An in-flight translation needs one undo checkpoint for the whole run.
+        if landing is not None and landing.session is self.ownership.session and self._stale_sides:
+            for side in tuple(self._stale_sides):
+                cached = getattr(self.ownership, f"_{side}")
+                self._payload[side] = cached if cached is not None else getattr(landing, side)
+                self._stale_sides.discard(side)
         before = self.payload
         if isinstance(value, sr.Parts):
             merged = sr.with_parts(before, value)
@@ -646,6 +673,7 @@ class DocumentEditStore:
                 self._record(landing)
             self._typing = (side, now, start + new_length) if typing_edit else None
             if texts is None:
+                self._payload[side] = None
                 self._stale_sides.add(side)
             else:
                 self._payload[side] = texts[0] if side == "source" else texts[1]
@@ -864,10 +892,9 @@ class DocumentEditStore:
         elif self._review is not None:
             self._review.doc = self.ownership
         restore_draft_into(self._payload, entry.value)
-        if entry.replacement is not None:
-            self._stale_sides.update(("source", "target"))
-        else:
-            self._stale_sides.update(side for side, *_ in splices)
+        for side in (_TEXT_KEYS if entry.replacement is not None else {side for side, *_ in splices}):
+            self._payload[side] = None
+            self._stale_sides.add(side)
         if local_candidates and self.long_now():
             live_records = self.records(self._basis)
             if live_records is not None:
@@ -912,7 +939,7 @@ class DocumentEditStore:
     # -- term choices & document choices ------------------------------------
 
     def reconfirmable(self, index: int, choice: dict[str, Any], term_basis: dict[str, Any] | None) -> bool:
-        return sr.choice_reconfirmable(self.payload["segments"][index], choice, term_basis)
+        return sr.choice_reconfirmable(self._payload["segments"][index], choice, term_basis)
 
     def choose_term(
         self,
@@ -952,13 +979,13 @@ class DocumentEditStore:
 
     def set_finished(self, index: int, finished: bool) -> CommandOutcome:
         try:
-            parts = sr.set_finished(sr.parts_of(self.payload), index, finished)
+            parts = sr.set_finished(sr.parts_of(self._payload), index, finished)
         except ValueError:
             return CommandOutcome(reason=REASON_NOT_APPLICABLE)
         return self.apply_parts_edit(parts)
 
     def remove_history_choice(self, position: int) -> CommandOutcome:
-        parts = sr.parts_of(self.payload)
+        parts = sr.parts_of(self._payload)
         history = [entry for number, entry in enumerate(parts.history) if number != position]
         return self.apply_parts_edit(parts._replace(history=history))
 

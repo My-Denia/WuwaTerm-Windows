@@ -525,3 +525,53 @@ def test_edit_utf16_direct_path_coordinates_and_lazy_materialization() -> None:
     store2, _ = _make_store("甲", "abc", "en")
     assert store2.edit_text("target", "xby", edit=(2, 3, 1)).committed
     assert store2.payload["target"] == store2.ownership.target == store2.ownership.native.read_text("target") == "xby"
+
+
+def test_saved_baseline_is_digest_based_without_text_copy_and_detect_direction_is_bounded() -> None:
+    from wuwaterm_client.manuscript import detect_direction
+
+    store, _ = _make_store("今汐\n\n忌炎", "Jinhsi\n\nJiyan", "en")
+    store.mark_saved()
+    assert not hasattr(store, "saved_payload")
+    assert store.saved_baseline is not None
+    saved_digest, saved_meta = store.saved_baseline
+    assert saved_digest == store.ownership.state_digest()
+    assert "source" not in saved_meta and "target" not in saved_meta
+
+    store.release_cached_text()
+    assert store.ownership._source is None and store.ownership._target is None
+    assert not store.dirty
+    assert store.ownership._source is None and store.ownership._target is None
+
+    assert store.edit_utf16("target", 6, 6, "!").committed
+    assert store.dirty and store.ownership._target is None
+    assert store.step_history(undo=True) is not None
+    assert not store.dirty and store.ownership._target is None
+
+    # Bounded direction detection handles leading English/digits/blanks before a Chinese body without read_text.
+    long_zh = ("   \n\n12345 Header Title ID-001\n\n" * 120) + ("今汐在今州城主持议事。\n\n" * 1200)
+    doc = Document.open(long_zh, "")
+    object.__setattr__(doc, "_source", None)
+
+    class _NoReadText:
+        def __init__(self, inner):
+            self._inner = inner
+            self.slices = 0
+
+        def text_len(self, side: str) -> int:
+            return self._inner.text_len(side)
+
+        def read_slice(self, side: str, start: int = 0, end: int | None = None) -> str:
+            self.slices += 1
+            return self._inner.read_slice(side, start, end)
+
+        @property
+        def source(self) -> str:
+            raise AssertionError("detect_direction must not materialize full source text")
+
+    probe = _NoReadText(doc)
+    assert detect_direction(probe) == "en"
+    assert 1 <= probe.slices <= 9
+
+    long_en = ("今汐\n\n" * 10) + ("The Magistrate of Jinzhou inspects the frontier.\n\n" * 800)
+    assert detect_direction(_NoReadText(Document.open(long_en, ""))) == "zh"

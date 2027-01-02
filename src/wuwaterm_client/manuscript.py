@@ -22,6 +22,7 @@ import hashlib
 import json
 import math
 import re
+import unicodedata
 from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -1144,9 +1145,41 @@ def _parse_json(content: str) -> Any:
     return value
 
 
+_HAN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002ebef]")
+_LATIN_RE = re.compile(r"[a-zA-Z]")
+_DIRECTION_WINDOW = 2048
+_DIRECTION_SAMPLE_LIMIT = _DIRECTION_WINDOW * 5
+
+
 def language_direction_of(direction: str) -> str:
     """The ``source-target`` pair of the app's Direction, which names the target language."""
     return "zh-en" if direction == "en" else "en-zh"
+
+
+def detect_direction(doc: Any) -> str:
+    """Sample bounded disjoint windows of ``source`` without materializing full text."""
+    total = doc.text_len("source")
+    if total <= _DIRECTION_SAMPLE_LIMIT:
+        windows = ((0, total),)
+    else:
+        step = (total - _DIRECTION_WINDOW) // 4
+        windows = tuple((i * step, i * step + _DIRECTION_WINDOW) for i in range(4)) + ((total - _DIRECTION_WINDOW, total),)
+    cjk = latin = 0
+    for a, b in windows:
+        chunk = unicodedata.normalize("NFKC", doc.read_slice("source", a, b))
+        cjk += len(_HAN_RE.findall(chunk))
+        latin += len(_LATIN_RE.findall(chunk))
+    if not cjk and not latin and total > _DIRECTION_SAMPLE_LIMIT:
+        # Probe disjoint gaps between primary windows when sampled slices were blank/numeric.
+        step = (total - _DIRECTION_WINDOW) // 4
+        for i in range(4):
+            a = i * step + _DIRECTION_WINDOW
+            b = min((i + 1) * step, a + _DIRECTION_WINDOW)
+            if a < b:
+                chunk = unicodedata.normalize("NFKC", doc.read_slice("source", a, b))
+                cjk += len(_HAN_RE.findall(chunk))
+                latin += len(_LATIN_RE.findall(chunk))
+    return "zh" if not cjk or latin > 4 * cjk else "en"
 
 
 def is_ambiguous_mention(finding: Any) -> bool:

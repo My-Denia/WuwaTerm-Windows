@@ -270,11 +270,15 @@ class Item:
     target: str
 
 
-def checkable(pair: Any, source: str) -> bool:
+def checkable(pair: Any, source: Any) -> bool:
     if pair.status not in CHECKED_STATUSES:
         return False
     s, e = pair.source.core_start, pair.source.core_end
-    return s < e and (not source[s].isspace() or not source[s:e].isspace())
+    if s >= e:
+        return False
+    if isinstance(source, str):
+        return not source[s].isspace() or not source[s:e].isspace()
+    return not source.read_slice("source", s, s + 1).isspace() or not source.read_slice("source", s, e).isspace()
 
 
 def pair_over_side_limit(pair: Any) -> bool:

@@ -246,15 +246,15 @@ class ConsistencyLqaMixin:
         target = None
         if link:
             x, y = link
-            target = {"start": x, "end": y, "text": doc.target[x:y]}
-        self._jump_to_span({"start": a, "end": b, "text": doc.source[a:b]}, target)
+            target = {"start": x, "end": y, "text": doc.read_slice("target", x, y)}
+        self._jump_to_span({"start": a, "end": b, "text": doc.read_slice("source", a, b)}, target)
 
     def _effective_subtitle_qa_preset(self) -> str:
         if self._subtitle_qa_preset in (
             "cjk_standard", "latin_standard", "cjk_strict", "latin_strict"
         ):
             return self._subtitle_qa_preset
-        return "cjk_standard" if self._payload.get("direction") == "zh" else "latin_standard"
+        return "cjk_standard" if self._controller.edits.meta("direction") == "zh" else "latin_standard"
 
     def _on_subtitle_qa_preset_changed(self, preset: str) -> None:
         if preset not in ("cjk_standard", "latin_standard", "cjk_strict", "latin_strict"):
@@ -725,14 +725,16 @@ class ConsistencyLqaMixin:
         issue = self._current_issue()
         if issue is None:
             return
-        direction = self._payload["direction"]
+        direction = self._controller.edits.meta("direction")
         source_text = (
             issue.source_span["text"]
             if issue.source_span and issue.source_span.get("text")
             else (issue.issue.get("source_excerpt") or "")
         )
         decision = sessions.decision_for(issue, self._controller.edits.decision_index())
-        option = self._selected_option(issue)
+        option = self._controller.reviews.selected_option(
+            issue, self.semantic_page.issue_alternative_button.isChecked()
+        )
         if self.semantic_page.adjust_area.isVisible() and self.semantic_page.adjust_edit.toPlainText().strip():
             target_text = self.semantic_page.adjust_edit.toPlainText().strip()
         elif decision is not None and decision.get("applied_text"):
