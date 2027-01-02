@@ -20,11 +20,11 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ## 版本与接口兼容
 
-本仓库的 Windows 客户端版本为 **1.1.20**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
+本仓库的 Windows 客户端版本为 **1.1.21**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
 
-### [1.1.20 的变化](releases/1.1.20.md)
+### [1.1.21 的变化](releases/1.1.21.md)
 
-编辑器直接向原生内核提交局部 UTF-16 编辑，冻结隐藏面板的后台扫描，恢复草稿改用单次序列化的 `wuwaterm-recovery-v2`（兼容读取旧版 `wuwaterm-recovery-v1`），并移除多余的全文拷贝与扫描。翻译记忆管理窗口将写盘移到后台线程，采用折叠列、FTS5 检索与惰性分页。便携版内置 Core 1.0.30（分层参考与最高 10,000 字整篇直译）、本地网页 1.1.24 和原生编辑内核（PyO3）0.4.33。
+翻译记忆管理窗口改用 SQLite 虚拟分页窗口与 8 页有界 LRU 缓存，列表仅读取轻量预览并按主键按需取全文，定位改为零 `OFFSET` 键集排序定位；串行化恢复草稿锁生命周期并修复解锁线程并发启动竞态。客户端脏状态切换至原生 O(1) `state_rev` / `is_dirty()`，`load_workfile_with_digest` 改为分块增量 UTF-8 读取，并清理元数据与术语面板的静默全文回流。便携版内置 Core 1.0.31、本地网页 1.1.24 和原生编辑内核（PyO3）0.4.34。
 
 [各版更新说明](releases/) · [历史版本与下载](https://github.com/My-Denia/WuwaTerm-Windows/releases)
 
@@ -51,11 +51,11 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 可从 [WuwaTerm Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载便携压缩包及同次发布的 `SHA256SUMS`；也可按[开发与构建文档](docs/development.md#构建与测试)自行构建。
 
-1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.1.20-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
+1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.1.21-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
 2. 核对校验和，再解压：
 
 ```powershell
-Get-FileHash .\WuwaTerm-1.1.20-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\WuwaTerm-1.1.21-windows-x64.zip -Algorithm SHA256
 ```
 
    将输出与 `SHA256SUMS` 中该文件的哈希比对，不一致时不要解压。
