@@ -1371,7 +1371,6 @@ TM_BADGE = "只收已确认的译文。默认不发送，开启后仅作翻译�
 TM_FILE_NOTE = "保存在本机用户配置目录的 SQLite 文件（tm.sqlite3），与设备凭据分开；不写入稿件。默认不发送；仅当你显式开启「发送个人参考」后，已确认的句对才可能随翻译请求发送到你配置的模型端点或 API 服务端，作为只读参考。"
 TM_ENTRY_COUNT = "{n} 条"
 TM_FILTERED_COUNT = "{n} / {total} 条"
-TM_FILTERED_COUNT_CAPPED = "{n:,}+ / {total} 条"
 TM_SEARCH_LABEL = "搜索原文或译文"
 TM_SEARCH_PLACEHOLDER = "输入文字筛选…"
 TM_DIRECTION_ANY = "全部方向"

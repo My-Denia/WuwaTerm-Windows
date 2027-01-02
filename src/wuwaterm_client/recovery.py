@@ -24,9 +24,11 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Callable, Mapping
 from concurrent import futures
 from dataclasses import dataclass
@@ -163,12 +165,110 @@ def default_recovery_path(base_dir: Path | None = None) -> Path:
     return root / RECOVERY_DIR_NAME / f"draft-{uuid4().hex[:12]}.json"
 
 
+def _lock_file_path(path: Path) -> Path:
+    return path.with_name(f"{path.name}.lock")
+
+
+def _lock_key(lock_path: Path | str) -> str:
+    return os.path.normcase(os.path.abspath(str(lock_path)))
+
+
 def _lock_of(path: Path) -> Any:
     from PySide6.QtCore import QLockFile  # drafts are read without Qt too
 
-    lock = QLockFile(str(path.with_name(f"{path.name}.lock")))
+    lock = QLockFile(str(_lock_file_path(path)))
     lock.setStaleLockTime(0)  # held as long as the window is open
     return lock
+
+
+@dataclass
+class _PathLockSlot:
+    """In-process lifecycle for one draft lock path.
+
+    Ensures at most one claim/hold/unlock cycle touches a given lock file path
+    at a time inside this process. Slow unlocks still return promptly so saves
+    never stall on Windows file-deletion retries, while a subsequent same-process
+    claim waits for the in-flight unlock to finish before calling ``tryLock(0)``.
+    """
+
+    cond: threading.Condition
+    state: Literal["free", "claiming", "held", "releasing"] = "free"
+    lock_ref: Callable[[], Any] | None = None
+    last_info: tuple[Any, ...] | None = None
+    orphaned_info: tuple[Any, ...] | None = None
+    unlock_thread: threading.Thread | None = None
+    releasing_lock: Any = None
+    waiters: int = 0
+
+
+_SLOTS_LOCK = threading.Lock()
+_LOCK_SLOTS: dict[str, _PathLockSlot] = {}
+_LOCK_KEYS: dict[int, tuple[str, Path]] = {}
+
+
+def _get_lock_info(lock: Any) -> tuple[Any, ...] | None:
+    getter = getattr(lock, "getLockInfo", None)
+    if not callable(getter):
+        return None
+    try:
+        info = getter()
+    except Exception:
+        return None
+    if isinstance(info, tuple) and info and isinstance(info[0], int) and info[0] > 0:
+        return info
+    return None
+
+
+def _make_ref(lock: Any) -> Callable[[], Any]:
+    try:
+        return weakref.ref(lock)
+    except TypeError:
+        return lambda: lock
+
+
+def _register_lock_key(lock: Any, key: str, lock_path: Path) -> None:
+    lock_id = id(lock)
+    _LOCK_KEYS[lock_id] = (key, lock_path)
+    with contextlib.suppress(TypeError):
+        weakref.finalize(lock, _LOCK_KEYS.pop, lock_id, None)
+
+
+def _resolve_lock_target(lock: Any) -> tuple[str, Path] | None:
+    tracked = _LOCK_KEYS.get(id(lock))
+    if tracked is not None:
+        return tracked
+    file_name = getattr(lock, "fileName", None)
+    if callable(file_name):
+        name = file_name()
+        if name:
+            lock_path = Path(name)
+            return _lock_key(lock_path), lock_path
+    return None
+
+
+def _slot_is_live_held(slot: _PathLockSlot) -> bool:
+    if slot.state != "held":
+        return False
+    ref = slot.lock_ref
+    lock = ref() if ref is not None else None
+    if lock is None:
+        slot.state = "free"
+        slot.lock_ref = None
+        slot.last_info = None
+        return False
+    is_locked = getattr(lock, "isLocked", None)
+    if callable(is_locked) and not is_locked():
+        slot.state = "free"
+        slot.lock_ref = None
+        slot.last_info = None
+        return False
+    return True
+
+
+def _prune_slot_locked(key: str, slot: _PathLockSlot) -> None:
+    if slot.state == "free" and slot.waiters == 0 and slot.orphaned_info is None:
+        if _LOCK_SLOTS.get(key) is slot:
+            del _LOCK_SLOTS[key]
 
 
 def claim_draft(path: Path, *, writing: bool = False) -> Any:
@@ -180,22 +280,140 @@ def claim_draft(path: Path, *, writing: bool = False) -> Any:
         if writing:
             raise
         return None
-    lock = _lock_of(path)
-    if lock.tryLock(0):
-        return lock
-    if writing and lock.error() == lock.LockError.PermissionError:
-        raise PermissionError("Cannot create draft lock")
-    # Left by a window that is gone although its process id is in use again, or
-    # the computer has been renamed since. A live holder's lock cannot be removed.
-    if lock.removeStaleLockFile() and lock.tryLock(0):
-        return lock
-    return None
+    lock_path = _lock_file_path(path)
+    key = _lock_key(lock_path)
+    with _SLOTS_LOCK:
+        slot = _LOCK_SLOTS.get(key)
+        if slot is None:
+            slot = _PathLockSlot(threading.Condition(_SLOTS_LOCK))
+            _LOCK_SLOTS[key] = slot
+        slot.waiters += 1
+        try:
+            while slot.state in ("releasing", "claiming"):
+                slot.cond.wait()
+            if _slot_is_live_held(slot):
+                return None
+            slot.state = "claiming"
+            orphaned_info = slot.orphaned_info
+            slot.orphaned_info = None
+        finally:
+            slot.waiters -= 1
+            if slot.state != "claiming":
+                _prune_slot_locked(key, slot)
+
+    acquired = None
+    acquired_info = None
+    keep_orphaned_info = None
+    try:
+        lock = _lock_of(path)
+        if lock.tryLock(0):
+            acquired = lock
+        else:
+            if writing and lock.error() == lock.LockError.PermissionError:
+                raise PermissionError("Cannot create draft lock")
+            # Left by a window that is gone although its process id is in use again, or
+            # the computer has been renamed since. A live holder's lock cannot be removed.
+            if lock.removeStaleLockFile() and lock.tryLock(0):
+                acquired = lock
+            elif orphaned_info is not None:
+                # A previous release_lock() in this process finished while Windows still
+                # blocked deletion of the lock file, leaving our own live PID on disk.
+                if _get_lock_info(lock) == orphaned_info:
+                    try:
+                        lock_path.unlink(missing_ok=True)
+                    except OSError:
+                        keep_orphaned_info = orphaned_info
+                    else:
+                        if lock.tryLock(0):
+                            acquired = lock
+        if acquired is not None:
+            acquired_info = _get_lock_info(acquired)
+        return acquired
+    finally:
+        with _SLOTS_LOCK:
+            if acquired is not None:
+                slot.state = "held"
+                slot.lock_ref = _make_ref(acquired)
+                slot.last_info = acquired_info
+                slot.orphaned_info = None
+                _register_lock_key(acquired, key, lock_path)
+            else:
+                slot.state = "free"
+                slot.lock_ref = None
+                slot.last_info = None
+                if keep_orphaned_info is not None:
+                    slot.orphaned_info = keep_orphaned_info
+            slot.cond.notify_all()
+            _prune_slot_locked(key, slot)
 
 
 def release_lock(lock: Any) -> None:
     """Let a draft's lock go. Where its file cannot be deleted Qt goes on trying
     for about eight seconds, so wait only briefly; quitting waits for the rest."""
-    thread = threading.Thread(target=lock.unlock, name="recovery-unlock")
+    target = _resolve_lock_target(lock)
+    if target is None:
+        thread = threading.Thread(target=lock.unlock, name="recovery-unlock")
+        thread.start()
+        thread.join(0.1)
+        return
+
+    key, lock_path = target
+    existing_thread: threading.Thread | None = None
+    with _SLOTS_LOCK:
+        slot = _LOCK_SLOTS.get(key)
+        if slot is None:
+            slot = _PathLockSlot(threading.Condition(_SLOTS_LOCK))
+            _LOCK_SLOTS[key] = slot
+        slot.waiters += 1
+        try:
+            while slot.state in ("releasing", "claiming"):
+                if slot.state == "releasing" and slot.releasing_lock is lock:
+                    break
+                slot.cond.wait()
+            if slot.state == "releasing" and slot.releasing_lock is lock:
+                existing_thread = slot.unlock_thread
+            elif (
+                slot.state == "held"
+                and slot.lock_ref is not None
+                and (current := slot.lock_ref()) is not None
+                and current is not lock
+            ):
+                return
+            else:
+                held_info = slot.last_info
+                slot.state = "releasing"
+                slot.lock_ref = None
+                slot.last_info = None
+                slot.releasing_lock = lock
+
+                def _run_unlock(expected_info=held_info) -> None:
+                    info = expected_info if expected_info is not None else _get_lock_info(lock)
+                    try:
+                        lock.unlock()
+                    finally:
+                        lock_exists = False
+                        with contextlib.suppress(OSError):
+                            lock_exists = lock_path.exists()
+                        with _SLOTS_LOCK:
+                            _LOCK_KEYS.pop(id(lock), None)
+                            slot.orphaned_info = (
+                                info
+                                if lock_exists and info is not None and info[0] == os.getpid()
+                                else None
+                            )
+                            slot.state = "free"
+                            slot.unlock_thread = None
+                            slot.releasing_lock = None
+                            slot.cond.notify_all()
+                            _prune_slot_locked(key, slot)
+
+                thread = threading.Thread(target=_run_unlock, name="recovery-unlock")
+                slot.unlock_thread = thread
+        finally:
+            slot.waiters -= 1
+    if existing_thread is not None:
+        existing_thread.join(0.1)
+        return
     thread.start()
     thread.join(0.1)
 
@@ -203,7 +421,25 @@ def release_lock(lock: Any) -> None:
 def _held(path: Path) -> bool:
     """Whether a live window holds the draft, asked without locking it, which
     writes a file. A lock that can be removed was left behind, and now is gone."""
-    return path.with_name(f"{path.name}.lock").exists() and not _lock_of(path).removeStaleLockFile()
+    lock_path = _lock_file_path(path)
+    key = _lock_key(lock_path)
+    with _SLOTS_LOCK:
+        slot = _LOCK_SLOTS.get(key)
+        if slot is not None:
+            if _slot_is_live_held(slot) or slot.state == "claiming":
+                return True
+            if slot.state == "releasing":
+                return False
+            orphaned_info = slot.orphaned_info
+            _prune_slot_locked(key, slot)
+        else:
+            orphaned_info = None
+    if not lock_path.exists():
+        return False
+    probe = _lock_of(path)
+    if orphaned_info is not None and _get_lock_info(probe) == orphaned_info:
+        return False
+    return not probe.removeStaleLockFile()
 
 
 def _sweep(folder: Path) -> None:

@@ -1500,17 +1500,13 @@ def test_concordance_fts5_cross_join_unicode_short_queries_and_false_positive_fi
 
 def _manager_ids(store, query, direction=None):
     with closing(tm.ManagerRows(store)) as rows:
-        page, has_more, count, capped, total, _ = rows.load(query, direction, None, lambda: False)
-        assert total == len(store)
+        page_idx, page, count, total, _ = rows.load(query, direction, None, lambda: False)
+        assert page_idx == 0 and total == len(store)
         ids = [r["id"] for r in page]
-        while has_more:
-            chunk = rows.next_page()
-            ids.extend(r["id"] for r in chunk)
-            has_more = rows.has_more
-        if capped:
-            assert count == rows.COUNT_CAP and len(ids) > rows.COUNT_CAP
-        else:
-            assert len(ids) == count
+        pages = (count + rows.PAGE - 1) // rows.PAGE
+        for p in range(1, pages):
+            ids.extend(r["id"] for r in rows.page(p))
+        assert len(ids) == count
         return ids
 
 
@@ -1521,11 +1517,11 @@ def test_manager_trimmed_query_and_releases_failed_snapshot(store, monkeypatch):
         assert _manager_ids(store, query) == [second.id, first.id]
 
     rows = tm.ManagerRows(store)
-    monkeypatch.setattr(rows, "_fetch_page", lambda _db: (_ for _ in ()).throw(ValueError("fetch failed")))
+    monkeypatch.setattr(rows, "_fetch_page", lambda _db, _page_index=0: (_ for _ in ()).throw(ValueError("fetch failed")))
     with pytest.raises(ValueError, match="fetch failed"):
         rows.load("", None, None, lambda: False)
     assert rows.db is None
-    assert rows.next_page() == [] and rows.detail(first.id) is None
+    assert rows.page(0) == [] and rows.detail(first.id) is None
 
 
 def test_manager_rows_zero_temp_table_zero_idle_tx_and_pragmas(tmp_path):
@@ -1547,8 +1543,8 @@ def test_manager_rows_zero_temp_table_zero_idle_tx_and_pragmas(tmp_path):
         ("共鸣解放", None, [skill.id]),
     ):
         with closing(tm.ManagerRows(store)) as rows:
-            page, has_more, count, capped, total, _ = rows.load(query, direction, None, lambda: False)
-            assert count == len(expected) and not capped and not has_more and total == 5
+            page_idx, page, count, total, _ = rows.load(query, direction, None, lambda: False)
+            assert page_idx == 0 and count == len(expected) and total == 5
             assert rows.db is not None and not rows.db.in_transaction
             assert rows.db.execute("SELECT name FROM sqlite_temp_master WHERE type = 'table'").fetchall() == []
             assert rows.db.execute("PRAGMA mmap_size").fetchone()[0] == 0
@@ -1589,8 +1585,8 @@ def test_manager_rows_reopen_after_external_raw_unicode_inserts_recalls_special_
     store.add("plain ascii row", "普通行", "en")
     rows = tm.ManagerRows(store)
     try:
-        page, has_more, count, capped, total, _ = rows.load("kelvin", None, None, lambda: False)
-        assert (page, has_more, count, capped, total) == ([], False, 0, False, 1)
+        page_idx, page, count, total, _ = rows.load("kelvin", None, None, lambda: False)
+        assert (page_idx, page, count, total) == (0, [], 0, 1)
         rows.close()
         assert rows.db is None
 
@@ -1603,8 +1599,8 @@ def test_manager_rows_reopen_after_external_raw_unicode_inserts_recalls_special_
             writer.commit()
 
         for query, expected_src in (("STRASSE", "Straße"), ("fi", "ﬁle"), ("kelvin", "Kelvin")):
-            page, has_more, count, capped, total, _ = rows.load(query, None, None, lambda: False)
-            assert total == 4 and count == 1 and not capped and not has_more
+            page_idx, page, count, total, _ = rows.load(query, None, None, lambda: False)
+            assert page_idx == 0 and total == 4 and count == 1
             assert [r["id"] for r in page] == [inserted[expected_src]]
             rows.close()
         with sqlite3.connect(store.path) as db:
@@ -1635,7 +1631,7 @@ def test_manager_rows_detail_binds_exact_id_and_select_id_handles_out_of_order_t
 
     # External insert shifts live ranks, but explicit entry_id stays pinned to the displayed row.
     with closing(tm.ManagerRows(store)) as rows:
-        page0, *_ = rows.load("", None, None, lambda: False)
+        _, page0, *_ = rows.load("", None, None, lambda: False)
         displayed_id = page0[1]["id"]
         assert displayed_id == e3.id
         stamps.append("2026-12-31T00:00:00Z")
@@ -1766,35 +1762,41 @@ def test_manager_rows_pure_keyset_paging_zero_offset_and_bounded_count(tmp_path,
         expected = [e.id for e in store.entries(query=query, direction=direction)]
         assert len(expected) == len(set(expected)), f"duplicate entries() IDs for {(query, direction)}"
         with _trace_sql("OFFSET") as offset_sql, _trace_sql("UNION") as union_sql, closing(tm.ManagerRows(store)) as rows:
-            page0, has_more, count, capped, total, _ = rows.load(query, direction, None, lambda: False)
-            assert count == len(expected) and not capped and total == 320
+            page_idx, page0, count, total, _ = rows.load(query, direction, None, lambda: False)
+            assert page_idx == 0 and count == len(expected) and total == 320
             assert not rows.db.in_transaction
             assert rows.db.execute("SELECT name FROM sqlite_temp_master WHERE type = 'table'").fetchall() == []
             seq_ids = [r["id"] for r in page0]
-            while has_more:
-                seq_ids.extend(r["id"] for r in rows.next_page())
-                has_more = rows.has_more
+            pages = (count + rows.PAGE - 1) // rows.PAGE
+            for p in range(1, pages):
+                seq_ids.extend(r["id"] for r in rows.page(p))
             assert seq_ids == expected
             if len(expected) > rows.PAGE + 5:
                 target_idx = rows.PAGE + 5
                 detail = rows.detail(expected[target_idx])
                 assert detail is not None and detail.id == expected[target_idx]
-                loaded, _, _, _, _, selected = rows.load(query, direction, expected[target_idx], lambda: False)
-                assert selected == target_idx and loaded[selected]["id"] == expected[target_idx]
+                sel_page_idx, loaded, _, _, selected = rows.load(query, direction, expected[target_idx], lambda: False)
+                assert selected == target_idx
+                assert sel_page_idx == target_idx // rows.PAGE
+                assert len(loaded) <= rows.PAGE
+                assert loaded[selected % rows.PAGE]["id"] == expected[target_idx]
                 assert not rows.db.in_transaction
         assert offset_sql == [] and union_sql == []
 
 
-def test_manager_rows_folded_keyset_caps_count_above_1000_and_pages_uniformly(tmp_path):
-    """1,200 same-timestamp mixed ASCII/Unicode ('k' + 'K') rows: filtered load
-    reports count_capped=True (1,000+) and pure keyset pages deliver all 1,200
-    rows in strict DESC order with zero OFFSET and zero duplicates."""
+def test_manager_rows_folded_keyset_exact_count_and_deep_locate_above_1000(tmp_path):
+    """2,600 same-timestamp mixed ASCII/Unicode ('k' + 'K') rows: exact count,
+    pure keyset sequential + backward paging with zero OFFSET, deep select_id
+    past row 1,000 (row 2,450 and final row 2,599) loading only one page with
+    zero OFFSET, and truncated display previews with full detail() reads."""
     store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
+    long_src = "k " + ("长文本原文" * 80)
+    long_tgt = "t " + ("long-target-" * 40)
     rows_data = [
         {
             "direction": "en",
-            "source_text": (src := f"{'k' if i > 1104 else 'K'} {i}"),
-            "target_text": (tgt := f"t{i}"),
+            "source_text": (src := long_src if i == 150 else f"{'k' if i > 1104 else 'K'} {i}"),
+            "target_text": (tgt := long_tgt if i == 150 else f"t{i}"),
             "prev_source_hash": None,
             "next_source_hash": None,
             "origin": "human_confirmed",
@@ -1810,7 +1812,7 @@ def test_manager_rows_folded_keyset_caps_count_above_1000_and_pages_uniformly(tm
             "source_fold": src.casefold(),
             "target_fold": tgt.casefold(),
         }
-        for i in range(1, 1201)
+        for i in range(1, 2601)
     ]
     with store._write_transaction() as conn:
         conn.execute("DROP TRIGGER tm_entries_ai")
@@ -1819,18 +1821,44 @@ def test_manager_rows_folded_keyset_caps_count_above_1000_and_pages_uniformly(tm
         conn.execute("INSERT INTO tm_fts(tm_fts) VALUES('rebuild')")
 
     with _trace_sql("OFFSET") as offset_sql, closing(tm.ManagerRows(store)) as rows:
-        page0, has_more, count, capped, total, _ = rows.load("k", None, None, lambda: False)
-        assert count == 1000 and capped is True and total == 1200 and has_more is True
-        assert [r["id"] for r in page0] == list(range(1200, 1104, -1))
-        p1 = rows.next_page()
-        p2 = rows.next_page()
-        assert [r["id"] for r in p1] == list(range(1104, 1008, -1))
-        assert [r["id"] for r in p2] == list(range(1008, 912, -1))
-        all_ids = [r["id"] for r in (*page0, *p1, *p2)]
-        while rows.has_more:
-            all_ids.extend(r["id"] for r in rows.next_page())
-        assert all_ids == list(range(1200, 0, -1))
+        page_idx, page0, count, total, _ = rows.load("k", None, None, lambda: False)
+        assert page_idx == 0 and count == 2600 and total == 2600
+        assert [r["id"] for r in page0] == list(range(2600, 2504, -1))
+        all_ids = [r["id"] for r in page0]
+        total_pages = (count + rows.PAGE - 1) // rows.PAGE
+        for p in range(1, total_pages):
+            all_ids.extend(r["id"] for r in rows.page(p))
+        assert all_ids == list(range(2600, 0, -1))
+
+        # Deep locate past row 1,000: ID 150 sits at row 2,450 (page 25, offset 50).
+        deep_page_idx, deep_page, deep_count, deep_total, deep_sel = rows.load("k", None, 150, lambda: False)
+        assert (deep_count, deep_total, deep_sel) == (2600, 2600, 2450)
+        assert deep_page_idx == 2450 // rows.PAGE
+        assert len(deep_page) == rows.PAGE
+        hit = deep_page[deep_sel % rows.PAGE]
+        assert hit["id"] == 150
+        assert len(hit["source_text"]) == rows._PREVIEW_CHARS + 1 and hit["source_text"].endswith("…")
+        assert len(hit["target_text"]) == rows._PREVIEW_CHARS + 1 and hit["target_text"].endswith("…")
+        full = rows.detail(150)
+        assert full is not None and full.source_text == long_src and full.target_text == long_tgt
+
+        # Adjacent backward page from the located anchor uses reverse keyset with zero OFFSET.
+        prev_page = rows.page(deep_page_idx - 1)
+        expected_prev_start = 2600 - (deep_page_idx - 1) * rows.PAGE
+        assert [r["id"] for r in prev_page] == list(range(expected_prev_start, expected_prev_start - rows.PAGE, -1))
+
+        # Deep locate at the very last row (ID 1 -> row 2,599).
+        last_page_idx, last_page, _, _, last_sel = rows.load("", None, 1, lambda: False)
+        assert last_sel == 2599 and last_page_idx == 2599 // rows.PAGE
+        assert last_page[last_sel % rows.PAGE]["id"] == 1
     assert offset_sql == []
+
+    # Random middle jump (no adjacent anchor) returns exact rows too.
+    with closing(tm.ManagerRows(store)) as rows:
+        rows.load("", None, None, lambda: False)
+        mid = rows.page(15)
+        expected_mid_start = 2600 - 15 * rows.PAGE
+        assert [r["id"] for r in mid] == list(range(expected_mid_start, expected_mid_start - rows.PAGE, -1))
 
 
 def test_few_shot_isolation_source_column_df_bigrams_and_special_casefold(store):

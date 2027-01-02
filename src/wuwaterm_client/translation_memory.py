@@ -13,7 +13,7 @@ import datetime
 import json
 import re
 import sqlite3
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
 from itertools import batched
@@ -1460,15 +1460,24 @@ class TranslationMemory:
 class ManagerRows:
     """One filter generation. Only the reader thread touches its connection."""
 
-    PAGE, COUNT_CAP, _FTS_CAP = 96, 1_000, 2_048
-    _DISPLAY = "e.id, e.updated_at, e.source_text, e.target_text, e.direction, e.use_count, e.note"
+    PAGE, _FTS_CAP, _MAX_ANCHORS, _PREVIEW_CHARS = 96, 2_048, 256, 240
+    _RAW_DISPLAY = "e.id, e.updated_at, e.source_text, e.target_text, e.direction, e.use_count, e.note"
+    _DISPLAY = (
+        "e.id, e.updated_at, "
+        f"CASE WHEN length(e.source_text) > {_PREVIEW_CHARS} "
+        f"THEN substr(e.source_text, 1, {_PREVIEW_CHARS}) || '…' ELSE e.source_text END AS source_text, "
+        f"CASE WHEN length(e.target_text) > {_PREVIEW_CHARS} "
+        f"THEN substr(e.target_text, 1, {_PREVIEW_CHARS}) || '…' ELSE e.target_text END AS target_text, "
+        "e.direction, e.use_count, e.note"
+    )
 
     def __init__(self, memory: TranslationMemory):
         self.memory, self.db = memory, None
         self._query, self._direction, self._use_fts, self._expr = "", None, False, ""
-        self._cursor = self._data_version = self._fallback = None
-        self._fb_pos = 0
-        self.has_more = self.stale = False
+        self._anchors: OrderedDict[int, tuple[tuple[str, int], tuple[str, int]]] = OrderedDict()
+        self._data_version = self._fallback = None
+        self._count = 0
+        self.stale = False
 
     def adopt(self, other: ManagerRows) -> None:
         if other.db is not None:
@@ -1476,6 +1485,9 @@ class ManagerRows:
             self.db, other.db = other.db, None
 
     def close(self) -> None:
+        self._anchors.clear()
+        self._fallback = None
+        self._count = 0
         db, self.db = self.db, None
         if db is not None:
             try:
@@ -1497,52 +1509,191 @@ class ManagerRows:
             if db.in_transaction:
                 db.rollback()
 
-    def _fetch_page(self, db: sqlite3.Connection) -> list[sqlite3.Row]:
-        bound = "(e.updated_at, e.id) < (:k_ts, :k_id)" if self._cursor is not None else ""
+    @classmethod
+    def _preview_row(cls, row: sqlite3.Row) -> dict[str, Any]:
+        limit = cls._PREVIEW_CHARS
+        src, tgt = row["source_text"], row["target_text"]
+        return {
+            "id": row["id"],
+            "updated_at": row["updated_at"],
+            "source_text": src[:limit] + "…" if len(src) > limit else src,
+            "target_text": tgt[:limit] + "…" if len(tgt) > limit else tgt,
+            "direction": row["direction"],
+            "use_count": row["use_count"],
+            "note": row["note"],
+        }
+
+    def _record_anchor(self, page_index: int, rows: Sequence[Any]) -> None:
+        if not rows:
+            return
+        first = (rows[0]["updated_at"], rows[0]["id"])
+        last = (rows[-1]["updated_at"], rows[-1]["id"])
+        self._anchors[page_index] = (first, last)
+        self._anchors.move_to_end(page_index)
+        while len(self._anchors) > self._MAX_ANCHORS:
+            self._anchors.popitem(last=False)
+
+    def _fetch_slice(
+        self,
+        db: sqlite3.Connection,
+        *,
+        bound: str = "",
+        bound_params: Mapping[str, Any] = (),
+        ascending: bool = False,
+        limit: int,
+        offset: int = 0,
+    ) -> list[sqlite3.Row]:
+        if limit <= 0:
+            return []
+        order = "ORDER BY e.updated_at ASC, e.id ASC" if ascending else "ORDER BY e.updated_at DESC, e.id DESC"
+        if offset > 0 and not self._query:
+            # Deferred covering-index jump: walk only (updated_at, id) in the index,
+            # then hydrate display columns for at most one page by primary key.
+            id_sql, params = self.memory._filter_sql(
+                "e.id", self._query, self._direction,
+                use_fts=False, expr="", bound=bound, indexed=True,
+            )
+            params.update(bound_params)
+            params["limit"], params["offset"] = limit, offset
+            return db.execute(
+                f"SELECT {self._DISPLAY} FROM ({id_sql} {order} LIMIT :limit OFFSET :offset) k "
+                "JOIN tm_entries e ON e.id = k.id ORDER BY e.updated_at DESC, e.id DESC",
+                params,
+            ).fetchall()
         sql, params = self.memory._filter_sql(
             self._DISPLAY, self._query, self._direction,
             use_fts=self._use_fts, expr=self._expr, bound=bound, indexed=not self._use_fts,
         )
-        if self._cursor is not None:
-            params["k_ts"], params["k_id"] = self._cursor
-        params["limit"] = self.PAGE + 1
-        rows = db.execute(f"{sql} ORDER BY e.updated_at DESC, e.id DESC LIMIT :limit", params).fetchall()
-        self.has_more = len(rows) > self.PAGE
-        page = rows[:self.PAGE]
-        if page:
-            self._cursor = (page[-1]["updated_at"], page[-1]["id"])
-        else:
-            self.has_more = False
-        return page
+        params.update(bound_params)
+        params["limit"] = limit
+        tail = f" {order} LIMIT :limit"
+        if offset > 0:
+            params["offset"] = offset
+            tail += " OFFSET :offset"
+        rows = db.execute(sql + tail, params).fetchall()
+        if ascending:
+            rows.reverse()
+        return rows
 
-    def _locate_selected(self, db: sqlite3.Connection, page: list[sqlite3.Row], select_id: int | None):
-        if select_id is None:
-            return page, None
-        if (hit := next((i for i, r in enumerate(page) if r["id"] == select_id), None)) is not None or not self.has_more:
-            return page, hit
-        target = db.execute(
-            "SELECT updated_at, direction, source_fold, target_fold FROM tm_entries WHERE id = ?", (select_id,),
-        ).fetchone()
-        if target is None or (self._direction is not None and target["direction"] != self._direction) or (
-            self._query and self._query not in (target["source_fold"] or "") and self._query not in (target["target_fold"] or "")
-        ):
-            return page, None
-        target_key, loaded = (target["updated_at"], select_id), list(page)
-        while self.has_more and len(loaded) < self.COUNT_CAP and self._cursor is not None and self._cursor > target_key:
-            chunk = self._fetch_page(db)
-            if not chunk:
+    def _fetch_page(self, db: sqlite3.Connection, page_index: int) -> list[sqlite3.Row]:
+        start_row = page_index * self.PAGE
+        if page_index < 0 or start_row >= self._count:
+            return []
+        page_end = min(self._count, start_row + self.PAGE)
+        page_len = page_end - start_row
+
+        if page_index in self._anchors:
+            first_key = self._anchors[page_index][0]
+            rows = self._fetch_slice(
+                db,
+                bound="(e.updated_at, e.id) <= (:k_ts, :k_id)",
+                bound_params={"k_ts": first_key[0], "k_id": first_key[1]},
+                ascending=False,
+                limit=page_len,
+            )
+            self._record_anchor(page_index, rows)
+            return rows
+
+        best_dist = start_row
+        best_plan: tuple[bool, str, dict[str, Any], int] = (False, "", {}, start_row)
+
+        tail_dist = self._count - page_end
+        if tail_dist < best_dist:
+            best_dist = tail_dist
+            best_plan = (True, "", {}, tail_dist)
+
+        for anchor_page, (first_key, last_key) in self._anchors.items():
+            if anchor_page < page_index:
+                dist = (page_index - anchor_page - 1) * self.PAGE
+                if dist < best_dist:
+                    best_dist = dist
+                    best_plan = (
+                        False,
+                        "(e.updated_at, e.id) < (:k_ts, :k_id)",
+                        {"k_ts": last_key[0], "k_id": last_key[1]},
+                        dist,
+                    )
+            elif anchor_page > page_index:
+                dist = (anchor_page - page_index - 1) * self.PAGE
+                if dist < best_dist:
+                    best_dist = dist
+                    best_plan = (
+                        True,
+                        "(e.updated_at, e.id) > (:k_ts, :k_id)",
+                        {"k_ts": first_key[0], "k_id": first_key[1]},
+                        dist,
+                    )
+            if best_dist == 0:
                 break
-            start = len(loaded)
-            loaded.extend(chunk)
-            if (hit := next((start + i for i, r in enumerate(chunk) if r["id"] == select_id), None)) is not None:
-                return loaded, hit
-        return loaded, None
+
+        ascending, bound, bound_params, offset = best_plan
+        rows = self._fetch_slice(
+            db,
+            bound=bound,
+            bound_params=bound_params,
+            ascending=ascending,
+            limit=page_len,
+            offset=offset,
+        )
+        self._record_anchor(page_index, rows)
+        return rows
+
+    def _locate_selected(
+        self, db: sqlite3.Connection, select_id: int | None, *, page0: list[sqlite3.Row] | None = None
+    ) -> tuple[int, list[sqlite3.Row], int | None]:
+        if select_id is None or self._count == 0:
+            return 0, (page0 if page0 is not None else self._fetch_page(db, 0)), None
+        target = db.execute(
+            "SELECT updated_at, direction, source_fold, target_fold FROM tm_entries WHERE id = ?",
+            (int(select_id),),
+        ).fetchone()
+        if (
+            target is None
+            or (self._direction is not None and target["direction"] != self._direction)
+            or (
+                self._query
+                and self._query not in (target["source_fold"] or "")
+                and self._query not in (target["target_fold"] or "")
+            )
+        ):
+            return 0, (page0 if page0 is not None else self._fetch_page(db, 0)), None
+        rank_sql, rank_params = self.memory._filter_sql(
+            "COUNT(*)",
+            self._query,
+            self._direction,
+            use_fts=self._use_fts,
+            expr=self._expr,
+            bound="(e.updated_at, e.id) > (:t_ts, :t_id)",
+            indexed=not self._query,
+        )
+        t_ts, t_id = target["updated_at"], int(select_id)
+        rank_params["t_ts"], rank_params["t_id"] = t_ts, t_id
+        row_index = int(db.execute(rank_sql, rank_params).fetchone()[0])
+        page_index, offset_in_page = divmod(row_index, self.PAGE)
+        if page_index == 0:
+            return 0, self._fetch_page(db, 0), row_index
+        before = self._fetch_slice(
+            db,
+            bound="(e.updated_at, e.id) > (:t_ts, :t_id)",
+            bound_params={"t_ts": t_ts, "t_id": t_id},
+            ascending=True,
+            limit=offset_in_page,
+        )
+        after = self._fetch_slice(
+            db,
+            bound="(e.updated_at, e.id) <= (:t_ts, :t_id)",
+            bound_params={"t_ts": t_ts, "t_id": t_id},
+            ascending=False,
+            limit=self.PAGE - offset_in_page,
+        )
+        page = before + after
+        self._record_anchor(page_index, page)
+        return page_index, page, row_index
 
     def load(self, query: str, direction: str | None, select_id: int | None, cancelled: Callable[[], bool]):
         if not self.memory.usable or not self.memory.path.exists():
             self.close()
-            self.has_more = False
-            return [], False, 0, False, 0, None
+            return 0, [], 0, 0, None
         try:
             return self._load(query.strip(), direction, select_id, cancelled)
         except BaseException:
@@ -1558,57 +1709,76 @@ class ManagerRows:
         db.set_progress_handler(cancelled, 8000)
         needle = query.casefold()
         self._query, self._direction, self._use_fts, self._expr = needle, direction, False, ""
-        self._cursor = self._data_version = self._fallback = None
-        self._fb_pos = 0
-        self.has_more = self.stale = False
+        self._anchors.clear()
+        self._data_version = self._fallback = None
+        self._count = 0
+        self.stale = False
 
         unfolded = not self.memory._fts_pending and self.memory._sync_unfolded(db)
         with self._read_tx(db):
             self._data_version = db.execute("PRAGMA data_version").fetchone()[0]
-            total = db.execute("SELECT COUNT(*) FROM tm_entries").fetchone()[0]
+            total = int(db.execute("SELECT COUNT(*) FROM tm_entries").fetchone()[0])
             if self.memory._fts_pending or unfolded:
-                matched = self.memory._scan_fallback(db, self._DISPLAY, needle, direction)
-                selected = next((i for i, r in enumerate(matched) if r["id"] == select_id), None) if select_id is not None else None
-                take = max(self.PAGE, (selected // self.PAGE + 1) * self.PAGE) if selected is not None else self.PAGE
-                self._fallback, self._fb_pos = matched, min(take, len(matched))
-                self.has_more = self._fb_pos < len(matched)
-                capped = bool(needle or direction is not None) and len(matched) > self.COUNT_CAP
-                return matched[:self._fb_pos], self.has_more, (self.COUNT_CAP if capped else len(matched)), capped, total, selected
+                matched = [
+                    self._preview_row(r)
+                    for r in self.memory._scan_fallback(db, self._RAW_DISPLAY, needle, direction)
+                ]
+                self._fallback = matched
+                self._count = len(matched)
+                selected = (
+                    next((i for i, r in enumerate(matched) if r["id"] == select_id), None)
+                    if select_id is not None
+                    else None
+                )
+                page_index = (selected // self.PAGE) if selected is not None else 0
+                start = page_index * self.PAGE
+                return page_index, matched[start:start + self.PAGE], self._count, total, selected
             if needle and "\0" in needle:
-                return [], False, 0, False, total, None
+                return 0, [], 0, total, None
             empty, self._use_fts, self._expr = self.memory._fts_plan_query(db, needle)
             if empty:
-                return [], False, 0, False, total, None
-            page = self._fetch_page(db)
+                return 0, [], 0, total, None
             if not needle and direction is None:
-                count, capped = total, False
-            elif not self.has_more:
-                count, capped = len(page), False
-            else:
-                csql, cparams = self.memory._filter_sql(
-                    "1", needle, direction, use_fts=self._use_fts, expr=self._expr,
-                    indexed=not needle and direction is not None,
+                self._count = total
+                page_index, page, selected = self._locate_selected(db, select_id)
+                return page_index, page, self._count, total, selected
+            # Probe the first page (+1) before running COUNT(*): selective searches
+            # (<= PAGE matches) get both exact count and page 0 in a single query.
+            probe = self._fetch_slice(db, limit=self.PAGE + 1)
+            if len(probe) <= self.PAGE:
+                self._count = len(probe)
+                self._record_anchor(0, probe)
+                selected = (
+                    next((i for i, r in enumerate(probe) if r["id"] == select_id), None)
+                    if select_id is not None
+                    else None
                 )
-                cparams["cap"] = self.COUNT_CAP + 1
-                raw = db.execute(f"SELECT COUNT(*) FROM ({csql} LIMIT :cap)", cparams).fetchone()[0]
-                capped = raw > self.COUNT_CAP
-                count = self.COUNT_CAP if capped else raw
-            page, selected = self._locate_selected(db, page, select_id)
-            return page, self.has_more, count, capped, total, selected
+                return 0, probe, self._count, total, selected
+            page0 = probe[:self.PAGE]
+            self._record_anchor(0, page0)
+            csql, cparams = self.memory._filter_sql(
+                "COUNT(*)", needle, direction, use_fts=self._use_fts, expr=self._expr,
+                indexed=not needle and direction is not None,
+            )
+            self._count = int(db.execute(csql, cparams).fetchone()[0])
+            if select_id is None:
+                return 0, page0, self._count, total, None
+            if (hit := next((i for i, r in enumerate(page0) if r["id"] == select_id), None)) is not None:
+                return 0, page0, self._count, total, hit
+            page_index, page, selected = self._locate_selected(db, select_id, page0=page0)
+            return page_index, page, self._count, total, selected
 
-    def next_page(self) -> list[sqlite3.Row]:
-        if (db := self.db) is None or not self.has_more:
+    def page(self, page_index: int) -> list:
+        if (db := self.db) is None or page_index < 0 or page_index * self.PAGE >= self._count:
             return []
         with self._read_tx(db):
             if self._data_version is not None and db.execute("PRAGMA data_version").fetchone()[0] != self._data_version:
-                self.stale, self.has_more = True, False
+                self.stale = True
                 return []
             if self._fallback is not None:
-                page = self._fallback[self._fb_pos:self._fb_pos + self.PAGE]
-                self._fb_pos += len(page)
-                self.has_more = self._fb_pos < len(self._fallback)
-                return page
-            return self._fetch_page(db)
+                start = page_index * self.PAGE
+                return self._fallback[start:start + self.PAGE]
+            return self._fetch_page(db, page_index)
 
     def detail(self, entry_id: int | None) -> TmEntry | None:
         if (db := self.db) is None or entry_id is None:

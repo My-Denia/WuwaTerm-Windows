@@ -1050,6 +1050,203 @@ def test_saving_does_not_wait_for_a_lock_file_that_cannot_be_deleted(tmp_path, m
     assert not later.recovery_banner.is_showing() and not path.exists()
 
 
+def test_claim_draft_waits_for_slow_release_and_never_loses_new_lock(tmp_path, monkeypatch) -> None:
+    """Deterministic cross-platform reproduction of the 0.1s release_lock race:
+    re-claiming the same draft while the prior unlock() is still running must
+    wait for the prior unlock() to finish, succeed instead of returning None,
+    and never allow the old unlock() to delete the newly acquired lock file."""
+    path = tmp_path / "recovery" / "draft-race.json"
+    lock_file = path.with_name(f"{path.name}.lock")
+    real_lock_of = recovery._lock_of
+    unlock_entered, unlock_gate = threading.Event(), threading.Event()
+    events: list[str] = []
+    created = 0
+
+    class _TrackedLock:
+        def __init__(self, inner, *, slow_unlock: bool) -> None:
+            self._inner = inner
+            self._slow_unlock = slow_unlock
+            self.LockError = inner.LockError
+
+        def tryLock(self, timeout: int = 0) -> bool:
+            events.append("trylock_enter")
+            ok = self._inner.tryLock(timeout)
+            if ok:
+                events.append("trylock_ok")
+            return ok
+
+        def unlock(self) -> None:
+            events.append("unlock_enter")
+            if self._slow_unlock:
+                unlock_entered.set()
+                assert unlock_gate.wait(5)
+            self._inner.unlock()
+            events.append("unlock_exit")
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    def wrapped_lock_of(target: Path):
+        nonlocal created
+        inner = real_lock_of(target)
+        if target == path:
+            created += 1
+            return _TrackedLock(inner, slow_unlock=(created == 1))
+        return inner
+
+    monkeypatch.setattr(recovery, "_lock_of", wrapped_lock_of)
+    try:
+        lock1 = recovery.claim_draft(path)
+        assert lock1 is not None and lock_file.exists()
+
+        # release_lock() returns promptly while unlock() is still blocked.
+        started = time.monotonic()
+        recovery.release_lock(lock1)
+        assert time.monotonic() - started < 2.0
+        assert unlock_entered.wait(2.0)
+        assert any(t.name == "recovery-unlock" and t.is_alive() for t in threading.enumerate())
+        assert recovery._held(path) is False
+
+        # Concurrent same-process claim_draft(path) waits for lock1.unlock() instead of failing.
+        claimed: list = []
+        claim_done = threading.Event()
+
+        def reclaim() -> None:
+            claimed.append(recovery.claim_draft(path))
+            claim_done.set()
+
+        claimer = threading.Thread(target=reclaim)
+        claimer.start()
+        time.sleep(0.05)
+        assert not claim_done.is_set()
+
+        # Let the slow unlock complete; claimer must now acquire a fresh lock cleanly.
+        unlock_gate.set()
+        assert claim_done.wait(5.0)
+        claimer.join(5.0)
+        _join_unlocks()
+
+        lock2 = claimed[0]
+        assert lock2 is not None
+        assert lock_file.exists()
+        assert recovery.claim_draft(path) is None
+        # Strict lifecycle serialization: lock1's unlock finished BEFORE lock2's tryLock ran.
+        assert events.index("unlock_exit") < events.index("trylock_enter", 1)
+
+        # A stale duplicate release of lock1 must never disturb lock2's hold.
+        recovery.release_lock(lock1)
+        assert lock_file.exists() and recovery.claim_draft(path) is None
+
+        recovery.release_lock(lock2)
+        _join_unlocks()
+        assert not lock_file.exists()
+        assert recovery._lock_key(lock_file) not in recovery._LOCK_SLOTS
+    finally:
+        unlock_gate.set()
+        _join_unlocks()
+
+
+def test_claim_draft_recovers_orphaned_self_pid_lock_without_breaking_raw_qlockfile(tmp_path, monkeypatch) -> None:
+    """When Windows blocks DeleteFileW past Qt's ~8s unlock retry window, unlock()
+    exits leaving our own live PID in the .lock file. Same-process claim_draft()
+    must recover that orphaned file once deletable, while an unrelated raw
+    QLockFile held in the same process must still deny claim_draft()."""
+    path = tmp_path / "recovery" / "draft-orphan.json"
+    lock_file = path.with_name(f"{path.name}.lock")
+    real_lock_of = recovery._lock_of
+    created = 0
+
+    class _OrphaningLock:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+            self.LockError = inner.LockError
+
+        def unlock(self) -> None:
+            # Snapshot exact lock file bytes, unlock inner, then restore the file
+            # to simulate Qt's ~8s DeleteFileW retry giving up with our PID still on disk.
+            saved = lock_file.read_bytes()
+            self._inner.unlock()
+            lock_file.write_bytes(saved)
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    def wrapped_lock_of(target: Path):
+        nonlocal created
+        inner = real_lock_of(target)
+        if target == path:
+            created += 1
+            if created == 1:
+                return _OrphaningLock(inner)
+        return inner
+
+    monkeypatch.setattr(recovery, "_lock_of", wrapped_lock_of)
+    lock1 = recovery.claim_draft(path)
+    assert lock1 is not None
+    recovery.release_lock(lock1)
+    _join_unlocks()
+    assert lock_file.exists()
+    assert recovery._held(path) is False
+
+    # Same-process claim_draft() recovers the orphaned self-PID lock file cleanly.
+    lock2 = recovery.claim_draft(path)
+    assert lock2 is not None and lock_file.exists()
+    assert recovery._held(path) is True
+    recovery.release_lock(lock2)
+    _join_unlocks()
+    assert not lock_file.exists()
+
+    # By contrast, a raw external QLockFile held directly in this process (not released
+    # by release_lock) must still block claim_draft().
+    raw = QLockFile(str(lock_file))
+    raw.setStaleLockTime(0)
+    assert raw.tryLock(0)
+    try:
+        assert recovery.claim_draft(path) is None
+    finally:
+        raw.unlock()
+
+
+def test_slow_release_on_one_draft_does_not_block_other_drafts(tmp_path, monkeypatch) -> None:
+    """Per-path lock lifecycle serialization must never block independent drafts."""
+    folder = tmp_path / "recovery"
+    path_a, path_b = folder / "draft-a.json", folder / "draft-b.json"
+    real_lock_of = recovery._lock_of
+    entered_a, gate_a = threading.Event(), threading.Event()
+
+    class _SlowA:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+            self.LockError = inner.LockError
+
+        def unlock(self) -> None:
+            entered_a.set()
+            assert gate_a.wait(5)
+            self._inner.unlock()
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(recovery, "_lock_of", lambda p: _SlowA(real_lock_of(p)) if p == path_a else real_lock_of(p))
+    try:
+        lock_a = recovery.claim_draft(path_a)
+        assert lock_a is not None
+        recovery.release_lock(lock_a)
+        assert entered_a.wait(2.0)
+
+        started = time.monotonic()
+        lock_b = recovery.claim_draft(path_b)
+        assert lock_b is not None
+        assert recovery._held(path_b) is True
+        recovery.release_lock(lock_b)
+        assert time.monotonic() - started < 1.0
+        assert not path_b.with_name(f"{path_b.name}.lock").exists()
+    finally:
+        gate_a.set()
+        _join_unlocks()
+        assert not path_a.with_name(f"{path_a.name}.lock").exists()
+
+
 def _left_and_dealt_with(monkeypatch, *paths: Path) -> None:
     """Drafts whose removal was refused after they were dealt with."""
     unlink = Path.unlink
