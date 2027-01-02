@@ -61,13 +61,14 @@ def test_save_load_and_clear_round_trip(tmp_path: Path) -> None:
     raw = json.loads(path.read_text(encoding="utf-8"))
     assert raw["format"] == recovery.RECOVERY_FORMAT
     assert raw["source_path"] == "/tmp/example.json"
-    assert json.loads(raw["workfile_json"])["format"] == manuscript.WORKFILE_FORMAT_V8
+    assert "workfile_json" not in raw
+    assert raw["workfile"]["format"] == manuscript.WORKFILE_FORMAT_V8
 
     loaded = recovery.load_recovery(path)
     assert loaded.status == "valid"
     assert loaded.source_path == "/tmp/example.json"
     assert loaded.saved_at is not None
-    assert loaded.payload == json.loads(raw["workfile_json"])
+    assert loaded.payload == raw["workfile"]
     assert loaded.payload["translation_state"]["version"] == 3
     assert loaded.payload["alignments"] == payload["alignments"]
 
@@ -75,6 +76,52 @@ def test_save_load_and_clear_round_trip(tmp_path: Path) -> None:
     recovery.clear_recovery(path)  # idempotent
     assert not path.exists()
     assert recovery.load_recovery(path).status == "missing"
+
+
+def test_load_recovery_reads_legacy_v1_string_envelope(tmp_path: Path) -> None:
+    path = tmp_path / "recovery" / "draft-legacy.json"
+    path.parent.mkdir(parents=True)
+    payload = _sample_v4_payload()
+    workfile_json = manuscript.serialize_workfile(payload)
+    legacy_envelope = {
+        "format": recovery.RECOVERY_FORMAT_V1,
+        "saved_at": "2027-01-01T00:00:00+00:00",
+        "source_path": "/tmp/legacy.json",
+        "dropped_conflicting_choices": 1,
+        "workfile_json": workfile_json,
+    }
+    path.write_text(json.dumps(legacy_envelope, ensure_ascii=False), encoding="utf-8")
+
+    loaded = recovery.load_recovery(path)
+    assert loaded.status == "valid"
+    assert loaded.saved_at == "2027-01-01T00:00:00+00:00"
+    assert loaded.source_path == "/tmp/legacy.json"
+    assert loaded.dropped_conflicting_choices == 1
+    assert loaded.payload == json.loads(workfile_json)
+
+
+def test_save_recovery_with_frozen_snapshot_avoids_reparsing_state(tmp_path: Path, monkeypatch) -> None:
+    from wuwaterm_client.document.ownership import Document
+    from wuwaterm_client.document.state import FileSnapshot, freeze
+
+    path = tmp_path / "recovery" / "draft-frozen.json"
+    payload = _sample_v4_payload()
+    doc = Document.open(payload["source"], payload["target"])
+    frozen = freeze(doc, draft=True)
+
+    def forbid_fields(_self):
+        raise AssertionError("frozen.fields() must not be called on single-pass recovery save")
+
+    monkeypatch.setattr(FileSnapshot, "fields", forbid_fields)
+    recovery.save_recovery(path, payload, source_path="/tmp/direct.json", frozen=frozen)
+
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert raw["format"] == recovery.RECOVERY_FORMAT
+    assert "workfile_json" not in raw
+    assert raw["workfile"]["translation_state"] == json.loads(frozen.state)
+    loaded = recovery.load_recovery(path)
+    assert loaded.status == "valid"
+    assert loaded.payload == raw["workfile"]
 
 
 @pytest.mark.parametrize("side", ["source", "target"])
@@ -96,7 +143,9 @@ def test_load_recovery_handles_corrupt_and_truncated_files(tmp_path: Path) -> No
     for bad in (
         "{not valid json",
         json.dumps({"format": "wrong-format", "workfile_json": "{}"}),
-        json.dumps({"format": recovery.RECOVERY_FORMAT, "workfile_json": "{bad-workfile"}),
+        json.dumps({"format": recovery.RECOVERY_FORMAT_V1, "workfile_json": "{bad-workfile"}),
+        json.dumps({"format": recovery.RECOVERY_FORMAT, "workfile": "not-a-dict"}),
+        json.dumps({"format": recovery.RECOVERY_FORMAT, "workfile": {"format": "bad"}}),
         b"\xff\xfe\xfd",
     ):
         if isinstance(bad, bytes):
@@ -515,7 +564,8 @@ def test_chunked_recovery_write_matches_plain_json_byte_for_byte(tmp_path: Path)
     recovery.save_recovery(path, payload | {"translation_state": legacy})
     raw = path.read_bytes()
     parsed = json.loads(raw.decode("utf-8"))
-    assert len(parsed["workfile_json"]) > recovery._STRING_CHUNK
+    assert parsed["format"] == recovery.RECOVERY_FORMAT and "workfile_json" not in parsed
+    assert len(raw) > recovery._STRING_CHUNK
     expected = (json.dumps(parsed, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     assert raw == expected
     loaded = recovery.load_recovery(path)

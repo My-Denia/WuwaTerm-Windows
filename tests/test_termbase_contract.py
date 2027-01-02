@@ -820,6 +820,8 @@ def test_only_the_termbase_screens_import_the_termbase() -> None:
         "termbase.py",
         "ui/termbase_dialog.py",
         "ui/manuscript_view.py",
+        "ui/manuscript_consistency.py",
+        "ui/manuscript_memory.py",
         "ui/inspector_panel.py",
         "ui/context_popover.py",
         "ui/main_window.py",

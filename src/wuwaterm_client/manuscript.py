@@ -1226,6 +1226,30 @@ def parse_workfile(content: str) -> dict[str, Any]:
     return _parse_workfile(content, size)
 
 
+def parse_json_envelope(content: str) -> tuple[Any, bool]:
+    """Parse a recovery envelope in one pass, rejecting forbidden keys and
+    tracking whether any object contained duplicate keys."""
+    duplicate = False
+
+    def hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal duplicate
+        obj = dict(pairs)
+        if "__proto__" in obj or "constructor" in obj or "prototype" in obj:
+            raise WorkfileError("workfile_forbidden_field", "稿件文件含不支持的字段。")
+        if len(obj) != len(pairs):
+            duplicate = True
+        return obj
+
+    value = json.loads(content, object_pairs_hook=hook, parse_float=_json_number,
+                       parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+    return value, duplicate
+
+
+def validate_workfile_object(value: Any, size: int) -> dict[str, Any]:
+    """Validate an already-parsed JSON workfile object using its UTF-8 byte count."""
+    return _validate_workfile_value(value, size)
+
+
 def _validate_workfile_value(value: Any, size: int) -> dict[str, Any]:
     """Validate a parsed or writer-built workfile value using its UTF-8 byte count."""
     if size > MAX_V3_BYTES:
@@ -1443,45 +1467,107 @@ def with_file_features(payload: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _build_v8_dict(payload: Mapping[str, Any]) -> tuple[dict[str, Any], list[Any]]:
+    payload = with_file_features(payload)
+    try:
+        records = [_order_record(r) for r in payload.get("segments") or ()]
+        entries = [_order_history_choice(c) for c in payload.get("segment_choice_history") or ()]
+    except (KeyError, TypeError) as exc:
+        raise _segment_invalid() from exc
+    progress = payload.get("progress")
+    if progress is None:
+        progress = {"current": None, "completed": []}
+    try:
+        ordered = {"current": progress["current"], "completed": list(progress["completed"])}
+    except (KeyError, TypeError) as exc:
+        raise WorkfileError("workfile_progress_invalid", _MSG_PROGRESS) from exc
+    snapshots = list(payload.get("semantic_history") or ())[-MAX_SEMANTIC_HISTORY:]
+    written = {
+        "format": WORKFILE_FORMAT_V8,
+        "source": payload["source"],
+        "target": payload["target"],
+        "direction": payload["direction"],
+        "alignments": payload["alignments"],
+        "choices": payload["choices"],
+        "history": list(payload["history"])[-MAX_HISTORY:],
+        "semantic_decisions": list(payload.get("semantic_decisions") or ()),
+        "semantic_texts": _semantic_texts_needed(payload),
+        "semantic_history": snapshots,
+        "segments": records,
+        "segment_choice_history": entries,
+        "progress": ordered,
+        "review_features": payload["review_features"],
+        "format_envelope": _order_format_envelope(payload.get("format_envelope")),
+        "paragraph_protection": _order_paragraph_protection(payload.get("paragraph_protection")),
+        "entity_profiles": _order_entity_profiles(payload.get("entity_profiles", [])),
+        "translation_state": payload.get("translation_state"),
+    }
+    return written, snapshots
+
+
+def prepare_recovery_workfile(
+    payload: Mapping[str, Any],
+    *,
+    raw_translation_state: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None, list[Any]]:
+    """Validate a v8 workfile for single-pass recovery streaming.
+
+    Returns ``(written, raw_state_or_workfile, snapshots)``. When ``written``
+    is a dict, the caller streams it directly and splices
+    ``raw_state_or_workfile`` verbatim as ``translation_state`` when provided.
+    When ``written`` is ``None``, ``raw_state_or_workfile`` is the complete
+    encoded v8 JSON string (for legacy state migration or non-JSON-native
+    normalization).
+    """
+    if not isinstance(payload, Mapping):
+        raise WorkfileError("workfile_invalid_content", "稿件内容无效。")
+    if raw_translation_state is not None and (
+        not isinstance(raw_translation_state, str)
+        or not raw_translation_state.startswith("{")
+        or not raw_translation_state.endswith("}")
+        or _LONE_SURROGATE.search(raw_translation_state) is not None
+    ):
+        raise WorkfileError("workfile_invalid_content", "稿件内容无效，无法保存。")
+    try:
+        written, snapshots = _build_v8_dict(payload)
+        if raw_translation_state is not None:
+            written["translation_state"] = None
+        else:
+            state = written["translation_state"]
+            if state is None or (isinstance(state, dict) and state.get("version") in (1, 2)):
+                return None, _encode_v8_workfile(payload, isolate=False)[0], []
+        try:
+            _check_json_native(written)
+            _validate_workfile_value(written, 0)
+        except WorkfileError as exc:
+            if exc.code in ("workfile_duplicate_choices", "workfile_forbidden_field"):
+                raise
+            fallback = (
+                {**payload, "translation_state": json.loads(raw_translation_state)}
+                if raw_translation_state is not None
+                else payload
+            )
+            return None, _encode_v8_workfile(fallback, isolate=False)[0], []
+        except (_NeedsReparse, TypeError):
+            fallback = (
+                {**payload, "translation_state": json.loads(raw_translation_state)}
+                if raw_translation_state is not None
+                else payload
+            )
+            return None, _encode_v8_workfile(fallback, isolate=False)[0], []
+        return written, raw_translation_state, snapshots
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
+        if isinstance(exc, WorkfileError):
+            raise
+        raise WorkfileError("workfile_invalid_content", "稿件内容无效，无法保存。") from exc
+
+
 def _encode_v8_workfile(payload: Mapping[str, Any], *, isolate: bool = True) -> tuple[str, dict[str, Any]]:
     """Emit one compact container. Only old semantic snapshots may yield to the byte limit."""
     if not isinstance(payload, Mapping):
         raise WorkfileError("workfile_invalid_content", "稿件内容无效。")
     try:
-        payload = with_file_features(payload)
-        try:
-            records = [_order_record(r) for r in payload.get("segments") or ()]
-            entries = [_order_history_choice(c) for c in payload.get("segment_choice_history") or ()]
-        except (KeyError, TypeError) as exc:
-            raise _segment_invalid() from exc
-        progress = payload.get("progress")
-        if progress is None:
-            progress = {"current": None, "completed": []}
-        try:
-            ordered = {"current": progress["current"], "completed": list(progress["completed"])}
-        except (KeyError, TypeError) as exc:
-            raise WorkfileError("workfile_progress_invalid", _MSG_PROGRESS) from exc
-        snapshots = list(payload.get("semantic_history") or ())[-MAX_SEMANTIC_HISTORY:]
-        written = {
-            "format": WORKFILE_FORMAT_V8,
-            "source": payload["source"],
-            "target": payload["target"],
-            "direction": payload["direction"],
-            "alignments": payload["alignments"],
-            "choices": payload["choices"],
-            "history": list(payload["history"])[-MAX_HISTORY:],
-            "semantic_decisions": list(payload.get("semantic_decisions") or ()),
-            "semantic_texts": _semantic_texts_needed(payload),
-            "semantic_history": snapshots,
-            "segments": records,
-            "segment_choice_history": entries,
-            "progress": ordered,
-            "review_features": payload["review_features"],
-            "format_envelope": _order_format_envelope(payload.get("format_envelope")),
-            "paragraph_protection": _order_paragraph_protection(payload.get("paragraph_protection")),
-            "entity_profiles": _order_entity_profiles(payload.get("entity_profiles", [])),
-            "translation_state": payload.get("translation_state"),
-        }
+        written, snapshots = _build_v8_dict(payload)
         while True:
             content = json.dumps(written, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
             size = len(content.encode("utf-8"))

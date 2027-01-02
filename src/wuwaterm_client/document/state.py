@@ -17,9 +17,12 @@ class FileSnapshot(NamedTuple):
     state: str
     protection: str
 
+    def protection_entries(self) -> list[dict]:
+        return [] if self.protection == "[]" else json.loads(self.protection)
+
     def fields(self) -> dict:
         return {"translation_state": json.loads(self.state), "alignments": None,
-                "paragraph_protection": json.loads(self.protection)}
+                "paragraph_protection": self.protection_entries()}
 
 
 def freeze(doc: Document, *, draft: bool) -> FileSnapshot:

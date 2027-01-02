@@ -423,20 +423,38 @@ def test_reopening_hidden_inspector_avoids_reset_double_sort_structure_plan_and_
 
         changes = RowChanges(view.terms_page.findings.source_model)
         view.set_inspector_visible(False)
+        progress_calls: list[int] = []
+        pairs_calls: list[int] = []
+        orig_progress = view._progress
+        orig_pairs = view._controller.edits.current_pairs
+
+        def tracked_progress(*args, **kwargs):
+            progress_calls.append(1)
+            return orig_progress(*args, **kwargs)
+
+        def tracked_pairs(*args, **kwargs):
+            pairs_calls.append(1)
+            return orig_pairs(*args, **kwargs)
+
+        monkeypatch.setattr(view, "_progress", tracked_progress)
+        monkeypatch.setattr(view._controller.edits, "current_pairs", tracked_pairs)
         qapp.processEvents()
         # Edit one segment while the inspector is hidden.
         view.target_edit.textCursor().insertText("!")
         view._refresh_derived()
         qapp.processEvents()
 
+        # Hidden review panel performs zero full-document progress/pairs scans.
+        assert progress_calls == [] and pairs_calls == []
         # Model was NOT reset/cleared while hidden.
         assert changes.resets.count() == 0
         assert view.terms_page.findings.source_model.rowCount() == initial_rows
 
-        # Re-expand the inspector.
+        # Re-expand the inspector: flushes deferred progress once.
         tm_calls.clear()
         view.set_inspector_visible(True)
         qapp.processEvents()
+        assert len(progress_calls) == 1
 
         changes.assert_incremental(0.25)
         assert plan_calls == [], "render_structure must not call structure.plan()"

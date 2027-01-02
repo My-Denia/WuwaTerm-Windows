@@ -276,14 +276,17 @@ def test_manuscript_view_prompt_references_stale_and_never_persisted_in_workfile
         await client.aclose()
 
     asyncio.run(run())
-    assert view.prompt_references_panel.record is not None and not view.prompt_references_panel.is_stale
     assert view.inspector.isHidden()
+    assert view._document_prompt_ref is not None
+    # Hidden reference panel skips background rendering until opened.
+    assert view.prompt_references_panel.record is None
     view.inspector.setCurrentWidget(view.memory_scroll)
     view.set_inspector_visible(True)
     view.retrieval_bar.include_check.click()
     assert view.inspector.currentWidget() is view.memory_scroll
     view.retrieval_bar.include_check.click()
     assert view.prompt_references_panel.isVisibleTo(view)
+    assert view.prompt_references_panel.record is not None and not view.prompt_references_panel.is_stale
     assert view.save_document()
     saved_doc = json.loads(path.read_text(encoding="utf-8"))
     assert "prompt_references" not in saved_doc and "knowledge" not in saved_doc
@@ -299,6 +302,57 @@ def test_manuscript_view_prompt_references_stale_and_never_persisted_in_workfile
     view.close()
 
 
+def test_hidden_prompt_references_skip_stale_and_set_record_until_visible(qapp, tmp_path, monkeypatch) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/documents/translations":
+            return ds.answer(request, "Jinhsi is the Magistrate of Jinzhou.", prompt_references=_prompt_refs_json())
+        raise AssertionError(request.url.path)
+
+    client = _client(handler, caps=ALL_CAPS)
+    view = ManuscriptView(client)
+    view.set_capabilities(ALL_CAPS)
+    view.retrieval_bar.set_include_prompt_references(True)
+    _open_workfile(view, tmp_path, "今汐是今州令尹。")
+
+    async def run() -> None:
+        view.translate_button.click()
+        await _wait_translated(view)
+        await client.aclose()
+
+    set_record_calls: list[bool] = []
+    orig_set_record = view.prompt_references_panel.set_record
+
+    def tracked_set_record(record, *, stale: bool = False):
+        set_record_calls.append(stale)
+        return orig_set_record(record, stale=stale)
+
+    monkeypatch.setattr(view.prompt_references_panel, "set_record", tracked_set_record)
+    stale_calls: list[int] = []
+    orig_is_stale = knowledge.PromptReferenceRecord.is_stale
+
+    def tracked_is_stale(self, **kwargs):
+        stale_calls.append(1)
+        return orig_is_stale(self, **kwargs)
+
+    monkeypatch.setattr(knowledge.PromptReferenceRecord, "is_stale", tracked_is_stale)
+
+    try:
+        asyncio.run(run())
+        assert view.inspector.isHidden()
+        assert set_record_calls == [] and stale_calls == []
+        view.target_edit.insertPlainText("!")
+        view._follow_references()
+        assert set_record_calls == [] and stale_calls == []
+
+        view._open_inspector(view.reference_scroll)
+        assert len(stale_calls) == 1
+        assert set_record_calls == [True]
+        assert view.prompt_references_panel.record is not None and view.prompt_references_panel.is_stale
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
 def test_one_remaining_unit_has_its_own_evidence_and_never_claims_the_whole_draft(qapp, tmp_path, monkeypatch) -> None:
     phrase = "今汐是今州令尹。"
     source = phrase + "\n\n" + phrase
@@ -309,6 +363,8 @@ def test_one_remaining_unit_has_its_own_evidence_and_never_claims_the_whole_draf
     view.retrieval_bar.set_include_prompt_references(True)
     doc = Document.seed(source, target, [dict(start=0, end=len(phrase), left=0, right=len(target))])
     _open_workfile(view, tmp_path, source, target, "en", doc=doc)
+    view.resize(1280, 760)
+    view._open_inspector(view.reference_scroll)
     view.show()
     monkeypatch.setattr(view._controller.edits, "memory_units", lambda: pytest.fail("reading evidence loaded the memory table"))
 
@@ -370,6 +426,8 @@ def test_a_late_delivery_never_resets_references_after_an_edit_or_clear(qapp, tm
     view.set_capabilities(ALL_CAPS)
     view.retrieval_bar.set_include_prompt_references(True)
     _open_workfile(view, tmp_path, "今汐。\n\n忌炎。")
+    view.resize(1280, 760)
+    view._open_inspector(view.reference_scroll)
     view.show()
 
     async def run() -> None:
@@ -414,6 +472,8 @@ def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp
             "target": {"start": 0, "end": len(target), "text": target},
         }],
     )
+    view.resize(1280, 760)
+    view._open_inspector(view.reference_scroll)
     view.show()
 
     async def run() -> None:
