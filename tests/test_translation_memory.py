@@ -1309,15 +1309,27 @@ def test_single_line_writes_preserve_empty_legacy_cache_and_push_down_limit(stor
 # -- SQLite FTS5 trigram index & guardrails -----------------------------------
 
 
+def _seed_db_row(row: dict) -> dict:
+    return row | {"source_fold": row["source_text"].casefold(), "target_fold": row["target_text"].casefold()}
+
+
+def _legacy_insert(conn: sqlite3.Connection, row: dict) -> int:
+    cols = (*tm._ENTRY_KEYS, "source_hash", "source_norm", "source_masked")
+    sql = f"INSERT INTO tm_entries ({', '.join(cols)}) VALUES ({', '.join(':' + k for k in cols)})"
+    return conn.execute(sql, row).lastrowid
+
+
 def test_legacy_db_without_fts5_migrates_in_one_transaction_and_reopens_idempotently(tmp_path, monkeypatch):
-    """Opening a pre-FTS5 v1 database creates tm_fts/tm_fts_v/triggers, rebuilds
-    in one transaction, switches to WAL, and reopens with zero extra writes."""
+    """Opening a pre-W2 v1 database (without source_fold/target_fold or with legacy
+    case_sensitive=0 tm_fts + tm_entries_unicode) adds/backfills fold columns,
+    upgrades tm_fts to case_sensitive=1, drops tm_entries_unicode, switches to WAL,
+    and reopens with zero extra writes."""
     path = tmp_path / "legacy_tm.sqlite3"
     conn = sqlite3.connect(path)
     try:
         conn.execute("PRAGMA journal_mode = DELETE")
         conn.execute(tm._SCHEMA_TABLE)
-        conn.execute(tm._ENTRIES_TABLE)
+        conn.execute(tm._LEGACY_ENTRIES_TABLE)
         conn.executemany(
             "INSERT INTO tm_schema (key, value) VALUES (?, ?)",
             [("format", tm.TM_FORMAT), ("schema_version", str(tm.TM_SCHEMA_VERSION))],
@@ -1328,18 +1340,19 @@ def test_legacy_db_without_fts5_migrates_in_one_transaction_and_reopens_idempote
         seed_rows = [
             ("打开宝箱获得奖励", "Open the chest to claim the reward", "en"),
             ("Café Résumé：黑海岸加密档案", "Café Résumé: Black Shores archive", "en"),
+            ("Straße ﬁle Kelvin", "street ligature kelvin", "en"),
             ("今汐与守岸人", "Jinhsi and Shorekeeper", "en"),
         ]
         for idx, (src, tgt, direction) in enumerate(seed_rows):
             row = _entry(idx, source_text=src, target_text=tgt, direction=direction, terms_db_revision="r14")
-            conn.execute(tm._INSERT, row | tm._keys(src))
+            _legacy_insert(conn, row | tm._keys(src))
         conn.commit()
     finally:
         conn.close()
 
-    # Opening migrates automatically without altering tm_schema or tm_entries columns.
+    # Opening migrates automatically without altering tm_schema or portable export contract.
     store = tm.TranslationMemory(path, clock=lambda: STAMP)
-    assert store.usable and len(store) == 3
+    assert store.usable and len(store) == 4
     with sqlite3.connect(path) as db:
         assert db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         assert dict(db.execute("SELECT key, value FROM tm_schema")) == {
@@ -1351,17 +1364,57 @@ def test_legacy_db_without_fts5_migrates_in_one_transaction_and_reopens_idempote
             "id", "direction", "source_text", "source_norm", "source_masked", "source_hash",
             "target_text", "prev_source_hash", "next_source_hash", "origin",
             "terms_db_revision", "game_version", "note", "use_count", "created_at", "updated_at",
+            "source_fold", "target_fold",
         ]
-        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        tables = {row[0]: row[1] for row in db.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table'")}
         triggers = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")}
-        assert {"tm_fts", "tm_fts_v"} <= tables
-        assert {"tm_entries_ai", "tm_entries_ad", "tm_entries_au"} <= triggers
+        indexes = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+        assert {"tm_fts", "tm_fts_v"} <= tables.keys()
+        assert "source_fold" in tables["tm_fts"] and "case_sensitive 1" in tables["tm_fts"]
+        assert "tm_entries_unicode" not in indexes
+        assert "tm_entries_unfolded" in indexes
+        assert {"tm_entries_ai", "tm_entries_ad", "tm_entries_au", "tm_entries_au_raw"} <= triggers
         db.execute("INSERT INTO tm_fts(tm_fts, rank) VALUES('integrity-check', 1)")
 
     assert [e.source_text for e in store.entries(query="CAFÉ RÉSUMÉ")] == ["Café Résumé：黑海岸加密档案"]
+    assert [e.source_text for e in store.entries(query="STRASSE")] == ["Straße ﬁle Kelvin"]
+    assert [e.source_text for e in store.entries(query="FILE")] == ["Straße ﬁle Kelvin"]
+    assert [e.source_text for e in store.entries(query="kelvin")] == ["Straße ﬁle Kelvin"]
     assert [e.source_text for e in store.entries(query="今汐")] == ["今汐与守岸人"]
     refs = store.few_shot_batch(["请打开宝箱获得奖励"], "en", "r14", None)[0]
     assert refs and refs[0]["source"] == "打开宝箱获得奖励"
+    # Portable JSON export must never leak local source_fold/target_fold columns.
+    exported = json.loads(store.export_tm_json().data)
+    assert all("source_fold" not in item and "target_fold" not in item for item in exported["entries"])
+
+    # Also verify upgrading from an older #266/#284 FTS5 cs=0 + tm_entries_unicode DB.
+    old_fts_path = tmp_path / "legacy_fts0.sqlite3"
+    conn = sqlite3.connect(old_fts_path)
+    try:
+        conn.execute(tm._SCHEMA_TABLE)
+        conn.execute(tm._LEGACY_ENTRIES_TABLE)
+        conn.executemany(
+            "INSERT INTO tm_schema (key, value) VALUES (?, ?)",
+            [("format", tm.TM_FORMAT), ("schema_version", str(tm.TM_SCHEMA_VERSION))],
+        )
+        conn.execute("CREATE INDEX tm_entries_unicode ON tm_entries(id) WHERE source_text GLOB '*[^ -~]*'")
+        conn.execute(
+            "CREATE VIRTUAL TABLE tm_fts USING fts5(source_text, target_text, content='tm_entries',"
+            " content_rowid='id', tokenize='trigram case_sensitive 0', detail='column')"
+        )
+        conn.execute("CREATE VIRTUAL TABLE tm_fts_v USING fts5vocab(tm_fts, col)")
+        row = _entry(0, source_text="Straße", target_text="street", terms_db_revision="r14")
+        _legacy_insert(conn, row | tm._keys("Straße"))
+        conn.execute("INSERT INTO tm_fts(tm_fts) VALUES('rebuild')")
+        conn.commit()
+    finally:
+        conn.close()
+    upgraded = tm.TranslationMemory(old_fts_path, clock=lambda: STAMP)
+    assert upgraded.usable and [e.source_text for e in upgraded.entries(query="STRASSE")] == ["Straße"]
+    with sqlite3.connect(old_fts_path) as db:
+        assert "tm_entries_unicode" not in {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        assert "case_sensitive 1" in db.execute("SELECT sql FROM sqlite_master WHERE name='tm_fts'").fetchone()[0]
+        db.execute("INSERT INTO tm_fts(tm_fts, rank) VALUES('integrity-check', 1)")
 
     # Reopening a migrated DB is idempotent: no write transaction or rebuild runs.
     writes = 0
@@ -1377,11 +1430,11 @@ def test_legacy_db_without_fts5_migrates_in_one_transaction_and_reopens_idempote
     assert reopened.usable and writes == 0
 
     # If a trigger is dropped and data drifts, rank=1 integrity-check catches the
-    # external-content mismatch, and reopening repairs the trigger + rebuilds.
+    # external-content mismatch, and reopening repairs the trigger, folds + rebuilds.
     monkeypatch.setattr(tm.TranslationMemory, "_write_transaction", orig_tx)
     with sqlite3.connect(path) as db:
         db.execute("DROP TRIGGER tm_entries_au")
-        db.execute("UPDATE tm_entries SET source_text = '修复后的文本段落' WHERE id = 1")
+        db.execute("UPDATE tm_entries SET source_text = '修复后的文本段落', source_fold = '修复后的文本段落' WHERE id = 1")
         db.commit()
         with pytest.raises(sqlite3.DatabaseError):
             db.execute("INSERT INTO tm_fts(tm_fts, rank) VALUES('integrity-check', 1)")
@@ -1447,28 +1500,32 @@ def test_concordance_fts5_cross_join_unicode_short_queries_and_false_positive_fi
 
 def _manager_ids(store, query, direction=None):
     with closing(tm.ManagerRows(store)) as rows:
-        head = []
-        count, total, _ = rows.load(query, direction, None, lambda: False, head.extend)
+        page, has_more, count, capped, total, _ = rows.load(query, direction, None, lambda: False)
         assert total == len(store)
-        ids = [r["id"] for start in range(0, count, rows.PAGE) for r in rows.page(start)]
-        assert len(ids) == count and ids[:len(head)] == [r["id"] for r in head]
+        ids = [r["id"] for r in page]
+        while has_more:
+            chunk = rows.next_page()
+            ids.extend(r["id"] for r in chunk)
+            has_more = rows.has_more
+        if capped:
+            assert count == rows.COUNT_CAP and len(ids) > rows.COUNT_CAP
+        else:
+            assert len(ids) == count
         return ids
 
 
-def test_manager_preview_matches_trimmed_query_and_releases_failed_snapshot(store):
+def test_manager_trimmed_query_and_releases_failed_snapshot(store, monkeypatch):
     first = store.add("k one", "甲", "en")
     second = store.add("K2", "乙", "en")
     for query in ("k ", " "):
         assert _manager_ids(store, query) == [second.id, first.id]
 
-    def fail_preview(page):
-        raise ValueError("preview failed")
-
     rows = tm.ManagerRows(store)
-    with pytest.raises(ValueError, match="preview failed"):
-        rows.load("", None, None, lambda: False, fail_preview)
+    monkeypatch.setattr(rows, "_fetch_page", lambda _db: (_ for _ in ()).throw(ValueError("fetch failed")))
+    with pytest.raises(ValueError, match="fetch failed"):
+        rows.load("", None, None, lambda: False)
     assert rows.db is None
-    assert rows.page(0) == [] and rows.detail(0) is None
+    assert rows.next_page() == [] and rows.detail(first.id) is None
 
 
 def test_manager_rows_zero_temp_table_zero_idle_tx_and_pragmas(tmp_path):
@@ -1490,23 +1547,21 @@ def test_manager_rows_zero_temp_table_zero_idle_tx_and_pragmas(tmp_path):
         ("共鸣解放", None, [skill.id]),
     ):
         with closing(tm.ManagerRows(store)) as rows:
-            count, total, _ = rows.load(query, direction, None, lambda: False, lambda _p: None)
-            assert count == len(expected) and total == 5
+            page, has_more, count, capped, total, _ = rows.load(query, direction, None, lambda: False)
+            assert count == len(expected) and not capped and not has_more and total == 5
             assert rows.db is not None and not rows.db.in_transaction
             assert rows.db.execute("SELECT name FROM sqlite_temp_master WHERE type = 'table'").fetchall() == []
             assert rows.db.execute("PRAGMA mmap_size").fetchone()[0] == 0
             assert rows.db.execute("PRAGMA cache_size").fetchone()[0] == -8000
             assert rows.db.execute("PRAGMA temp_store").fetchone()[0] == 2
-            page = rows.page(0)
             assert [r["id"] for r in page] == expected
-            assert not rows.db.in_transaction
-            detail = rows.detail(0, entry_id=expected[0])
+            detail = rows.detail(expected[0])
             assert detail is not None and detail.id == expected[0]
             assert not rows.db.in_transaction
         assert rows.db is None
 
 
-def test_manager_rows_skips_python_udf_on_clean_store_and_detects_external_unicode(tmp_path):
+def test_manager_rows_uses_folded_columns_without_udf_and_detects_external_raw_writes(tmp_path):
     store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
     store.add("Black Shores archive", "黑海岸档案", "en")
     store.add("Kelvin temperature", "开尔文温标", "en")
@@ -1516,41 +1571,44 @@ def test_manager_rows_skips_python_udf_on_clean_store_and_detects_external_unico
         with _trace_sql("contains_folded") as udf_sql:
             assert store.entries(query=query)
             assert _manager_ids(store, query)
-        assert udf_sql == [], f"unexpected contains_folded on clean store for {query!r}: {udf_sql}"
+        assert udf_sql == []
 
-    # External writer inserts a special-casefold row; next query must immediately recall it.
+    # External raw SQL UPDATE (without source_fold) clears source_fold via trigger and heals on next read.
     special = store.add("placeholder", "占位", "en")
     with sqlite3.connect(store.path) as writer:
         writer.execute("UPDATE tm_entries SET source_text = 'Kelvin unit' WHERE id = ?", (special.id,))
         writer.commit()
     assert special.id in [e.id for e in store.entries(query="kelvin")]
     assert special.id in _manager_ids(store, "kelvin")
+    with sqlite3.connect(store.path) as db:
+        db.execute("INSERT INTO tm_fts(tm_fts, rank) VALUES('integrity-check', 1)")
 
 
-def test_manager_rows_reopen_after_external_unicode_inserts_recalls_special_casefold(tmp_path):
+def test_manager_rows_reopen_after_external_raw_unicode_inserts_recalls_special_casefold(tmp_path):
     store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
     store.add("plain ascii row", "普通行", "en")
     rows = tm.ManagerRows(store)
     try:
-        # First load on clean DB (no _NON_BASIC rows), then close connection.
-        assert rows.load("kelvin", None, None, lambda: False, lambda _p: None)[:2] == (0, 1)
+        page, has_more, count, capped, total, _ = rows.load("kelvin", None, None, lambda: False)
+        assert (page, has_more, count, capped, total) == ([], False, 0, False, 1)
         rows.close()
         assert rows.db is None
 
-        # External writer inserts Straße, ﬁle, and Kelvin; triggers maintain FTS and unicode partial index.
+        # External raw SQL INSERT omitting source_fold/target_fold leaves them NULL; next read backfills & indexes.
         inserted = {}
         with sqlite3.connect(store.path) as writer:
             for src, tgt in (("Straße", "street"), ("ﬁle", "ligature"), ("Kelvin", "unit")):
                 row = _entry(source_text=src, target_text=tgt) | tm._keys(src)
-                inserted[src] = writer.execute(tm._INSERT, row).lastrowid
+                inserted[src] = _legacy_insert(writer, row)
             writer.commit()
 
-        # Reusing the same ManagerRows instance across close/reopen must recall every special row.
         for query, expected_src in (("STRASSE", "Straße"), ("fi", "ﬁle"), ("kelvin", "Kelvin")):
-            count, total, _ = rows.load(query, None, None, lambda: False, lambda _p: None)
-            assert total == 4 and count == 1
-            assert [r["id"] for r in rows.page(0)] == [inserted[expected_src]]
+            page, has_more, count, capped, total, _ = rows.load(query, None, None, lambda: False)
+            assert total == 4 and count == 1 and not capped and not has_more
+            assert [r["id"] for r in page] == [inserted[expected_src]]
             rows.close()
+        with sqlite3.connect(store.path) as db:
+            db.execute("INSERT INTO tm_fts(tm_fts, rank) VALUES('integrity-check', 1)")
     finally:
         rows.close()
 
@@ -1566,39 +1624,29 @@ def test_manager_rows_detail_binds_exact_id_and_select_id_handles_out_of_order_t
     expected = [e2.id, e3.id, e1.id, e4.id]
     with closing(tm.ManagerRows(store)) as rows:
         for idx, entry_id in enumerate(expected):
-            _, _, selected = rows.load("", None, entry_id, lambda: False, lambda _p: None)
+            *_, selected = rows.load("", None, entry_id, lambda: False)
             assert selected == idx
-        _, _, en_sel = rows.load("", "en", e1.id, lambda: False, lambda _p: None)
+        *_, en_sel = rows.load("", "en", e1.id, lambda: False)
         assert en_sel == 1
-        _, _, miss = rows.load("", "en", e3.id, lambda: False, lambda _p: None)
+        *_, miss = rows.load("", "en", e3.id, lambda: False)
         assert miss is None
-        _, _, filt_sel = rows.load("alpha", None, e1.id, lambda: False, lambda _p: None)
+        *_, filt_sel = rows.load("alpha", None, e1.id, lambda: False)
         assert filt_sel == 2
 
     # External insert shifts live ranks, but explicit entry_id stays pinned to the displayed row.
     with closing(tm.ManagerRows(store)) as rows:
-        rows.load("", None, None, lambda: False, lambda _p: None)
-        page0 = rows.page(0)
+        page0, *_ = rows.load("", None, None, lambda: False)
         displayed_id = page0[1]["id"]
         assert displayed_id == e3.id
         stamps.append("2026-12-31T00:00:00Z")
         store.add("brand new", "最新", "en")
-        pinned = rows.detail(1, entry_id=displayed_id)
+        pinned = rows.detail(displayed_id)
         assert pinned is not None and pinned.id == e3.id
 
 
-def test_concordance_keeps_uncased_typography_out_of_unicode_fallback(store):
+def test_concordance_folded_fts5_handles_uncased_typography_without_union(store):
     text = "“共鸣解放：”……——‘’·×÷～かなカナ\n下一行"
     entry = store.add(text, "“Black Shores” — it’s open…", "en")
-    # An older partial predicate cannot serve the new INDEXED BY query.
-    with sqlite3.connect(store.path) as db:
-        db.execute("DROP INDEX tm_entries_unicode")
-        db.execute("CREATE INDEX tm_entries_unicode ON tm_entries(id) WHERE source_text GLOB '*[^ -~]*'")
-    store = tm.TranslationMemory(store.path)
-    with sqlite3.connect(store.path) as db:
-        definition = db.execute("SELECT sql FROM sqlite_master WHERE name='tm_entries_unicode'").fetchone()[0]
-        predicate = definition.split(" WHERE ", 1)[1]
-        assert not db.execute(f"SELECT id FROM tm_entries INDEXED BY tm_entries_unicode WHERE {predicate}").fetchall()
     with _trace_sql("FROM tm_fts f") as statements:
         for query in ("共鸣解放：", "”……——", "かなカナ\n下"):
             assert _manager_ids(store, query) == [entry.id]
@@ -1651,11 +1699,11 @@ def test_concordance_special_unicode_casefold_expansions_and_limit_ordering(tmp_
         assert store.entries(query="FINAL") == []
 
 
-def test_manager_rows_lazy_paging_no_full_id_materialization_and_disjoint_union_all(tmp_path, monkeypatch):
-    """Filtered queries must never materialize full ID arrays in Python, must
-    deduplicate dual-match Unicode rows under UNION ALL, and must match exact
-    recall/ordering across sequential keyset pages, random jumps, detail(), and
-    select_id on out-of-order timestamps."""
+def test_manager_rows_pure_keyset_paging_zero_offset_and_bounded_count(tmp_path, monkeypatch):
+    """Filtered and unfiltered queries must use pure keyset paging (zero OFFSET,
+    zero UNION ALL, zero temp tables), match exact recall/ordering across all
+    incremental pages, locate select_id past page 0 via keyset, and cap counts
+    above COUNT_CAP."""
     import random
 
     store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
@@ -1698,6 +1746,8 @@ def test_manager_rows_lazy_paging_no_full_id_materialization_and_disjoint_union_
             "source_hash": f"{i:064x}",
             "source_norm": src,
             "source_masked": src,
+            "source_fold": src.casefold(),
+            "target_fold": tgt.casefold(),
         })
     with store._write_transaction() as conn:
         conn.execute("DROP TRIGGER tm_entries_ai")
@@ -1707,7 +1757,6 @@ def test_manager_rows_lazy_paging_no_full_id_materialization_and_disjoint_union_
 
     monkeypatch.setattr(tm.ManagerRows, "PAGE", 16)
     monkeypatch.setattr(tm.ManagerRows, "_FTS_CAP", 60)
-    monkeypatch.setattr(tm.ManagerRows, "_PROBE", 64)
 
     for query, direction in (
         ("k", None), ("k", "en"), ("After", None), ("After", "zh"),
@@ -1716,44 +1765,36 @@ def test_manager_rows_lazy_paging_no_full_id_materialization_and_disjoint_union_
     ):
         expected = [e.id for e in store.entries(query=query, direction=direction)]
         assert len(expected) == len(set(expected)), f"duplicate entries() IDs for {(query, direction)}"
-        with closing(tm.ManagerRows(store)) as rows:
-            preview_ids: list[int] = []
-            count, total, _ = rows.load(query, direction, None, lambda: False,
-                                        lambda p, out=preview_ids: out.extend(r["id"] for r in p))
-            assert count == len(expected) and total == 320
-            assert not hasattr(rows, "_ids")
-            assert len(rows._head_ids) <= rows.PAGE
+        with _trace_sql("OFFSET") as offset_sql, _trace_sql("UNION") as union_sql, closing(tm.ManagerRows(store)) as rows:
+            page0, has_more, count, capped, total, _ = rows.load(query, direction, None, lambda: False)
+            assert count == len(expected) and not capped and total == 320
             assert not rows.db.in_transaction
             assert rows.db.execute("SELECT name FROM sqlite_temp_master WHERE type = 'table'").fetchall() == []
-            assert expected[:len(preview_ids)] == preview_ids
-
-            # Sequential keyset paging across every page.
-            seq_ids = [r["id"] for start in range(0, count, rows.PAGE) for r in rows.page(start)]
+            seq_ids = [r["id"] for r in page0]
+            while has_more:
+                seq_ids.extend(r["id"] for r in rows.next_page())
+                has_more = rows.has_more
             assert seq_ids == expected
-
-            # Random jumps + out-of-page detail() + select_id past page 0.
-            if count > rows.PAGE * 2:
-                jump = (count - 1) - (count - 1) % rows.PAGE
-                assert [r["id"] for r in rows.page(jump)] == expected[jump : jump + rows.PAGE]
-                assert [r["id"] for r in rows.page(rows.PAGE)] == expected[rows.PAGE : rows.PAGE * 2]
+            if len(expected) > rows.PAGE + 5:
                 target_idx = rows.PAGE + 5
-                detail = rows.detail(target_idx)
+                detail = rows.detail(expected[target_idx])
                 assert detail is not None and detail.id == expected[target_idx]
-                _, _, selected = rows.load(query, direction, expected[target_idx], lambda: False, lambda _p: None)
-                assert selected == target_idx
+                loaded, _, _, _, _, selected = rows.load(query, direction, expected[target_idx], lambda: False)
+                assert selected == target_idx and loaded[selected]["id"] == expected[target_idx]
                 assert not rows.db.in_transaction
+        assert offset_sql == [] and union_sql == []
 
 
-def test_manager_rows_unicode_merge_bounds_fetched_rows_per_page(tmp_path, monkeypatch):
-    """5,000 same-timestamp rows (newest 96 'k' + remaining 4,904 'K'): page 2+
-    must bound the tm_entries_unicode branch to O(PAGE) instead of materializing
-    all 4,904 Unicode rows into Python."""
+def test_manager_rows_folded_keyset_caps_count_above_1000_and_pages_uniformly(tmp_path):
+    """1,200 same-timestamp mixed ASCII/Unicode ('k' + 'K') rows: filtered load
+    reports count_capped=True (1,000+) and pure keyset pages deliver all 1,200
+    rows in strict DESC order with zero OFFSET and zero duplicates."""
     store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
     rows_data = [
         {
             "direction": "en",
-            "source_text": f"{'k' if i > 4904 else 'K'} {i}",
-            "target_text": f"t{i}",
+            "source_text": (src := f"{'k' if i > 1104 else 'K'} {i}"),
+            "target_text": (tgt := f"t{i}"),
             "prev_source_hash": None,
             "next_source_hash": None,
             "origin": "human_confirmed",
@@ -1764,10 +1805,12 @@ def test_manager_rows_unicode_merge_bounds_fetched_rows_per_page(tmp_path, monke
             "created_at": STAMP,
             "updated_at": STAMP,
             "source_hash": f"{i:064x}",
-            "source_norm": f"{'k' if i > 4904 else 'K'} {i}",
-            "source_masked": f"{'k' if i > 4904 else 'K'} {i}",
+            "source_norm": src,
+            "source_masked": src,
+            "source_fold": src.casefold(),
+            "target_fold": tgt.casefold(),
         }
-        for i in range(1, 5001)
+        for i in range(1, 1201)
     ]
     with store._write_transaction() as conn:
         conn.execute("DROP TRIGGER tm_entries_ai")
@@ -1775,26 +1818,19 @@ def test_manager_rows_unicode_merge_bounds_fetched_rows_per_page(tmp_path, monke
         conn.execute(tm._FTS_TRIGGER_AI)
         conn.execute("INSERT INTO tm_fts(tm_fts) VALUES('rebuild')")
 
-    raw_lengths: list[int] = []
-    orig_raw = tm.ManagerRows._raw
-
-    def traced_raw(db, sql, params=()):
-        result = orig_raw(db, sql, params)
-        raw_lengths.append(len(result))
-        return result
-
-    monkeypatch.setattr(tm.ManagerRows, "_raw", staticmethod(traced_raw))
-    with closing(tm.ManagerRows(store)) as rows:
-        count, total, _ = rows.load("k", None, None, lambda: False, lambda _p: None)
-        assert count == 5000 and total == 5000
-        p0 = [r["id"] for r in rows.page(0)]
-        p1 = [r["id"] for r in rows.page(96)]
-        p2 = [r["id"] for r in rows.page(192)]
-
-    assert p0 == list(range(5000, 4904, -1))
-    assert p1 == list(range(4904, 4808, -1))
-    assert p2 == list(range(4808, 4712, -1))
-    assert raw_lengths and max(raw_lengths) <= tm.ManagerRows.PAGE
+    with _trace_sql("OFFSET") as offset_sql, closing(tm.ManagerRows(store)) as rows:
+        page0, has_more, count, capped, total, _ = rows.load("k", None, None, lambda: False)
+        assert count == 1000 and capped is True and total == 1200 and has_more is True
+        assert [r["id"] for r in page0] == list(range(1200, 1104, -1))
+        p1 = rows.next_page()
+        p2 = rows.next_page()
+        assert [r["id"] for r in p1] == list(range(1104, 1008, -1))
+        assert [r["id"] for r in p2] == list(range(1008, 912, -1))
+        all_ids = [r["id"] for r in (*page0, *p1, *p2)]
+        while rows.has_more:
+            all_ids.extend(r["id"] for r in rows.next_page())
+        assert all_ids == list(range(1200, 0, -1))
+    assert offset_sql == []
 
 
 def test_few_shot_isolation_source_column_df_bigrams_and_special_casefold(store):
@@ -1853,6 +1889,14 @@ def test_few_shot_isolation_source_column_df_bigrams_and_special_casefold(store)
     store.add("Straße", "german street", "en", terms_db_revision="r1")
     refs_strasse = store.few_shot_batch(["STRASSE"], "en", "r1", None)[0]
     assert refs_strasse and refs_strasse[0]["source"] == "Straße"
+
+    store.add("ﬁle", "ligature file", "en", terms_db_revision="r1")
+    refs_file = store.few_shot_batch(["FILE"], "en", "r1", None)[0]
+    assert refs_file and refs_file[0]["source"] == "ﬁle"
+
+    store.add("Kelvin", "kelvin unit", "en", terms_db_revision="r1")
+    refs_kelvin = store.few_shot_batch(["kelvin"], "en", "r1", None)[0]
+    assert refs_kelvin and refs_kelvin[0]["source"] == "Kelvin"
 
     store.add("Აbc", "georgian capital", "en", terms_db_revision="r1")
     refs_geo = store.few_shot_batch(["აbc"], "en", "r1", None)[0]
@@ -1922,6 +1966,8 @@ def test_few_shot_stratified_trigrams_prevent_rare_clause_starvation(tmp_path):
                     "source_hash": f"d{idx:063x}",
                     "source_norm": src,
                     "source_masked": "无关高频干扰条目编号\0，用于测试回退不被挤出。",
+                    "source_fold": src.casefold(),
+                    "target_fold": f"unrelated distractor {idx}",
                 },
             )
         conn.execute(tm._FTS_TRIGGER_AI)
@@ -2084,7 +2130,7 @@ def test_legacy_db_under_write_lock_or_readonly_stays_readable_and_migrates_when
         try:
             conn.execute("PRAGMA journal_mode = DELETE")
             conn.execute(tm._SCHEMA_TABLE)
-            conn.execute(tm._ENTRIES_TABLE)
+            conn.execute(tm._LEGACY_ENTRIES_TABLE)
             conn.executemany(
                 "INSERT INTO tm_schema (key, value) VALUES (?, ?)",
                 [("format", tm.TM_FORMAT), ("schema_version", str(tm.TM_SCHEMA_VERSION))],
@@ -2098,7 +2144,7 @@ def test_legacy_db_under_write_lock_or_readonly_stays_readable_and_migrates_when
                 target_text="Open the chest to claim the reward",
                 terms_db_revision="r14",
             )
-            conn.execute(tm._INSERT, row | tm._keys("打开宝箱获得奖励"))
+            _legacy_insert(conn, row | tm._keys("打开宝箱获得奖励"))
             conn.commit()
         finally:
             conn.close()
@@ -2206,7 +2252,7 @@ def test_large_memory_over_10k_serves_concordance_and_few_shot_without_refusal(t
         ]
         for idx, (src, tgt, rev, game) in enumerate(base_rows):
             row = _entry(idx, source_text=src, target_text=tgt, terms_db_revision=rev, game_version=game)
-            conn.execute(tm._INSERT, row | tm._keys(src))
+            conn.execute(tm._INSERT, _seed_db_row(row | tm._keys(src)))
         # Fast deterministic synthetic rows for the remaining entries (no per-row FFI needed).
         for idx in range(len(base_rows), total_rows):
             n = names[idx % len(names)]
@@ -2236,6 +2282,8 @@ def test_large_memory_over_10k_serves_concordance_and_few_shot_without_refusal(t
                     "source_hash": f"{idx:064x}",
                     "source_norm": src,
                     "source_masked": f"{n}施放{sk}后，{el}伤害提升\0%，持续\0秒（编号\0）。",
+                    "source_fold": src.casefold(),
+                    "target_fold": tgt.casefold(),
                 },
             )
         conn.execute(tm._FTS_TRIGGER_AI)

@@ -244,7 +244,7 @@ def test_dialog_close_releases_db_handle_for_immediate_rename(qapp, memory, tmp_
     assert renamed.exists() and not memory.path.exists()
 
 
-def test_dialog_cross_page_eviction_and_external_insert_clears_stale_selection(qapp, memory) -> None:
+def test_dialog_fetch_more_keeps_all_pages_and_external_insert_reloads_cleanly(qapp, memory) -> None:
     # Seed 508 rows with the same timestamp so row 96 maps to ID 412 (508 - 96).
     with memory._write_transaction() as conn:
         conn.execute("DROP TRIGGER tm_entries_ai")
@@ -267,6 +267,8 @@ def test_dialog_cross_page_eviction_and_external_insert_clears_stale_selection(q
                     "source_hash": f"{i:064x}",
                     "source_norm": f"entry {i}",
                     "source_masked": f"entry {i}",
+                    "source_fold": f"entry {i}",
+                    "target_fold": f"target {i}",
                 }
                 for i in range(1, 509)
             ],
@@ -278,39 +280,32 @@ def test_dialog_cross_page_eviction_and_external_insert_clears_stale_selection(q
     try:
         _loaded(dialog)
         model = dialog.table.model()
-        assert model.rowCount() == 508
+        assert model.rowCount() == 96 and model.canFetchMore()
 
-        # Load page 96 (row 96 == ID 412) and select row 96.
-        model.index(96, 0).data()
-        _until(lambda: 96 in model.pages)
-        assert model.pages[96][0]["id"] == 412
+        # Fetch page 1 (rows 96..191) and select row 96 (ID 412).
+        model.fetchMore()
+        _until(lambda: model.rowCount() == 192 and not model._fetching)
+        assert model.entry_id_at(96) == 412
         dialog.table.selectRow(96)
         _until(dialog.edit_button.isEnabled)
         assert dialog._selected is not None and dialog._selected.id == 412
 
-        # Scroll away and touch 4 other pages so page 96 is evicted from the 4-page LRU cache.
-        dialog.table.scrollTo(model.index(480, 0))
-        _until(lambda: not model.pending)
-        for start in (192, 288, 384, 480):
-            model.index(start, 0).data()
-            _until(lambda s=start: s in model.pages)
-        _until(lambda: not model.pending)
-        if 96 in model.pages:
-            for start in (192, 288, 384, 480):
-                model.index(start, 0).data()
-                _until(lambda s=start: s in model.pages)
-            _until(lambda: not model.pending)
-        assert 96 not in model.pages
-        assert 96 not in model.pending
+        # Fetch two more pages (no LRU eviction: row 96 remains resident and pinned to ID 412).
+        for expected in (288, 384):
+            model.fetchMore()
+            _until(lambda n=expected: model.rowCount() == n and not model._fetching)
+        assert model.entry_id_at(96) == 412
+        assert dialog._selected is not None and dialog._selected.id == 412
 
-        # External writer inserts 1 row -> live OFFSET 96 shifts from ID 412 to ID 413.
+        # External writer inserts 1 row -> next fetchMore() detects stale data_version,
+        # reloads cleanly to 509 total (96 initial rows), and clears stale selection.
+        old_rows = dialog._reader.rows
         memory.add("external newest", "外部最新", "en")
-
-        # Scrolling back to row 96 reloads page 96 with ID 413 and must invalidate stale selection 412.
-        dialog.table.scrollTo(model.index(96, 0))
-        model.index(96, 0).data()
-        _until(lambda: 96 in model.pages)
-        assert model.pages[96][0]["id"] == 413
+        model.fetchMore()
+        _until(lambda: dialog._reader.rows is not old_rows)
+        _loaded(dialog)
+        assert model.rowCount() == 96 and model.canFetchMore()
+        assert dialog.count_label.text() == strings.TM_ENTRY_COUNT.format(n=509)
         assert dialog._selected is None
         assert dialog._selected_row() is None
         assert dialog.details_label.text() == strings.TM_DETAILS_NONE
@@ -447,6 +442,8 @@ def _seed_same_stamp_k(memory: tm.TranslationMemory, count: int) -> None:
                     "source_hash": f"{i:064x}",
                     "source_norm": "k",
                     "source_masked": "k",
+                    "source_fold": "k",
+                    "target_fold": f"t{i}",
                 }
                 for i in range(1, count + 1)
             ],
@@ -463,51 +460,49 @@ def test_dialog_filtered_external_insert_reloads_without_wrong_delete_or_duplica
         dialog.search_edit.setText("k")
         _loaded(dialog)
         model = dialog.table.model()
-        assert model.rowCount() == 577
+        assert model.rowCount() == 96 and model.canFetchMore()
+        assert dialog.count_label.text() == strings.TM_FILTERED_COUNT.format(n=577, total=577)
         old_rows = dialog._reader.rows
 
         # Second connection inserts ID 578 with the same timestamp.
         inserted = memory.add("k", "t578", "en")
         assert inserted.id == 578
 
-        # Trigger page 96 fetch and immediately select row 96 before page 96 arrives.
-        model.data(model.index(96, 0))
-        dialog.table.selectRow(96)
+        # Trigger fetchMore() -> detects stale data_version and reloads cleanly.
+        model.fetchMore()
         _until(lambda: dialog._reader.rows is not old_rows)
         _loaded(dialog)
-        _until(lambda: not model.pending)
+        _until(lambda: not model._fetching)
 
-        # Stale generation was invalidated and reloaded cleanly with 578 rows; no stale selection.
-        assert model.rowCount() == 578
+        assert model.rowCount() == 96 and model.canFetchMore()
         assert dialog.count_label.text() == strings.TM_FILTERED_COUNT.format(n=578, total=578)
         assert dialog._selected is None
         assert not dialog.edit_button.isEnabled()
         assert not dialog.remove_button.isEnabled()
 
-        # Page 0, page 1 (96), jump to page 2 (192), and jump back to page 1 have zero duplicate IDs.
-        page0_ids = [r["id"] for r in model.pages[0]]
-        model.data(model.index(96, 0))
-        _until(lambda: 96 in model.pages)
-        page1_ids = [r["id"] for r in model.pages[96]]
+        # Fetch page 1 (rows 96..191) and page 2 (rows 192..287) via keyset: zero duplicate IDs.
+        page0_ids = [model.entry_id_at(i) for i in range(96)]
+        model.fetchMore()
+        _until(lambda: model.rowCount() == 192 and not model._fetching)
+        page1_ids = [model.entry_id_at(i) for i in range(96, 192)]
         assert page0_ids == list(range(578, 482, -1))
         assert page1_ids == list(range(482, 386, -1))
         assert not (set(page0_ids) & set(page1_ids))
 
-        model.data(model.index(192, 0))
-        _until(lambda: 192 in model.pages)
-        assert [r["id"] for r in model.pages[192]] == list(range(386, 290, -1))
+        model.fetchMore()
+        _until(lambda: model.rowCount() == 288 and not model._fetching)
+        assert [model.entry_id_at(i) for i in range(192, 288)] == list(range(386, 290, -1))
 
-        # Selecting row 96 binds strictly to displayed ID 482 without header resize thrashing unviewed pages.
+        # Selecting row 96 binds strictly to displayed ID 482.
         dialog.table.selectRow(96)
         _until(dialog.remove_button.isEnabled)
-        assert set(model.pages) == {0, 96, 192}
-        assert model.cached_entry_id(96) == (True, 482)
+        assert model.entry_id_at(96) == 482
         assert dialog._selected is not None and dialog._selected.id == 482
     finally:
         dialog.close()
 
 
-def test_dialog_filtered_external_delete_reloads_last_page_without_none_holes(qapp, memory) -> None:
+def test_dialog_filtered_external_delete_reloads_and_fetches_to_end_without_holes(qapp, memory) -> None:
     _seed_same_stamp_k(memory, 577)
     dialog = TranslationMemoryDialog(memory)
     try:
@@ -515,7 +510,7 @@ def test_dialog_filtered_external_delete_reloads_last_page_without_none_holes(qa
         dialog.search_edit.setText("k")
         _loaded(dialog)
         model = dialog.table.model()
-        assert model.rowCount() == 577
+        assert model.rowCount() == 96 and model.canFetchMore()
         old_rows = dialog._reader.rows
 
         # Second connection deletes 10 oldest rows (IDs 1..10), leaving 567 rows.
@@ -523,21 +518,21 @@ def test_dialog_filtered_external_delete_reloads_last_page_without_none_holes(qa
             writer.execute("DELETE FROM tm_entries WHERE id <= 10")
             writer.commit()
 
-        # Requesting the old last page (row 576) detects stale data_version and reloads cleanly.
-        model.data(model.index(576, 0))
+        # Next fetchMore() detects stale data_version and reloads cleanly.
+        model.fetchMore()
         _until(lambda: dialog._reader.rows is not old_rows)
         _loaded(dialog)
-        _until(lambda: not model.pending)
+        _until(lambda: not model._fetching)
 
-        assert model.rowCount() == 567
         assert dialog.count_label.text() == strings.TM_FILTERED_COUNT.format(n=567, total=567)
 
-        # Loading the new last page (start=480, 87 rows: IDs 97..11) has zero None holes.
-        model.data(model.index(566, 0))
-        _until(lambda: 480 in model.pages)
-        last_page = model.pages[480]
-        assert len(last_page) == 87
-        assert [r["id"] for r in last_page] == list(range(97, 10, -1))
+        # Fetch all remaining pages via canFetchMore/fetchMore to exact end (567 rows, IDs 577..11).
+        while model.canFetchMore():
+            prev = model.rowCount()
+            model.fetchMore()
+            _until(lambda p=prev: model.rowCount() > p or not model._fetching)
+        assert model.rowCount() == 567 and not model.canFetchMore()
+        assert [model.entry_id_at(i) for i in range(480, 567)] == list(range(97, 10, -1))
         assert model.data(model.index(566, 1)) == "t11"
     finally:
         dialog.close()
@@ -551,17 +546,17 @@ def test_dialog_stale_during_failed_write_reloads_and_preserves_form_and_error(q
         dialog.search_edit.setText("k")
         _loaded(dialog)
         model = dialog.table.model()
-        assert model.rowCount() == 577
+        assert model.rowCount() == 96
         old_rows = dialog._reader.rows
 
         # Fill form with a draft that fails with tm_duplicate_entry.
         dialog.source_edit.setText("k")
         dialog.target_edit.setText("t578")
 
-        # Second connection inserts ID 578, then trigger page 96 fetch immediately followed by a failing write.
+        # Second connection inserts ID 578, then trigger fetchMore() immediately followed by a failing write.
         inserted = memory.add("k", "t578", "en")
         assert inserted.id == 578
-        model.data(model.index(96, 0))
+        model.fetchMore()
 
         def fail_duplicate():
             raise tm.TmError("tm_duplicate_entry")
@@ -570,19 +565,51 @@ def test_dialog_stale_during_failed_write_reloads_and_preserves_form_and_error(q
         _until(lambda: dialog._pending_write is None)
         _until(lambda: dialog._reader.rows is not old_rows)
         _loaded(dialog)
-        _until(lambda: not model.pending)
+        _until(lambda: not model._fetching)
 
-        # Reloaded to 578 rows, pending cleared, page 96 fetches cleanly, form draft & error preserved.
-        assert model.rowCount() == 578
+        # Reloaded to 578 rows, form draft & error preserved.
         assert dialog.count_label.text() == strings.TM_FILTERED_COUNT.format(n=578, total=578)
-        assert not model.pending
         assert dialog.source_edit.text() == "k"
         assert dialog.target_edit.text() == "t578"
         assert dialog.form_error.text() == strings.TM_NOTICE_DUPLICATE
 
-        model.data(model.index(96, 0))
-        _until(lambda: 96 in model.pages)
-        assert model.cached_entry_id(96) == (True, 482)
+        model.fetchMore()
+        _until(lambda: model.rowCount() == 192 and not model._fetching)
+        assert model.entry_id_at(96) == 482
         assert model.data(model.index(96, 1)) == "t482"
+    finally:
+        dialog.close()
+
+
+def test_dialog_over_1000_filtered_matches_displays_capped_count_and_pages_without_offset(
+    qapp, memory, monkeypatch
+) -> None:
+    _seed_same_stamp_k(memory, 1150)
+    offset_sql: list[str] = []
+    real_connect = sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        db = real_connect(*args, **kwargs)
+        db.set_trace_callback(lambda sql: offset_sql.append(sql) if "OFFSET" in sql.upper() else None)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connect)
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        _loaded(dialog)
+        # Unfiltered displays exact total (1150).
+        assert dialog.count_label.text() == strings.TM_ENTRY_COUNT.format(n=1150)
+        dialog.search_edit.setText("k")
+        _loaded(dialog)
+        model = dialog.table.model()
+        assert dialog.count_label.text() == strings.TM_FILTERED_COUNT_CAPPED.format(n=1000, total=1150)
+        assert dialog.count_label.text() == "1,000+ / 1150 条"
+        assert model.rowCount() == 96 and model.canFetchMore()
+
+        # Incremental fetchMore appends pages via pure keyset without OFFSET.
+        model.fetchMore()
+        _until(lambda: model.rowCount() == 192 and not model._fetching)
+        assert model.entry_id_at(0) == 1150 and model.entry_id_at(96) == 1054 and model.entry_id_at(191) == 959
+        assert offset_sql == []
     finally:
         dialog.close()

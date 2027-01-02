@@ -14,7 +14,6 @@ shown next to it rather than folded into it.
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
@@ -100,7 +99,7 @@ def _os_reason(error: OSError) -> str:
 class _Reader(QObject):
     """Serialize all SQLite work, including connection teardown, off the GUI."""
 
-    page_ready = Signal(object, int, object, object)
+    page_ready = Signal(object, object, bool, object)
     entry_ready = Signal(object, object)
     stale = Signal(object)
     write_done = Signal(object, object, object)
@@ -138,19 +137,17 @@ class _Reader(QObject):
         prev = self.rows
         self.rows = tm.ManagerRows(self.memory)
         self.cancel = Event()
-        self.pool.submit(self._read, self.rows, self.cancel, 0, filters, prev=prev)
+        self.pool.submit(self._read, self.rows, self.cancel, filters=filters, prev=prev)
 
-    def request(self, start):
-        if self.rows is not None:
-            self.pool.submit(self._read, self.rows, self.cancel, start)
+    def fetch_next(self):
+        if self.rows is not None and not self.stopped:
+            self.pool.submit(self._read, self.rows, self.cancel)
 
-    def select(self, row, *, entry_id=None):
+    def select(self, entry_id):
         self.selection.set()
-        if row is not None and self.rows is not None:
+        if entry_id is not None and self.rows is not None:
             self.selection = Event()
-            self.pool.submit(
-                self._read, self.rows, self.cancel, row, selection=self.selection, entry_id=entry_id,
-            )
+            self.pool.submit(self._read, self.rows, self.cancel, selection=self.selection, entry_id=entry_id)
 
     def write(self, fn):
         if self.stopped:
@@ -168,7 +165,7 @@ class _Reader(QObject):
         if not self.stopped:
             self.write_done.emit(token, result, error)
 
-    def _read(self, rows, cancel, start, filters=None, selection=None, entry_id=None, prev=None):
+    def _read(self, rows, cancel, *, filters=None, selection=None, entry_id=None, prev=None):
         if prev is not None:
             if cancel.is_set():
                 prev.close()
@@ -179,22 +176,22 @@ class _Reader(QObject):
         try:
             with tm._sqlite_guard():
                 if selection:
-                    entry = rows.detail(start, entry_id=entry_id)
-                    if rows.stale:
-                        self.stale.emit(rows)
-                    else:
+                    entry = rows.detail(entry_id)
+                    if not cancel.is_set() and not selection.is_set():
                         self.entry_ready.emit(selection, entry)
                     return
-                counts = None
-                if filters:
-                    counts = rows.load(*filters, cancel.is_set,
-                                       lambda page: self.page_ready.emit(rows, 0, page, (len(page), None, None)))
-                if not cancel.is_set():
-                    page = rows.page(start)
-                    if rows.stale:
-                        self.stale.emit(rows)
-                    else:
-                        self.page_ready.emit(rows, start, page, counts)
+                if filters is not None:
+                    page, has_more, count, count_capped, total, selected = rows.load(*filters, cancel.is_set)
+                    if not cancel.is_set():
+                        self.page_ready.emit(rows, page, has_more, (count, count_capped, total, selected))
+                    return
+                page = rows.next_page()
+                if cancel.is_set():
+                    return
+                if rows.stale:
+                    self.stale.emit(rows)
+                else:
+                    self.page_ready.emit(rows, page, rows.has_more, None)
         except (tm.TmError, OSError) as error:
             rows.close()
             if not cancel.is_set():
@@ -212,12 +209,12 @@ class _MemoryTable(QAbstractTableModel):
         super().__init__(parent)
         self.reader = _Reader(memory)
         self.destroyed.connect(self.reader.stop)
-        self.count = 0
-        self.pages = OrderedDict()
-        self.pending = set()
+        self._rows: list = []
+        self._has_more = False
+        self._fetching = False
 
     def rowCount(self, parent=None):
-        return 0 if parent is not None and parent.isValid() else self.count
+        return 0 if parent is not None and parent.isValid() else len(self._rows)
 
     def columnCount(self, parent=None):
         return 0 if parent is not None and parent.isValid() else len(self.headers)
@@ -227,61 +224,47 @@ class _MemoryTable(QAbstractTableModel):
             return self.headers[section]
         return super().headerData(section, orientation, role)
 
-    def ensure_page(self, row: int) -> None:
-        start = row - row % tm.ManagerRows.PAGE
-        if start not in self.pages and start not in self.pending:
-            self.pending.add(start)
-            self.reader.request(start)
+    def canFetchMore(self, parent=None):
+        return (parent is None or not parent.isValid()) and self._has_more and not self._fetching
+
+    def fetchMore(self, parent=None):
+        if (parent is not None and parent.isValid()) or not self._has_more or self._fetching:
+            return
+        self._fetching = True
+        self.reader.fetch_next()
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid() or role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
             return None
         row = index.row()
-        start = row - row % tm.ManagerRows.PAGE
-        if start not in self.pages:
-            self.ensure_page(row)
+        if not 0 <= row < len(self._rows):
             return None
-        self.pages.move_to_end(start)
-        page = self.pages[start]
-        offset = row - start
-        if offset >= len(page) or page[offset]["id"] is None:
-            return None
-        entry = page[offset]
+        entry = self._rows[row]
         return (entry["source_text"], entry["target_text"], direction_label(entry["direction"]),
                 str(entry["use_count"]), entry["note"])[index.column()]
 
-    def cached_entry_id(self, row: int) -> tuple[bool, int | None]:
-        start = row - row % tm.ManagerRows.PAGE
-        page = self.pages.get(start)
-        if page is None or row - start >= len(page):
-            return False, None
-        return True, page[row - start]["id"]
+    def entry_id_at(self, row: int) -> int | None:
+        return self._rows[row]["id"] if 0 <= row < len(self._rows) else None
+
+    def stop_fetching(self) -> None:
+        self._has_more = False
+        self._fetching = False
 
     def clear(self):
         self.beginResetModel()
-        self.count = 0
-        self.pages.clear()
-        self.pending.clear()
+        self._rows.clear()
+        self._has_more = False
+        self._fetching = False
         self.endResetModel()
 
-    def receive(self, start, page, count):
-        previous = self.count
-        old_page = self.pages.get(start)
-        growing = count is not None and count > previous
-        if growing:
-            self.beginInsertRows(QModelIndex(), self.count, count - 1)
-            self.count = count
-        self.pending.discard(start)
+    def append_page(self, page, has_more: bool):
+        self._fetching = False
+        self._has_more = has_more
         if page:
-            self.pages[start] = page
-            if len(self.pages) > 4:
-                self.pages.popitem(last=False)
-        if growing:
+            start = len(self._rows)
+            self.beginInsertRows(QModelIndex(), start, start + len(page) - 1)
+            self._rows.extend(page)
             self.endInsertRows()
-        # Existing preview rows can change between snapshot and page fetch.
-        end = min(previous, start + len(page))
-        if start < end and old_page != page[:end - start]:
-            self.dataChanged.emit(self.index(start, 0), self.index(end - 1, len(self.headers) - 1))
 
 
 class TranslationMemoryDialog(QDialog):
@@ -313,11 +296,10 @@ class TranslationMemoryDialog(QDialog):
         self.direction_filter.addItem(strings.TM_DIRECTION_EN, "en")
         self.direction_filter.addItem(strings.TM_DIRECTION_ZH, "zh")
         self.direction_filter.currentIndexChanged.connect(lambda _index: self._reload_rows())
-        filters = QHBoxLayout()
-        filters.setContentsMargins(0, 0, 0, 0)
-        filters.setSpacing(8)
-        filters.addWidget(self._labelled(strings.TM_SEARCH_LABEL, self.search_edit), 2)
-        filters.addWidget(self._labelled(strings.TM_FIELD_DIRECTION, self.direction_filter), 1)
+        filters = self._hbox(
+            (self._labelled(strings.TM_SEARCH_LABEL, self.search_edit), 2),
+            (self._labelled(strings.TM_FIELD_DIRECTION, self.direction_filter), 1),
+        )
 
         self.table = QTableView(self)
         self._model = _MemoryTable(memory, self.table)
@@ -333,7 +315,7 @@ class TranslationMemoryDialog(QDialog):
         header = self.table.horizontalHeader()
         header.setStretchLastSection(True)
         fm = self.table.fontMetrics()
-        # Interactive widths avoid QHeaderView.ResizeToContents scanning all rows and thrashing the 4-page LRU cache.
+        # Interactive widths avoid QHeaderView.ResizeToContents scanning every loaded row.
         widths = (
             200,
             200,
@@ -361,12 +343,7 @@ class TranslationMemoryDialog(QDialog):
         self.remove_button = QPushButton(strings.TM_REMOVE, self)
         self.remove_button.setObjectName("secondaryButton")
         self.remove_button.clicked.connect(self._remove_selected)
-        row_actions = QHBoxLayout()
-        row_actions.setContentsMargins(0, 0, 0, 0)
-        row_actions.setSpacing(8)
-        row_actions.addWidget(self.count_label, 1)
-        row_actions.addWidget(self.edit_button)
-        row_actions.addWidget(self.remove_button)
+        row_actions = self._hbox((self.count_label, 1), self.edit_button, self.remove_button)
 
         self.form_title = QLabel(strings.TM_ADD_TITLE, self)
         self.form_title.setObjectName("sectionTitle")
@@ -387,18 +364,16 @@ class TranslationMemoryDialog(QDialog):
         self.game_edit.setPlaceholderText(strings.TM_REVISION_PLACEHOLDER)
         self.form_error = FieldError(self)
 
-        fields = QHBoxLayout()
-        fields.setContentsMargins(0, 0, 0, 0)
-        fields.setSpacing(8)
-        fields.addWidget(self._labelled(strings.TM_FIELD_SOURCE, self.source_edit), 1)
-        fields.addWidget(self._labelled(strings.TM_FIELD_TARGET, self.target_edit), 1)
-        options = QHBoxLayout()
-        options.setContentsMargins(0, 0, 0, 0)
-        options.setSpacing(8)
-        options.addWidget(self._labelled(strings.TM_FIELD_DIRECTION, self.direction_combo), 2)
-        options.addWidget(self._labelled(strings.TM_FIELD_TERMS_REVISION, self.terms_edit), 2)
-        options.addWidget(self._labelled(strings.TM_FIELD_GAME_VERSION, self.game_edit), 2)
-        options.addWidget(self._labelled(strings.TM_FIELD_NOTE, self.note_edit), 3)
+        fields = self._hbox(
+            (self._labelled(strings.TM_FIELD_SOURCE, self.source_edit), 1),
+            (self._labelled(strings.TM_FIELD_TARGET, self.target_edit), 1),
+        )
+        options = self._hbox(
+            (self._labelled(strings.TM_FIELD_DIRECTION, self.direction_combo), 2),
+            (self._labelled(strings.TM_FIELD_TERMS_REVISION, self.terms_edit), 2),
+            (self._labelled(strings.TM_FIELD_GAME_VERSION, self.game_edit), 2),
+            (self._labelled(strings.TM_FIELD_NOTE, self.note_edit), 3),
+        )
 
         self.submit_button = QPushButton(strings.TM_ADD, self)
         self.submit_button.setObjectName("primaryButton")
@@ -408,12 +383,7 @@ class TranslationMemoryDialog(QDialog):
         self.cancel_edit_button.clicked.connect(self._cancel_edit)
         for field in (self.source_edit, self.target_edit, self.terms_edit, self.game_edit, self.note_edit):
             field.returnPressed.connect(self._submit)
-        form_actions = QHBoxLayout()
-        form_actions.setContentsMargins(0, 0, 0, 0)
-        form_actions.setSpacing(8)
-        form_actions.addWidget(self.cancel_edit_button)
-        form_actions.addStretch(1)
-        form_actions.addWidget(self.submit_button)
+        form_actions = self._hbox(self.cancel_edit_button, None, self.submit_button)
 
         self.import_button = QPushButton(strings.TM_IMPORT, self)
         self.import_button.setObjectName("secondaryButton")
@@ -430,14 +400,7 @@ class TranslationMemoryDialog(QDialog):
         self.close_button = QPushButton(strings.TM_CLOSE, self)
         self.close_button.setObjectName("primaryButton")
         self.close_button.clicked.connect(self.accept)
-        footer = QHBoxLayout()
-        footer.setContentsMargins(0, 0, 0, 0)
-        footer.setSpacing(8)
-        footer.addWidget(self.import_button)
-        footer.addWidget(self.export_button)
-        footer.addWidget(self.clear_button)
-        footer.addStretch(1)
-        footer.addWidget(self.close_button)
+        footer = self._hbox(self.import_button, self.export_button, self.clear_button, None, self.close_button)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 12)
@@ -484,6 +447,20 @@ class TranslationMemoryDialog(QDialog):
         # A never-shown QDialog accepts close without emitting finished.
         self._reader.stop()
         super().closeEvent(event)
+
+    @staticmethod
+    def _hbox(*items) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        for item in items:
+            if item is None:
+                row.addStretch(1)
+            elif isinstance(item, tuple):
+                row.addWidget(*item)
+            else:
+                row.addWidget(item)
+        return row
 
     def _labelled(self, text: str, field: QWidget) -> QWidget:
         host = QWidget(self)
@@ -540,6 +517,7 @@ class TranslationMemoryDialog(QDialog):
     def _on_stale(self, rows):
         if rows is not self._reader.rows:
             return
+        self._model.stop_fetching()
         if self._pending_write is None:
             self._reload_rows()
         else:
@@ -551,40 +529,29 @@ class TranslationMemoryDialog(QDialog):
             return
         if entry is not None:
             sel_row = self._selected_row()
-            if sel_row is None:
-                self._show_entry(None)
-                return
-            cached, entry_id = self._model.cached_entry_id(sel_row)
-            if cached and entry_id != entry.id:
-                self.table.clearSelection()
+            if sel_row is None or self._model.entry_id_at(sel_row) != entry.id:
                 self._show_entry(None)
                 return
         self._show_entry(entry)
         if self._edit_pending and entry:
             self._edit_selected()
 
-    @Slot(object, int, object, object)
-    def _receive(self, rows, start, page, result):
+    @Slot(object, object, bool, object)
+    def _receive(self, rows, page, has_more, summary):
         if rows is not self._reader.rows:
             return
-        count, total, selected = result or (None, None, None)
-        self._model.receive(start, page, count)
-        sel_row = self._selected_row()
-        if sel_row is not None and start <= sel_row < start + tm.ManagerRows.PAGE:
-            cached, entry_id = self._model.cached_entry_id(sel_row)
-            if self._selected is not None:
-                if not cached or entry_id != self._selected.id:
-                    self.table.clearSelection()
-            elif cached and entry_id is not None:
-                self._reader.select(sel_row, entry_id=entry_id)
-        if total is not None:
+        self._model.append_page(page, has_more)
+        if summary is not None:
+            count, count_capped, total, selected = summary
             self._total_count = total
             self.empty_label.setVisible(not count)
             filtered = self.search_edit.text().strip() or self.direction_filter.currentData()
-            text = (
-                strings.TM_FILTERED_COUNT.format(n=count, total=total) if filtered
-                else strings.TM_ENTRY_COUNT.format(n=total)
-            )
+            if not filtered:
+                text = strings.TM_ENTRY_COUNT.format(n=total)
+            elif count_capped:
+                text = strings.TM_FILTERED_COUNT_CAPPED.format(n=count, total=total)
+            else:
+                text = strings.TM_FILTERED_COUNT.format(n=count, total=total)
             if self._pending_write is not None and self._pending_write["rows"] is rows:
                 self._pending_write["count_text"] = text
             else:
@@ -600,15 +567,7 @@ class TranslationMemoryDialog(QDialog):
         self._edit_pending = False
         self._show_entry(None)
         row = self._selected_row()
-        if row is None:
-            self._reader.select(None)
-            return
-        cached, entry_id = self._model.cached_entry_id(row)
-        if cached:
-            self._reader.select(None if entry_id is None else row, entry_id=entry_id)
-        else:
-            self._reader.select(None)
-            self._model.ensure_page(row)
+        self._reader.select(None if row is None else self._model.entry_id_at(row))
 
     def _show_entry(self, entry):
         self._selected = entry
@@ -657,50 +616,30 @@ class TranslationMemoryDialog(QDialog):
 
     def _read_form(self) -> dict | None:
         """The values the form describes, or None after showing why not."""
-        fields = (
-            (self.source_edit, strings.TM_FIELD_SOURCE, "source", tm.SOURCE_SCALARS),
-            (self.target_edit, strings.TM_FIELD_TARGET, "target", tm.TARGET_SCALARS),
-            (self.note_edit, strings.TM_FIELD_NOTE_SHORT, "note", tm.NOTE_SCALARS),
+        specs = (
+            (self.source_edit, strings.TM_FIELD_SOURCE, "source_text", tm.SOURCE_SCALARS, False),
+            (self.target_edit, strings.TM_FIELD_TARGET, "target_text", tm.TARGET_SCALARS, False),
+            (self.note_edit, strings.TM_FIELD_NOTE_SHORT, "note", tm.NOTE_SCALARS, False),
+            (self.terms_edit, strings.TM_FIELD_TERMS_REVISION, "terms_db_revision", (0, tm.REVISION_SCALARS[1]), True),
+            (self.game_edit, strings.TM_FIELD_GAME_VERSION, "game_version", (0, tm.REVISION_SCALARS[1]), True),
         )
-        values: dict[str, str] = {}
-        for edit, label, key, (low, high) in fields:
+        values: dict[str, object] = {"direction": self.direction_combo.currentData()}
+        for edit, label, key, (low, high), nullable in specs:
             text = edit.text().strip()
             if low > 0 and not text:
-                self.form_error.show_error(strings.TM_FIELD_REQUIRED.format(field=label))
-                edit.setFocus()
-                return None
-            if len(text) > high:
-                self.form_error.show_error(strings.TM_FIELD_TOO_LONG.format(field=label, max=high))
-                edit.setFocus()
-                return None
-            if "\u0000" in text or any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
-                self.form_error.show_error(strings.TM_FIELD_INVALID.format(field=label))
-                edit.setFocus()
-                return None
-            values[key] = text
-        optional: dict[str, str | None] = {}
-        for edit, label, key in ((self.terms_edit, strings.TM_FIELD_TERMS_REVISION, "terms_db_revision"),
-                                 (self.game_edit, strings.TM_FIELD_GAME_VERSION, "game_version")):
-            text = edit.text().strip()
-            if len(text) > tm.REVISION_SCALARS[1]:
-                self.form_error.show_error(
-                    strings.TM_FIELD_TOO_LONG.format(field=label, max=tm.REVISION_SCALARS[1]))
-                edit.setFocus()
-                return None
-            if "\u0000" in text or any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
-                self.form_error.show_error(strings.TM_FIELD_INVALID.format(field=label))
-                edit.setFocus()
-                return None
-            optional[key] = text or None
+                err = strings.TM_FIELD_REQUIRED.format(field=label)
+            elif len(text) > high:
+                err = strings.TM_FIELD_TOO_LONG.format(field=label, max=high)
+            elif "\u0000" in text or any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+                err = strings.TM_FIELD_INVALID.format(field=label)
+            else:
+                values[key] = (text or None) if nullable else text
+                continue
+            self.form_error.show_error(err)
+            edit.setFocus()
+            return None
         self.form_error.clear()
-        return {
-            "source_text": values["source"],
-            "target_text": values["target"],
-            "note": values["note"],
-            "direction": self.direction_combo.currentData(),
-            "terms_db_revision": optional["terms_db_revision"],
-            "game_version": optional["game_version"],
-        }
+        return values
 
     def _form_snapshot(self) -> tuple[str, ...]:
         return (
