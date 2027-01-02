@@ -1415,9 +1415,52 @@ def test_orphaned_info_survives_transient_unreadable_lock_and_permission_error(t
     assert not lock_file.exists()
 
 
+def test_concurrent_release_cannot_join_unstarted_thread(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "recovery" / "draft-duplicate-release.json"
+    lock = recovery.claim_draft(path)
+    assert lock is not None
+    real_start = threading.Thread.start
+    enter, proceed, second_enter = threading.Event(), threading.Event(), threading.Event()
+    errors = []
+
+    def delay_start(thread):
+        if thread.name == "recovery-unlock":
+            enter.set()
+            assert proceed.wait(5)
+        return real_start(thread)
+
+    def release(entered=None):
+        if entered:
+            entered.set()
+        try:
+            recovery.release_lock(lock)
+        except Exception as exc:
+            errors.append(exc)
+
+    monkeypatch.setattr(threading.Thread, "start", delay_start)
+    first = threading.Thread(target=release)
+    second = threading.Thread(target=release, args=(second_enter,))
+    first.start()
+    try:
+        assert enter.wait(5)
+        second.start()
+        assert second_enter.wait(5)
+        # Previously the duplicate joined the published but unstarted worker.
+        second.join(0.2)
+    finally:
+        proceed.set()
+        first.join(5)
+        if second.ident is not None:
+            second.join(5)
+        _join_unlocks()
+    assert not first.is_alive() and not second.is_alive()
+    assert not errors
+    assert not path.with_name(f"{path.name}.lock").exists()
+
+
 def test_release_lock_thread_start_failure_rolls_back_slot_without_deadlock(tmp_path, monkeypatch) -> None:
     """If Thread.start() fails inside release_lock(), the path slot must roll
-    back to free and wake waiters instead of deadlocking forever."""
+    back to the existing held owner and wake waiters instead of deadlocking."""
     path = tmp_path / "recovery" / "draft-start-fail.json"
     lock_file = path.with_name(f"{path.name}.lock")
     l1 = recovery.claim_draft(path)
@@ -1436,9 +1479,8 @@ def test_release_lock_thread_start_failure_rolls_back_slot_without_deadlock(tmp_
     with pytest.raises(RuntimeError, match="cannot start thread"):
         recovery.release_lock(l1)
 
-    # Slot is no longer stuck in releasing; subsequent release succeeds cleanly.
-    key = recovery._lock_key(lock_file)
-    assert key not in recovery._LOCK_SLOTS
+    # The failed start did not unlock the file or abandon the original owner.
+    assert lock_file.exists() and recovery.claim_draft(path) is None
     assert recovery.release_lock(l1) is True
     _join_unlocks()
     assert not lock_file.exists()

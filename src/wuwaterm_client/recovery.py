@@ -462,6 +462,19 @@ def release_lock(lock: Any) -> bool:
 
                 thread = threading.Thread(target=_run_unlock, name="recovery-unlock")
                 slot.unlock_thread = thread
+                # Publish and start under the same lock; joiners cannot observe
+                # an unstarted Thread. The worker may wait for this lock on exit.
+                try:
+                    thread.start()
+                except BaseException:
+                    if thread.ident is None:
+                        slot.state = "held" if can_record_orphan else "free"
+                        slot.lock_ref = _make_ref(lock) if can_record_orphan else None
+                        slot.last_info = held_info
+                        slot.unlock_thread = None
+                        slot.releasing_lock = None
+                        slot.cond.notify_all()
+                    raise
         finally:
             slot.waiters -= 1
             if slot.state != "releasing":
@@ -469,17 +482,6 @@ def release_lock(lock: Any) -> bool:
     if existing_thread is not None:
         existing_thread.join(0.1)
         return not existing_thread.is_alive()
-    try:
-        thread.start()
-    except BaseException:
-        with _SLOTS_LOCK:
-            if slot.state == "releasing" and slot.unlock_thread is thread:
-                slot.state = "free"
-                slot.unlock_thread = None
-                slot.releasing_lock = None
-                slot.cond.notify_all()
-                _prune_slot_locked(key, slot)
-        raise
     thread.join(0.1)
     return not thread.is_alive()
 
