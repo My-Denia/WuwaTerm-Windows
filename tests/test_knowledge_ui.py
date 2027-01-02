@@ -348,6 +348,12 @@ def test_hidden_prompt_references_skip_stale_and_set_record_until_visible(qapp, 
         assert len(stale_calls) == 1
         assert set_record_calls == [True]
         assert view.prompt_references_panel.record is not None and view.prompt_references_panel.is_stale
+
+        # Switching away and back without editing or moving caret skips redundant refreshes.
+        view._open_inspector(view.memory_scroll)
+        view._open_inspector(view.reference_scroll)
+        assert len(stale_calls) == 1
+        assert set_record_calls == [True]
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()

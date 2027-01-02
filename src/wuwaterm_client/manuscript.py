@@ -116,6 +116,19 @@ _HISTORY_CHOICE_KEYS = {"source_hash", "source_span", "choice", "candidate", "of
 _DECISION_KEYS = {"issue_id", "fingerprint", "category", "segment_index", "source_revision",
                   "target_revision", "source_span", "target_span", "decision", "applied_text", "basis"}
 _VERDICTS = {"verified_constraint", "confirmed_conflict", "needs_review", "not_evaluated"}
+_V3_TO_V8_FORMATS = frozenset((
+    WORKFILE_FORMAT_V3,
+    WORKFILE_FORMAT_V4,
+    WORKFILE_FORMAT_V5,
+    WORKFILE_FORMAT_V6,
+    WORKFILE_FORMAT_V7,
+    WORKFILE_FORMAT_V8,
+))
+_V6_TO_V8_FORMATS = frozenset((
+    WORKFILE_FORMAT_V6,
+    WORKFILE_FORMAT_V7,
+    WORKFILE_FORMAT_V8,
+))
 _FORBIDDEN_KEYS = frozenset(("__proto__", "constructor", "prototype"))
 
 _MSG_NOT_JSON = "无法读取 JSON 稿件文件。"
@@ -1228,26 +1241,53 @@ def parse_workfile(content: str) -> dict[str, Any]:
 
 def parse_json_envelope(content: str) -> tuple[Any, bool]:
     """Parse a recovery envelope in one pass, rejecting forbidden keys and
-    tracking whether any object contained duplicate keys."""
-    duplicate = False
+    detecting duplicate keys strictly inside the ``workfile`` subtree (when
+    any top-level ``format`` pair on ``workfile`` is v6–v8, matching
+    ``_parse_json``)."""
+    # Keep object references alongside ids so GC cannot recycle an id mid-parse.
+    dup_objs: dict[int, dict[str, Any]] = {}
+    v6_plus_objs: dict[int, dict[str, Any]] = {}
+
+    def _contains_dup(node: Any) -> bool:
+        if not dup_objs:
+            return False
+        if isinstance(node, dict):
+            return dup_objs.get(id(node)) is node
+        if isinstance(node, list):
+            return any(_contains_dup(item) for item in node)
+        return False
 
     def hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        nonlocal duplicate
         obj = dict(pairs)
         if "__proto__" in obj or "constructor" in obj or "prototype" in obj:
             raise WorkfileError("workfile_forbidden_field", "稿件文件含不支持的字段。")
-        if len(obj) != len(pairs):
-            duplicate = True
+        if len(obj) != len(pairs) or (dup_objs and any(_contains_dup(v) for _, v in pairs)):
+            dup_objs[id(obj)] = obj
+        if any(k == "format" and v in _V6_TO_V8_FORMATS for k, v in pairs):
+            v6_plus_objs[id(obj)] = obj
         return obj
 
     value = json.loads(content, object_pairs_hook=hook, parse_float=_json_number,
                        parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
-    return value, duplicate
+    workfile = value.get("workfile") if isinstance(value, dict) else None
+    workfile_dup = (
+        isinstance(workfile, dict)
+        and dup_objs.get(id(workfile)) is workfile
+        and v6_plus_objs.get(id(workfile)) is workfile
+    )
+    return value, workfile_dup
 
 
 def validate_workfile_object(value: Any, size: int) -> dict[str, Any]:
     """Validate an already-parsed JSON workfile object using its UTF-8 byte count."""
     return _validate_workfile_value(value, size)
+
+
+def workfile_byte_cap(value: Any) -> int:
+    """UTF-8 byte cap for a parsed workfile object (44 MiB for v3–v8, 1 MiB otherwise)."""
+    if isinstance(value, dict) and value.get("format") in _V3_TO_V8_FORMATS:
+        return MAX_V3_BYTES
+    return MAX_WORKFILE_BYTES
 
 
 def _validate_workfile_value(value: Any, size: int) -> dict[str, Any]:
@@ -1509,6 +1549,7 @@ def prepare_recovery_workfile(
     payload: Mapping[str, Any],
     *,
     raw_translation_state: str | None = None,
+    trusted_translation_state: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None, list[Any]]:
     """Validate a v8 workfile for single-pass recovery streaming.
 
@@ -1521,13 +1562,29 @@ def prepare_recovery_workfile(
     """
     if not isinstance(payload, Mapping):
         raise WorkfileError("workfile_invalid_content", "稿件内容无效。")
-    if raw_translation_state is not None and (
-        not isinstance(raw_translation_state, str)
-        or not raw_translation_state.startswith("{")
-        or not raw_translation_state.endswith("}")
-        or _LONE_SURROGATE.search(raw_translation_state) is not None
-    ):
-        raise WorkfileError("workfile_invalid_content", "稿件内容无效，无法保存。")
+    if raw_translation_state is not None:
+        if (
+            not isinstance(raw_translation_state, str)
+            or not raw_translation_state.startswith("{")
+            or not raw_translation_state.endswith("}")
+            or _LONE_SURROGATE.search(raw_translation_state) is not None
+        ):
+            raise WorkfileError("workfile_invalid_content", "稿件内容无效，无法保存。")
+        if trusted_translation_state:
+            if any(f'"{key}"' in raw_translation_state for key in _FORBIDDEN_KEYS):
+                raise WorkfileError("workfile_forbidden_field", "稿件文件含不支持的字段。")
+        else:
+            try:
+                parsed_state, _ = parse_json_envelope(raw_translation_state)
+            except WorkfileError:
+                raise
+            except (ValueError, RecursionError) as exc:
+                raise WorkfileError("workfile_invalid_content", "稿件内容无效，无法保存。") from exc
+            if not isinstance(parsed_state, dict):
+                raise WorkfileError("workfile_invalid_content", "稿件内容无效，无法保存。")
+            if parsed_state.get("version") in (1, 2):
+                fallback = {**payload, "translation_state": parsed_state}
+                return None, _encode_v8_workfile(fallback, isolate=False)[0], []
     try:
         written, snapshots = _build_v8_dict(payload)
         if raw_translation_state is not None:

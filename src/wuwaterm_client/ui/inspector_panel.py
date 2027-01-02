@@ -28,6 +28,7 @@ from .tm_panel import TranslationMemoryPanel
 # Core evaluation's M' gates (same-sense reuse, led astray) were met with
 # them (C2 receipt, round 1). Re-read the receipt when the Core pin moves.
 PRECEDENTS_DEFAULT_ON = True
+TRACK_TERMS, TRACK_SEMANTIC, TRACK_SEGMENTS = 0, 1, 2
 
 
 class InspectorPanelMixin:

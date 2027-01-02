@@ -52,6 +52,7 @@ class MemoryReferencesMixin:
         else:
             self._document_prompt_ref = record
             self._prompt_ref_scope = "document"
+        self._prompt_refs_dirty = True
         # Several units can land in one response. The scheduled editor refresh
         # already follows the caret and rebuilds the current terminology once.
         if not self._derived_timer.isActive():
@@ -155,9 +156,11 @@ class MemoryReferencesMixin:
     def _follow_references(self) -> None:
         if self.memory_scroll.isVisibleTo(self) or self._tm_promote_candidate is not None:
             self._refresh_tm_panel(following=True)
+            if not self.reference_scroll.isVisibleTo(self) and self._segment_prompt_refs:
+                self._prompt_refs_dirty = True
         elif self.reference_scroll.isVisibleTo(self):
             self._render_prompt_references()
-        elif self._has_prompt_references():
+        elif self._segment_prompt_refs:
             self._prompt_refs_dirty = True
 
     def _refresh_tm_panel(self, *, following: bool = False) -> None:
@@ -169,8 +172,6 @@ class MemoryReferencesMixin:
             self.tm_panel.set_context(active)
         if self.reference_scroll.isVisibleTo(self):
             self._render_prompt_references(active)
-        elif self._has_prompt_references():
-            self._prompt_refs_dirty = True
 
     def _memory_problem(self) -> str | None:
         """Why the memory cannot be written to, in the workbench's words."""
@@ -360,7 +361,13 @@ class MemoryReferencesMixin:
 
     @staticmethod
     def _termbase_failure_reason(error: BaseException) -> str:
-        """Why a termbase write failed, in the person's words."""
+        """Why a termbase write failed, in the person's words.
+
+        A refused file gets the termbase refusal wording; an ``OSError``
+        (a failed write, e.g. a read-only folder) gets its reason without
+        any path -- the same rule the termbase dialog applies -- and is
+        never reported as a read failure.
+        """
         if isinstance(error, TermbaseError):
             return termbase_refusal_text(error)
         if isinstance(error, OSError):

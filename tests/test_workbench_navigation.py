@@ -522,7 +522,7 @@ def test_recovery_drops_retired_invalidations_and_typing_run_undo_steps(tmp_path
     envelope["alignment_invalidations"] = [{"reason": "source_emptied", "original_index": 1}]
     path.write_text(json.dumps(envelope), encoding="utf-8")
     state = load_recovery(path)
-    assert state.payload == json.loads(envelope["workfile_json"])
+    assert state.payload == envelope["workfile"]
     save_recovery(path, state.payload)
     assert "alignment_invalidations" not in json.loads(path.read_text(encoding="utf-8"))
 

@@ -58,7 +58,7 @@ def test_recovery_round_trips_entity_profiles(tmp_path: Path) -> None:
     assert state.payload["entity_profiles"] == [dict(PROFILE), dict(OTHER)]
     # The recovery envelope holds a v8 workfile.
     envelope = json.loads(path.read_text(encoding="utf-8"))
-    assert json.loads(envelope["workfile_json"])["format"] == manuscript.WORKFILE_FORMAT_V8
+    assert envelope["workfile"]["format"] == manuscript.WORKFILE_FORMAT_V8
 
 
 # ---- the dialog ---------------------------------------------------------------

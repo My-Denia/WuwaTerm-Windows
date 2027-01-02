@@ -36,6 +36,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from wuwaterm_client import config, gc_pause, manuscript
+from wuwaterm_client.document.state import FileSnapshot, _FrozenSnapshot
 from wuwaterm_client.file_io import (
     ReplacementBlocked,
     atomic_write_bytes,
@@ -397,26 +398,31 @@ def save_recovery(
 ) -> None:
     """Atomically save the workfile, including its local unit snapshot."""
     dropped_conflicts = 0
-    if frozen is not None:
+    trusted_state = False
+    if isinstance(frozen, FileSnapshot):
         to_prepare: Mapping[str, Any] = {
             **payload,
             "alignments": None,
             "paragraph_protection": frozen.protection_entries(),
         }
         raw_state: str | None = frozen.state
+        trusted_state = isinstance(frozen, _FrozenSnapshot)
+    elif frozen is not None:
+        to_prepare = {**payload, **frozen.fields()}
+        raw_state = None
     else:
         to_prepare = payload
         raw_state = None
     try:
         written, raw_payload, snapshots = manuscript.prepare_recovery_workfile(
-            to_prepare, raw_translation_state=raw_state,
+            to_prepare, raw_translation_state=raw_state, trusted_translation_state=trusted_state,
         )
     except manuscript.WorkfileError as exc:
         if exc.code != "workfile_duplicate_choices":
             raise
         sanitized, dropped_conflicts = manuscript.sanitize_duplicate_choices(to_prepare)
         written, raw_payload, snapshots = manuscript.prepare_recovery_workfile(
-            sanitized, raw_translation_state=raw_state,
+            sanitized, raw_translation_state=raw_state, trusted_translation_state=trusted_state,
         )
     header = {
         "format": RECOVERY_FORMAT,
@@ -453,7 +459,7 @@ def load_recovery(path: Path) -> RecoveryState:
             return RecoveryState(status="corrupt", error="recovery file exceeds size cap")
         raw = path.read_bytes()
         _SEEN[path] = hashlib.sha256(raw).hexdigest()
-        data, has_duplicate_keys = manuscript.parse_json_envelope(raw.decode("utf-8"))
+        data, has_workfile_duplicate_keys = manuscript.parse_json_envelope(raw.decode("utf-8"))
         if not isinstance(data, dict):
             return RecoveryState(status="corrupt", error="unrecognized recovery format")
         fmt = data.get("format")
@@ -461,15 +467,12 @@ def load_recovery(path: Path) -> RecoveryState:
             workfile = data.get("workfile")
             if not isinstance(workfile, dict):
                 return RecoveryState(status="corrupt", error="missing workfile payload")
-            if has_duplicate_keys and workfile.get("format") in (
-                manuscript.WORKFILE_FORMAT_V6,
-                manuscript.WORKFILE_FORMAT_V7,
-                manuscript.WORKFILE_FORMAT_V8,
-            ):
+            if has_workfile_duplicate_keys:
                 return RecoveryState(status="corrupt", error="duplicate workfile keys")
+            cap = manuscript.workfile_byte_cap(workfile)
             workfile_size = (
                 len(_dump_compact(workfile).encode("utf-8"))
-                if size > manuscript.MAX_V3_BYTES
+                if size > cap
                 else size
             )
             payload = manuscript.validate_workfile_object(workfile, workfile_size)

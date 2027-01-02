@@ -154,6 +154,9 @@ class ManuscriptIOMixin:
 
     def _import_structured(self, parsed: sf.ParsedStructured) -> bool:
         """Hold an imported structured file: its text as paragraphs, its skeleton for export."""
+        # Checked here first so the owner is never asked to save a draft that
+        # would then be refused; the replacement entry checks again because a
+        # column switch reaches it without passing through this method.
         if not self._structured_texts_displayable(parsed):
             return False
         if not self.confirm_discard():
@@ -164,7 +167,13 @@ class ManuscriptIOMixin:
         ))
 
     def _structured_texts_displayable(self, parsed: sf.ParsedStructured) -> bool:
-        """Whether both editors hold the import's texts unchanged."""
+        """Whether both editors hold the import's texts unchanged.
+
+        Qt normalises a few characters and ``set_raw_text`` refuses a text it
+        would change, which would happen after the old draft, its skeleton and
+        its undo history were gone. Every path that replaces the draft with an
+        import asks this first.
+        """
         if not self.source_edit.can_display(parsed.source) or not self.target_edit.can_display(parsed.target):
             self.status_label.setText(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
             return False
@@ -266,6 +275,8 @@ class ManuscriptIOMixin:
                 strings.STRUCTURED_COLUMNS_FAILED.format(reason=structured_error_text(exc.code))
             )
             return False
+        # Refused before the question and before anything is cleared: asking to
+        # discard a draft for a switch that would fail would be a trap.
         if not self._structured_texts_displayable(parsed):
             return False
         if self._structured_switch_loses_work(envelope) and not self._confirm_structured_switch():
@@ -274,7 +285,11 @@ class ManuscriptIOMixin:
             count=parsed.envelope.segment_count))
 
     def _structured_switch_loses_work(self, envelope: sf.StructuredEnvelope) -> bool:
-        """Whether this draft holds work a column switch would replace."""
+        """Whether this draft holds work a column switch would replace.
+
+        The same test the Web applies: any text or review state that differs from
+        what the import put there. Untouched imports switch without a question.
+        """
         records = self._payload.get("segments") or ()
         return bool(
             self._controller.edits.ownership.revision is not envelope.import_revision
@@ -313,7 +328,12 @@ class ManuscriptIOMixin:
 
     @staticmethod
     def _clipboard_files() -> list[str]:
-        """Local files on the clipboard, also when only spelled as file URLs."""
+        """Local files on the clipboard, also when only spelled as file URLs.
+
+        Copying a file in Explorer puts its URL on the clipboard, and the
+        plain-text form of that is the full path. A path is never manuscript
+        text: it would be saved, exported and sent with the next review.
+        """
         mime = QApplication.clipboard().mimeData()
         files = LosslessEditor.local_files(mime)
         if files or mime is None or not mime.hasText():
@@ -362,6 +382,7 @@ class ManuscriptIOMixin:
         if not text:
             self.status_label.setText(strings.CLIPBOARD_EMPTY)
             return False
+        # Checked before the old draft is given up, not after.
         if not self.source_edit.can_display(text):
             self.status_label.setText(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
             return False
@@ -370,7 +391,11 @@ class ManuscriptIOMixin:
         return self._replace_side("source", text)
 
     def work_position(self) -> dict:
-        """Where the owner was, as plain data for the recent list."""
+        """Where the owner was, as plain data for the recent list.
+
+        Pure reads of widget state; called on save, leave and close, never
+        while typing.
+        """
         editor = self.source_edit if self._last_side == "source" else self.target_edit
         issue = self._current_issue()
         width = None
@@ -401,6 +426,8 @@ class ManuscriptIOMixin:
         self._pending_issue_id = issue_id if isinstance(issue_id, str) else None
         scroll = entry.get("scroll")
         if isinstance(scroll, dict):
+            # After layout: before it the scrollbars have no range to clamp to,
+            # and setting the caret above scrolls to make it visible.
             self._restore_serial += 1
             serial = self._restore_serial
             self._after_layout(lambda: self._restore_scroll(serial, scroll))
@@ -425,6 +452,12 @@ class ManuscriptIOMixin:
         return "|".join((issue.issue["fingerprint"], bounds(issue.source_span), bounds(issue.target_span)))
 
     def _issue_anchor(self, issue: sessions.LiveIssue) -> str:
+        """One occurrence of an issue: the texts it was measured in, its
+        fingerprint and both spans in whole-text coordinates.
+
+        The fingerprint alone repeats for identical paragraphs, so restoring
+        by it selected the first copy rather than the one the owner was on.
+        """
         return f"{self._texts_tag()}|{self._occurrence(issue)}"
 
     def _select_pending_issue(self) -> None:

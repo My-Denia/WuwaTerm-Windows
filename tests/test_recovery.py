@@ -124,6 +124,92 @@ def test_save_recovery_with_frozen_snapshot_avoids_reparsing_state(tmp_path: Pat
     assert loaded.payload == raw["workfile"]
 
 
+def test_save_recovery_rejects_malformed_or_forbidden_frozen_snapshot_without_overwriting(tmp_path: Path) -> None:
+    from wuwaterm_client.document.state import FileSnapshot
+
+    path = tmp_path / "recovery" / "draft-guarded.json"
+    good_payload = _sample_v4_payload()
+    recovery.save_recovery(path, good_payload)
+    original = path.read_bytes()
+
+    for bad_state, expected_code in (
+        ("{not-valid-json}", "workfile_invalid_content"),
+        ('{"version":3,"__proto__":1}', "workfile_forbidden_field"),
+        ('{"version":3,"\\u005f\\u005fproto\\u005f\\u005f":1}', "workfile_forbidden_field"),
+    ):
+        with pytest.raises(manuscript.WorkfileError) as exc:
+            recovery.save_recovery(path, good_payload, frozen=FileSnapshot(bad_state, "[]"))
+        assert exc.value.code == expected_code
+        assert path.read_bytes() == original
+
+    # A non-FileSnapshot carrier falls back cleanly to normal .fields() parsing.
+    class _CustomFrozen:
+        def fields(self) -> dict:
+            return {"alignments": None, "paragraph_protection": []}
+
+    recovery.save_recovery(path, good_payload, frozen=_CustomFrozen())
+    loaded = recovery.load_recovery(path)
+    assert loaded.status == "valid"
+    assert loaded.payload["source"] == good_payload["source"]
+
+
+def test_load_recovery_v2_applies_v1_v2_cap_to_workfile_not_envelope_header(tmp_path: Path) -> None:
+    path = tmp_path / "recovery" / "draft-v1-cap.json"
+    path.parent.mkdir(parents=True)
+    # Build a valid v1 workfile just under 1 MiB so envelope header pushes file size > 1 MiB.
+    shell = manuscript.empty_workfile()
+    overhead = len(json.dumps(shell, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    source = "a" * (manuscript.MAX_WORKFILE_BYTES - overhead - 10)
+    v1_workfile = {**shell, "source": source}
+    envelope = {
+        "format": recovery.RECOVERY_FORMAT,
+        "saved_at": "2027-01-01T00:00:00+00:00",
+        "source_path": "/tmp/near-1mib.json",
+        "dropped_conflicting_choices": 0,
+        "workfile": v1_workfile,
+    }
+    raw = (json.dumps(envelope, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    assert len(raw) > manuscript.MAX_WORKFILE_BYTES
+    path.write_bytes(raw)
+
+    loaded = recovery.load_recovery(path)
+    assert loaded.status == "valid"
+    assert loaded.payload == v1_workfile
+
+    # A v1 workfile that genuinely exceeds 1 MiB is still rejected.
+    oversized = {**envelope, "workfile": {**shell, "source": "a" * (manuscript.MAX_WORKFILE_BYTES + 1)}}
+    path.write_text(json.dumps(oversized, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    assert recovery.load_recovery(path).status == "corrupt"
+
+
+def test_load_recovery_v2_scopes_duplicate_keys_to_workfile_subtree(tmp_path: Path) -> None:
+    path = tmp_path / "recovery" / "draft-dups.json"
+    path.parent.mkdir(parents=True)
+    payload = _sample_v4_payload()
+    workfile_json = manuscript.serialize_workfile(payload)
+
+    # Duplicate key in outer envelope header must NOT falsely reject a valid v8 workfile.
+    outer_dup = (
+        f'{{"format":"{recovery.RECOVERY_FORMAT}","saved_at":"2027-01-01T00:00:00+00:00",'
+        f'"saved_at":"2027-01-02T00:00:00+00:00","source_path":null,'
+        f'"dropped_conflicting_choices":0,"workfile":{workfile_json}}}\n'
+    )
+    path.write_text(outer_dup, encoding="utf-8")
+    loaded = recovery.load_recovery(path)
+    assert loaded.status == "valid"
+    assert loaded.payload == json.loads(workfile_json)
+
+    # Duplicate key inside a v8 workfile (even if a second format pair downgrades to v1) is rejected.
+    v1_tail = json.dumps(manuscript.empty_workfile(), ensure_ascii=False, separators=(",", ":"))[1:]
+    downgraded = f'{{"format":"{manuscript.WORKFILE_FORMAT_V8}",{v1_tail}'
+    inner_dup = (
+        f'{{"format":"{recovery.RECOVERY_FORMAT}","saved_at":"2027-01-01T00:00:00+00:00",'
+        f'"source_path":null,"dropped_conflicting_choices":0,"workfile":{downgraded}}}\n'
+    )
+    path.write_text(inner_dup, encoding="utf-8")
+    assert recovery.load_recovery(path).status == "corrupt"
+
+
 @pytest.mark.parametrize("side", ["source", "target"])
 @pytest.mark.parametrize("insertions", [("b",), ("d",), ("b", "d")])
 def test_recovery_after_editing_at_empty_windows(tmp_path, side, insertions):

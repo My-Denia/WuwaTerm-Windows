@@ -151,7 +151,9 @@ from .workbench_host_adapter import _WorkbenchHostAdapter  # noqa: F401
 
 MAX_IMPORT_BYTES = workspace_io.MAX_IMPORT_BYTES
 PRECEDENTS_DEFAULT_ON = inspector_panel.PRECEDENTS_DEFAULT_ON
-TRACK_TERMS, TRACK_SEMANTIC, TRACK_SEGMENTS = 0, 1, 2
+TRACK_TERMS = inspector_panel.TRACK_TERMS
+TRACK_SEMANTIC = inspector_panel.TRACK_SEMANTIC
+TRACK_SEGMENTS = inspector_panel.TRACK_SEGMENTS
 
 # The status filter a new document starts on; the keys it lists against are
 # ``term_report_view.TERM_FILTER_KEYS``, beside the code that reads them.
@@ -345,6 +347,7 @@ class ManuscriptView(
         self._prompt_ref_scope: str = "document"
         self._prompt_refs_dirty: bool = False
         self._semantic_progress_dirty: bool = False
+        self._last_progress_state: tuple[int, object, str, bool] | None = None
         self._lookup_official_matches: tuple = ()
         self._document_token: int = 1
         self._consistency_scan: clqa.ConsistencyScanResult = clqa.EMPTY_CONSISTENCY_SCAN
@@ -1128,10 +1131,20 @@ class ManuscriptView(
             self.workbenchStatusChanged.emit()
 
     def _sync_collapsed_review_button(self) -> None:
-        if self._semantic_state in ("paused", "quota"):
-            self.review_button.setText(strings.MANUSCRIPT_REVIEW_CONTINUE)
+        state = self._semantic_state
+        key = (self._controller.edits.document_revision, self._controller.reviews.revision, state)
+        if self._last_progress_state is not None and self._last_progress_state[:3] == key:
+            partial = self._last_progress_state[3]
+        elif state in ("paused", "quota"):
+            partial = True
         elif not self._has_results():
-            self.review_button.setText(strings.MANUSCRIPT_REVIEW)
+            partial = False
+        else:
+            has_failures = any(kind in ("failed", "not_reviewed") for kind in self._session.failures.values())
+            segments = self._payload.get("segments") or ()
+            has_incomplete_segments = any(r["status"] != "done" for r in segments)
+            partial = has_failures or has_incomplete_segments
+        self.review_button.setText(strings.MANUSCRIPT_REVIEW_CONTINUE if partial else strings.MANUSCRIPT_REVIEW)
 
     def _refresh_review(self, *, follow_caret: bool = False, opening: bool = False, parts_changed: bool = False) -> None:
         """Apply the current review once, whether typing settled or the tab opened."""
@@ -1246,9 +1259,13 @@ class ManuscriptView(
             self.check_screened_button.setText(strings.MANUSCRIPT_CHECK_SCREENED.format(count=optional))
         partial = ((self._semantic_state in ("paused", "quota") and not optional)
                    or (has_results and progress and progress[0] + optional < progress[1]))
+        self._last_progress_state = (
+            self._controller.edits.document_revision,
+            self._controller.reviews.revision,
+            self._semantic_state,
+            bool(partial),
+        )
         self.review_button.setText(strings.MANUSCRIPT_REVIEW_CONTINUE if partial else strings.MANUSCRIPT_REVIEW)
-        if semantic and not self.inspector_scroll.isVisibleTo(self):
-            return  # The pending-issue count would project the hidden semantic list.
         if failed_run:
             self._show_status(self._controller.reviews.semantic_detail, "danger")
             return
@@ -1724,6 +1741,8 @@ class ManuscriptView(
             # Keep Qt's current index. Its offsets are unsafe until refresh.
             self.segments_page.segment_list.clearSelection()
         self._render_segment(pair)
+        if self._segment_prompt_refs and not self.reference_scroll.isVisibleTo(self):
+            self._prompt_refs_dirty = True
         self._show_position()
 
     def _select_cores(self, pair) -> None:
@@ -1827,7 +1846,7 @@ class ManuscriptView(
         """Compute deferred inspector-only cards once the visible tab needs them."""
         if self.reference_scroll.isVisibleTo(self):
             self._refresh_my_terms(derived=True)
-            if self._prompt_refs_dirty or self._has_prompt_references():
+            if self._prompt_refs_dirty:
                 self._render_prompt_references()
         elif self.memory_scroll.isVisibleTo(self):
             self._refresh_tm_panel(following=True)
@@ -3240,6 +3259,7 @@ class ManuscriptView(
         self._document_token += 1
         self._changed_review = None
         self._semantic_progress_dirty = True
+        self._last_progress_state = None
         self._consistency_termbase_sig = None
         self._consistency_rules_dirty = False
         self._cancel_consistency_scan()

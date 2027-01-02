@@ -351,7 +351,7 @@ def test_reopening_hidden_inspector_avoids_reset_double_sort_structure_plan_and_
     """Re-expanding the review panel after a hidden edit must diff into the retained
     findings model, skip structure.plan()/batches(), skip redundant sort(0) and
     skip hidden TM refreshes."""
-    from wuwaterm_client import structure
+    from wuwaterm_client import strings, structure
     from wuwaterm_client.api import ApiClient
     from wuwaterm_client.ui.manuscript_view import ManuscriptView
 
@@ -455,6 +455,23 @@ def test_reopening_hidden_inspector_avoids_reset_double_sort_structure_plan_and_
         view.set_inspector_visible(True)
         qapp.processEvents()
         assert len(progress_calls) == 1
+
+        # Pause -> collapse -> resume finishes: review_button must reset back to "检查"
+        # without running full-document pairs/progress scans while collapsed.
+        view._controller.reviews.semantic_state = "paused"
+        view._render_semantic_progress()
+        assert view.review_button.text() == strings.MANUSCRIPT_REVIEW_CONTINUE
+        view.set_inspector_visible(False)
+        progress_calls.clear()
+        pairs_calls.clear()
+        view._controller.reviews.semantic_state = "done"
+        view._payload["segments"] = []
+        view._session.failures.clear()
+        view._render_semantic_progress()
+        assert progress_calls == [] and pairs_calls == []
+        assert view.review_button.text() == strings.MANUSCRIPT_REVIEW
+        view.set_inspector_visible(True)
+        qapp.processEvents()
 
         changes.assert_incremental(0.25)
         assert plan_calls == [], "render_structure must not call structure.plan()"

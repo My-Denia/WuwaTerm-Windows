@@ -15,9 +15,8 @@ from ..document.ownership import translation_of
 from ..segmentation import STATUS_READY
 from ..services.workspace_io import structured_error_text
 from ..termbase import TermbaseEntry
+from .inspector_panel import TRACK_TERMS
 from .termbase_dialog import TermbaseDialog
-
-_TRACK_TERMS = 0
 
 
 def _span_mapping(span: clqa.DocSpan | Mapping[str, Any]) -> dict[str, Any]:
@@ -514,7 +513,7 @@ class ConsistencyLqaMixin:
         self.consistency_card.clear_preview()
 
     def _goto_official_term_finding(self, source_term: str) -> None:
-        self._show_track(_TRACK_TERMS)
+        self._show_track(TRACK_TERMS)
         target_key = clqa._collision_key(source_term)
         if not target_key or self._report is None:
             return

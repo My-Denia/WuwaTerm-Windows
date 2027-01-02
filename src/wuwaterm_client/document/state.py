@@ -25,11 +25,17 @@ class FileSnapshot(NamedTuple):
                 "paragraph_protection": self.protection_entries()}
 
 
+class _FrozenSnapshot(FileSnapshot):
+    """Snapshot produced directly by the native kernel via ``freeze()``."""
+
+    __slots__ = ()
+
+
 def freeze(doc: Document, *, draft: bool) -> FileSnapshot:
     # State v3 covers every linked unit. Only restored, unpaired paragraphs
     # can carry confirmations outside those units.
-    return FileSnapshot(doc.native.save_state_json(draft),
-                        doc.protection_json(listed=True) if doc.restored_protection else "[]")
+    return _FrozenSnapshot(doc.native.save_state_json(draft),
+                           doc.protection_json(listed=True) if doc.restored_protection else "[]")
 
 
 def file_fields(doc: Document, *, draft: bool) -> dict:
