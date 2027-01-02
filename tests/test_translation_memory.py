@@ -1527,6 +1527,34 @@ def test_manager_rows_skips_python_udf_on_clean_store_and_detects_external_unico
     assert special.id in _manager_ids(store, "kelvin")
 
 
+def test_manager_rows_reopen_after_external_unicode_inserts_recalls_special_casefold(tmp_path):
+    store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
+    store.add("plain ascii row", "普通行", "en")
+    rows = tm.ManagerRows(store)
+    try:
+        # First load on clean DB (no _NON_BASIC rows), then close connection.
+        assert rows.load("kelvin", None, None, lambda: False, lambda _p: None)[:2] == (0, 1)
+        rows.close()
+        assert rows.db is None
+
+        # External writer inserts Straße, ﬁle, and Kelvin; triggers maintain FTS and unicode partial index.
+        inserted = {}
+        with sqlite3.connect(store.path) as writer:
+            for src, tgt in (("Straße", "street"), ("ﬁle", "ligature"), ("Kelvin", "unit")):
+                row = _entry(source_text=src, target_text=tgt) | tm._keys(src)
+                inserted[src] = writer.execute(tm._INSERT, row).lastrowid
+            writer.commit()
+
+        # Reusing the same ManagerRows instance across close/reopen must recall every special row.
+        for query, expected_src in (("STRASSE", "Straße"), ("fi", "ﬁle"), ("kelvin", "Kelvin")):
+            count, total, _ = rows.load(query, None, None, lambda: False, lambda _p: None)
+            assert total == 4 and count == 1
+            assert [r["id"] for r in rows.page(0)] == [inserted[expected_src]]
+            rows.close()
+    finally:
+        rows.close()
+
+
 def test_manager_rows_detail_binds_exact_id_and_select_id_handles_out_of_order_timestamps(tmp_path):
     stamps = ["2026-01-02T00:00:00Z", "2026-01-05T00:00:00Z", "2026-01-02T00:00:00Z", "2026-01-01T00:00:00Z"]
     store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: stamps.pop(0))

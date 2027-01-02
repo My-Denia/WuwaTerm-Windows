@@ -809,17 +809,10 @@ class TranslationMemory:
         return [row[0] for row in rows]
 
     @staticmethod
-    def _has_unicode_rows(db: sqlite3.Connection, cache: list[int | bool] | None = None) -> bool:
-        if cache is not None:
-            version = db.execute("PRAGMA data_version").fetchone()[0]
-            if cache and cache[0] == version:
-                return bool(cache[1])
-        has = db.execute(
+    def _has_unicode_rows(db: sqlite3.Connection) -> bool:
+        return db.execute(
             f"SELECT 1 FROM tm_entries INDEXED BY tm_entries_unicode WHERE {_EXTRA_ROWS} LIMIT 1"
         ).fetchone() is not None
-        if cache is not None:
-            cache[:] = [version, has]
-        return has
 
     def _search(self, columns: str, query: str, direction: str | None,
                 limit: int | None = None, *, has_unicode: bool = True) -> tuple[str, dict]:
@@ -1494,7 +1487,6 @@ class ManagerRows:
         self._count = 0
         self._ids: array.array | None = None
         self._head_ids: tuple[int, ...] = ()
-        self._unicode_cache: list[int | bool] = []
 
     def close(self) -> None:
         db, self.db = self.db, None
@@ -1542,6 +1534,7 @@ class ManagerRows:
             raise
 
     def _load(self, query, direction, select_id, cancelled, preview):
+        self.close()
         db = self.db = self.memory._connect()
         db.execute("PRAGMA cache_size = -8000")
         db.execute("PRAGMA temp_store = MEMORY")
@@ -1574,7 +1567,7 @@ class ManagerRows:
                 if head:
                     preview(head)
 
-            has_unicode = not self.memory._fts_pending and self.memory._has_unicode_rows(db, self._unicode_cache)
+            has_unicode = not self.memory._fts_pending and self.memory._has_unicode_rows(db)
             sql, params = self.memory._search("e.id", query, direction, has_unicode=has_unicode)
             ids = array.array("q")
             cursor = db.cursor()

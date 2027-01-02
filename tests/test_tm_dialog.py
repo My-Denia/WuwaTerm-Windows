@@ -242,3 +242,147 @@ def test_dialog_close_releases_db_handle_for_immediate_rename(qapp, memory, tmp_
     renamed = tmp_path / "tm_renamed.sqlite3"
     os.replace(memory.path, renamed)
     assert renamed.exists() and not memory.path.exists()
+
+
+def test_dialog_cross_page_eviction_and_external_insert_clears_stale_selection(qapp, memory) -> None:
+    # Seed 508 rows with the same timestamp so row 96 maps to ID 412 (508 - 96).
+    with memory._write_transaction() as conn:
+        conn.execute("DROP TRIGGER tm_entries_ai")
+        conn.executemany(
+            tm._INSERT,
+            [
+                {
+                    "direction": "en",
+                    "source_text": f"entry {i}",
+                    "target_text": f"target {i}",
+                    "prev_source_hash": None,
+                    "next_source_hash": None,
+                    "origin": "human_confirmed",
+                    "terms_db_revision": None,
+                    "game_version": None,
+                    "note": "",
+                    "use_count": 1,
+                    "created_at": STAMP,
+                    "updated_at": STAMP,
+                    "source_hash": f"{i:064x}",
+                    "source_norm": f"entry {i}",
+                    "source_masked": f"entry {i}",
+                }
+                for i in range(1, 509)
+            ],
+        )
+        conn.execute(tm._FTS_TRIGGER_AI)
+        conn.execute("INSERT INTO tm_fts(tm_fts) VALUES('rebuild')")
+
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        _loaded(dialog)
+        model = dialog.table.model()
+        assert model.rowCount() == 508
+
+        # Load page 96 (row 96 == ID 412) and select row 96.
+        model.index(96, 0).data()
+        _until(lambda: 96 in model.pages)
+        assert model.pages[96][0]["id"] == 412
+        dialog.table.selectRow(96)
+        _until(dialog.edit_button.isEnabled)
+        assert dialog._selected is not None and dialog._selected.id == 412
+
+        # Scroll away and touch 4 other pages so page 96 is evicted from the 4-page LRU cache.
+        dialog.table.scrollTo(model.index(480, 0))
+        for start in (192, 288, 384, 480):
+            model.index(start, 0).data()
+            _until(lambda s=start: s in model.pages)
+        assert 96 not in model.pages
+
+        # External writer inserts 1 row -> live OFFSET 96 shifts from ID 412 to ID 413.
+        memory.add("external newest", "外部最新", "en")
+
+        # Scrolling back to row 96 reloads page 96 with ID 413 and must invalidate stale selection 412.
+        dialog.table.scrollTo(model.index(96, 0))
+        model.index(96, 0).data()
+        _until(lambda: 96 in model.pages)
+        assert model.pages[96][0]["id"] == 413
+        assert dialog._selected is None
+        assert dialog._selected_row() is None
+        assert dialog.details_label.text() == strings.TM_DETAILS_NONE
+        assert not dialog.edit_button.isEnabled()
+        assert not dialog.remove_button.isEnabled()
+    finally:
+        dialog.close()
+
+
+def test_dialog_close_preserves_already_accepted_write_behind_blocked_worker(qapp, memory) -> None:
+    memory.add("existing", "已有", "en")
+    dialog = TranslationMemoryDialog(memory)
+    _loaded(dialog)
+    rows = dialog._reader.rows
+    worker = dialog._reader.pool.submit(current_thread).result(timeout=1)
+
+    entered, release = Event(), Event()
+
+    def block_worker() -> None:
+        entered.set()
+        assert release.wait(3)
+
+    # Block the single worker thread so the accepted write sits queued when close() fires.
+    dialog._reader.pool.submit(block_worker)
+    assert entered.wait(2)
+
+    dialog.source_edit.setText("关窗不丢失")
+    dialog.target_edit.setText("Must persist")
+    dialog.submit_button.click()
+    assert dialog._pending_write is not None
+
+    # Closing immediately must not drop the accepted write or deadlock the GUI thread.
+    dialog.close()
+    assert dialog._reader.stopped
+    release.set()
+    _until(lambda: not worker.is_alive())
+
+    assert rows.db is None
+    saved = memory.entries(query="关窗不丢失")
+    assert len(saved) == 1 and saved[0].target_text == "Must persist"
+
+
+def test_dialog_inflight_write_locks_form_and_preserves_modified_draft(qapp, memory, monkeypatch) -> None:
+    memory.add("初始条目", "Initial", "en")
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        _loaded(dialog)
+        dialog.table.selectRow(0)
+        _until(dialog.edit_button.isEnabled)
+
+        entered, release = Event(), Event()
+        real_add = memory.add
+
+        def slow_add(*args, **kwargs):
+            entered.set()
+            assert release.wait(3)
+            return real_add(*args, **kwargs)
+
+        monkeypatch.setattr(memory, "add", slow_add)
+        dialog.source_edit.setText("提交中条目")
+        dialog.target_edit.setText("Saving entry")
+        dialog.submit_button.click()
+        assert entered.wait(2)
+
+        # Form inputs and double-click editing are locked while the write is in flight.
+        for widget in (dialog.source_edit, dialog.target_edit, dialog.terms_edit,
+                       dialog.game_edit, dialog.note_edit, dialog.direction_combo):
+            assert not widget.isEnabled()
+        dialog._edit_selected()
+        assert dialog._editing is None
+
+        # Even if the draft is changed programmatically before completion, completion must not wipe it.
+        dialog.source_edit.setText("刚输入的新草稿")
+        release.set()
+        _loaded(dialog)
+
+        assert memory.entries(query="提交中条目")
+        assert dialog.source_edit.text() == "刚输入的新草稿"
+        for widget in (dialog.source_edit, dialog.target_edit, dialog.terms_edit,
+                       dialog.game_edit, dialog.note_edit, dialog.direction_combo):
+            assert widget.isEnabled()
+    finally:
+        dialog.close()

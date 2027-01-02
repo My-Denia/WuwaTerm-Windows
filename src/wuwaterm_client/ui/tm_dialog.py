@@ -157,8 +157,7 @@ class _Reader(QObject):
         return token
 
     def _write(self, token, fn):
-        if self.stopped:
-            return
+        # Always finish an accepted write even if the dialog closed afterward.
         try:
             result, error = fn(), None
         except (tm.TmError, KeyError, OSError) as exc:
@@ -487,10 +486,7 @@ class TranslationMemoryDialog(QDialog):
             self.banner.show_message(
                 strings.TM_FILE_UNREADABLE.format(reason=reason), SEVERITY_DANGER, closable=False
             )
-        for widget in (self.search_edit, self.direction_filter, self.source_edit, self.target_edit,
-                       self.terms_edit, self.game_edit, self.note_edit, self.direction_combo,
-                       self.submit_button, self.cancel_edit_button, self.edit_button, self.remove_button,
-                       self.import_button, self.export_button, self.clear_button):
+        for widget in (self.search_edit, self.direction_filter):
             widget.setEnabled(usable)
         self._update_row_actions()
 
@@ -528,6 +524,11 @@ class TranslationMemoryDialog(QDialog):
             return
         count, total, selected = result or (None, None, None)
         self._model.receive(start, page, count)
+        sel_row = self._selected_row()
+        if self._selected is not None and sel_row is not None and start <= sel_row < start + tm.ManagerRows.PAGE:
+            cached, entry_id = self._model.cached_entry_id(sel_row)
+            if not cached or entry_id != self._selected.id:
+                self.table.clearSelection()
         if total is not None:
             self._total_count = total
             self.empty_label.setVisible(not count)
@@ -582,8 +583,10 @@ class TranslationMemoryDialog(QDialog):
         has_selection = self._selected is not None and usable
         self.edit_button.setEnabled(has_selection)
         self.remove_button.setEnabled(has_selection)
-        for button in (self.cancel_edit_button, self.import_button, self.export_button, self.clear_button):
-            button.setEnabled(usable)
+        for widget in (self.source_edit, self.target_edit, self.terms_edit, self.game_edit, self.note_edit,
+                       self.direction_combo, self.cancel_edit_button, self.import_button, self.export_button,
+                       self.clear_button):
+            widget.setEnabled(usable)
         if self._editing is not None:
             self.submit_button.setEnabled(has_selection and self._selected.id == self._editing)
         else:
@@ -650,15 +653,22 @@ class TranslationMemoryDialog(QDialog):
             "game_version": optional["game_version"],
         }
 
+    def _form_snapshot(self) -> tuple[str, ...]:
+        return (
+            self.source_edit.text(), self.target_edit.text(), self.terms_edit.text(),
+            self.game_edit.text(), self.note_edit.text(), str(self.direction_combo.currentData()),
+        )
+
     def _clear_form(self) -> None:
         for edit in (self.source_edit, self.target_edit, self.terms_edit, self.game_edit, self.note_edit):
             edit.clear()
         self.form_error.clear()
 
-    def _start_write(self, kind: str, fn, *, entry_id: int | None = None) -> None:
+    def _start_write(self, kind: str, fn, *, entry_id: int | None = None,
+                     form: tuple[str, ...] | None = None) -> None:
         count_text = self.count_label.text()
         self._pending_write = {
-            "kind": kind, "entry_id": entry_id, "rows": self._reader.rows,
+            "kind": kind, "entry_id": entry_id, "rows": self._reader.rows, "form": form,
             "count_text": None if count_text == strings.STATUS_LOADING else count_text,
         }
         token = self._reader.write(fn)
@@ -706,7 +716,8 @@ class TranslationMemoryDialog(QDialog):
                 self.banner.show_message(message, SEVERITY_DANGER)
             return
         if kind in ("add", "update"):
-            self._clear_form()
+            if pending["form"] == self._form_snapshot():
+                self._clear_form()
             self._set_mode(None)
             self._reload_rows(select_id=result.id)
             self._say(strings.TM_NOTICE_UPDATED if kind == "update" else strings.TM_NOTICE_ADDED)
@@ -736,9 +747,12 @@ class TranslationMemoryDialog(QDialog):
                 return self._memory.add(**values)
             return self._memory.update(editing, **values)
 
-        self._start_write("add" if editing is None else "update", run, entry_id=editing)
+        self._start_write("add" if editing is None else "update", run,
+                          entry_id=editing, form=self._form_snapshot())
 
     def _edit_selected(self) -> None:
+        if self._pending_write is not None:
+            return
         entry = self._selected
         self._edit_pending = entry is None and self._selected_row() is not None
         if entry is None or not self._memory.usable:
