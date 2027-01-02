@@ -520,3 +520,8 @@ def test_edit_utf16_direct_path_coordinates_and_lazy_materialization() -> None:
     assert redone is not None
     assert redone.edit.utf16_splices == ({"side": "target", "from_u16": 3, "to_u16": 3, "text": "X"},)
     assert store.payload["target"] == "A😀X\nB"
+
+    # A reported edit range that omits out-of-range changes must fall back to full diff so Python and Rust stay synced.
+    store2, _ = _make_store("甲", "abc", "en")
+    assert store2.edit_text("target", "xby", edit=(2, 3, 1)).committed
+    assert store2.payload["target"] == store2.ownership.target == store2.ownership.native.read_text("target") == "xby"

@@ -150,6 +150,7 @@ class LosslessEditor(QPlainTextEdit):
 
     def bind_document(self, provider: Callable[[], Any] | None) -> None:
         if provider is None:
+            self._ime_direct_eligible = False
             self._exit_direct()
         self._doc_provider = provider
 
@@ -324,7 +325,10 @@ class LosslessEditor(QPlainTextEdit):
                     return
             elif raw == self._raw:
                 return
-        direct_ok = from_session and self._doc_provider is not None and _DIRECT_SAFE_CHARS.match(raw) is not None
+        raw_direct_safe = _DIRECT_SAFE_CHARS.match(raw) is not None
+        if not raw_direct_safe and (not keep_view or from_session or raw != self._raw):
+            self._ime_direct_eligible = False
+        direct_ok = from_session and not self._ime_active and self._doc_provider is not None and raw_direct_safe
         local = False
         self._setting = True
         try:
@@ -717,8 +721,10 @@ class LosslessEditor(QPlainTextEdit):
         return cur.selectedText().replace("\u2029", "\n")
 
     def _commit(self, start: int, end: int, inserted: str, *, u16: tuple[int, int] | None = None) -> None:
-        direct = (self._direct and not self._ime_active and u16 is not None
-                  and _DIRECT_SAFE_CHARS.fullmatch(inserted) is not None)
+        safe_insert = _DIRECT_SAFE_CHARS.fullmatch(inserted) is not None
+        if not safe_insert:
+            self._ime_direct_eligible = False
+        direct = self._direct and not self._ime_active and u16 is not None and safe_insert
         if not direct:
             self._exit_direct()
             old = self._raw

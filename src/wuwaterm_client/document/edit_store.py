@@ -658,7 +658,8 @@ class DocumentEditStore:
     @staticmethod
     def _trim_within(before: str, after: str, span: tuple[int, int, int]) -> tuple[int, int, int] | None:
         s, e, n = span
-        if 0 <= s <= e <= len(before) and n >= 0 and len(after) - n == len(before) - (e - s):
+        if (0 <= s <= e <= len(before) and n >= 0 and len(after) - n == len(before) - (e - s)
+                and before[:s] == after[:s] and before[e:] == after[s + n:]):
             sub = compute_minimal_splice(before[s:e], after[s:s + n])
             return (s + sub[0], s + sub[1], sub[2]) if sub is not None else None
         return compute_minimal_splice(before, after)
@@ -888,7 +889,7 @@ class DocumentEditStore:
                             records_copy[i] = {**result, **{k: row[k] for k in (
                                 "index", "source_start", "source_end", "target_start", "target_end")}}
                     if records_copy is not None:
-                        self.payload["segments"] = records_copy
+                        self._payload["segments"] = records_copy
         elif latest and self.long_now():
             records = list(self.records(self._basis))
             migrated = False
@@ -900,7 +901,7 @@ class DocumentEditStore:
                         "index", "source_start", "source_end", "target_start", "target_end")}}
                     migrated = True
             if migrated:
-                self.payload["segments"] = records
+                self._payload["segments"] = records
         self._session.restore(entry.session)
         self._screening = None
         cleared = switched and bool(self._on_direction_changed())

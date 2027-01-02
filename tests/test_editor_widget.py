@@ -358,6 +358,26 @@ def test_session_backed_editor_direct_utf16_emoji_undo_redo_and_fallback_transit
         commit.setCommitString("漂")
         QApplication.sendEvent(editor, commit)
         assert editor._direct and editor._raw == "" and editor.raw_text() == "漂乙"
+
+        # Active IME receiving NBSP via set_raw_text(..., from_session=True) must not re-enter direct mode on cancel.
+        QApplication.sendEvent(editor, QInputMethodEvent("pre", []))
+        assert editor._ime_active and not editor._direct
+        view._apply_edit({"target": "a\xa0b"})
+        assert editor._ime_active and not editor._direct
+        QApplication.sendEvent(editor, QInputMethodEvent("", []))
+        assert not editor._ime_active and not editor._direct
+        editor.set_raw_cursor_offset(3)
+        QTest.keyClick(editor, Qt.Key.Key_C)
+        assert editor.raw_text() == view._payload["target"] == "a\xa0bc"
+
+        # Active IME receiving direct-safe text via set_raw_text(..., from_session=True) stays _direct=False during IME.
+        view._replace_document(dict(empty_workfile(), source="甲", target="乙", direction="en"))
+        assert editor._direct
+        QApplication.sendEvent(editor, QInputMethodEvent("pre", []))
+        assert editor._ime_active and not editor._direct
+        editor.set_raw_text("safe text", keep_view=True, from_session=True)
+        assert editor._ime_active and not editor._direct
+        QApplication.sendEvent(editor, QInputMethodEvent("", []))
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
