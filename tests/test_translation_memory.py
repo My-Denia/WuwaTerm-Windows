@@ -1471,6 +1471,122 @@ def test_manager_preview_matches_trimmed_query_and_releases_failed_snapshot(stor
     assert rows.page(0) == [] and rows.detail(0) is None
 
 
+def test_manager_rows_zero_temp_table_zero_idle_tx_and_pragmas(tmp_path):
+    store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
+    trail = store.add("黑海岸档案：聚焦对象为今汐", "Black Shores archive", "en")
+    kelvin = store.add("Kelvin scale", "开尔文温标", "en")
+    strasse = store.add("Straße", "街道", "zh")
+    ligature = store.add("ﬁle name", "文件名", "en")
+    skill = store.add("今汐施放共鸣解放", "Jinhsi casts Resonance Liberation", "en")
+
+    for query, direction, expected in (
+        ("", None, [skill.id, ligature.id, strasse.id, kelvin.id, trail.id]),
+        ("", "zh", [strasse.id]),
+        ("今汐", None, [skill.id, trail.id]),
+        ("k", None, [kelvin.id, trail.id]),
+        ("kelvin", None, [kelvin.id]),
+        ("STRASSE", None, [strasse.id]),
+        ("fi", None, [ligature.id]),
+        ("共鸣解放", None, [skill.id]),
+    ):
+        with closing(tm.ManagerRows(store)) as rows:
+            count, total, _ = rows.load(query, direction, None, lambda: False, lambda _p: None)
+            assert count == len(expected) and total == 5
+            assert rows.db is not None and not rows.db.in_transaction
+            assert rows.db.execute("SELECT name FROM sqlite_temp_master WHERE type = 'table'").fetchall() == []
+            assert rows.db.execute("PRAGMA mmap_size").fetchone()[0] == 0
+            assert rows.db.execute("PRAGMA cache_size").fetchone()[0] == -8000
+            assert rows.db.execute("PRAGMA temp_store").fetchone()[0] == 2
+            page = rows.page(0)
+            assert [r["id"] for r in page] == expected
+            assert not rows.db.in_transaction
+            detail = rows.detail(0, entry_id=expected[0])
+            assert detail is not None and detail.id == expected[0]
+            assert not rows.db.in_transaction
+        assert rows.db is None
+
+
+def test_manager_rows_skips_python_udf_on_clean_store_and_detects_external_unicode(tmp_path):
+    store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
+    store.add("Black Shores archive", "黑海岸档案", "en")
+    store.add("Kelvin temperature", "开尔文温标", "en")
+    store.add("今汐共鸣解放", "Jinhsi Resonance Liberation", "en")
+
+    for query in ("Black Shores", "kelvin", "k", "今汐", "共鸣解放"):
+        with _trace_sql("contains_folded") as udf_sql:
+            assert store.entries(query=query)
+            assert _manager_ids(store, query)
+        assert udf_sql == [], f"unexpected contains_folded on clean store for {query!r}: {udf_sql}"
+
+    # External writer inserts a special-casefold row; next query must immediately recall it.
+    special = store.add("placeholder", "占位", "en")
+    with sqlite3.connect(store.path) as writer:
+        writer.execute("UPDATE tm_entries SET source_text = 'Kelvin unit' WHERE id = ?", (special.id,))
+        writer.commit()
+    assert special.id in [e.id for e in store.entries(query="kelvin")]
+    assert special.id in _manager_ids(store, "kelvin")
+
+
+def test_manager_rows_reopen_after_external_unicode_inserts_recalls_special_casefold(tmp_path):
+    store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
+    store.add("plain ascii row", "普通行", "en")
+    rows = tm.ManagerRows(store)
+    try:
+        # First load on clean DB (no _NON_BASIC rows), then close connection.
+        assert rows.load("kelvin", None, None, lambda: False, lambda _p: None)[:2] == (0, 1)
+        rows.close()
+        assert rows.db is None
+
+        # External writer inserts Straße, ﬁle, and Kelvin; triggers maintain FTS and unicode partial index.
+        inserted = {}
+        with sqlite3.connect(store.path) as writer:
+            for src, tgt in (("Straße", "street"), ("ﬁle", "ligature"), ("Kelvin", "unit")):
+                row = _entry(source_text=src, target_text=tgt) | tm._keys(src)
+                inserted[src] = writer.execute(tm._INSERT, row).lastrowid
+            writer.commit()
+
+        # Reusing the same ManagerRows instance across close/reopen must recall every special row.
+        for query, expected_src in (("STRASSE", "Straße"), ("fi", "ﬁle"), ("kelvin", "Kelvin")):
+            count, total, _ = rows.load(query, None, None, lambda: False, lambda _p: None)
+            assert total == 4 and count == 1
+            assert [r["id"] for r in rows.page(0)] == [inserted[expected_src]]
+            rows.close()
+    finally:
+        rows.close()
+
+
+def test_manager_rows_detail_binds_exact_id_and_select_id_handles_out_of_order_timestamps(tmp_path):
+    stamps = ["2026-01-02T00:00:00Z", "2026-01-05T00:00:00Z", "2026-01-02T00:00:00Z", "2026-01-01T00:00:00Z"]
+    store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: stamps.pop(0))
+    e1 = store.add("alpha 1", "t1", "en")
+    e2 = store.add("alpha 2", "t2", "en")
+    e3 = store.add("alpha 3", "t3", "zh")
+    e4 = store.add("alpha 4", "t4", "en")
+    # Order by (updated_at DESC, id DESC): e2 (Jan 5), e3 (Jan 2, id=3), e1 (Jan 2, id=1), e4 (Jan 1).
+    expected = [e2.id, e3.id, e1.id, e4.id]
+    with closing(tm.ManagerRows(store)) as rows:
+        for idx, entry_id in enumerate(expected):
+            _, _, selected = rows.load("", None, entry_id, lambda: False, lambda _p: None)
+            assert selected == idx
+        _, _, en_sel = rows.load("", "en", e1.id, lambda: False, lambda _p: None)
+        assert en_sel == 1
+        _, _, miss = rows.load("", "en", e3.id, lambda: False, lambda _p: None)
+        assert miss is None
+        _, _, filt_sel = rows.load("alpha", None, e1.id, lambda: False, lambda _p: None)
+        assert filt_sel == 2
+
+    # External insert shifts live ranks, but explicit entry_id stays pinned to the displayed row.
+    with closing(tm.ManagerRows(store)) as rows:
+        rows.load("", None, None, lambda: False, lambda _p: None)
+        page0 = rows.page(0)
+        displayed_id = page0[1]["id"]
+        assert displayed_id == e3.id
+        stamps.append("2026-12-31T00:00:00Z")
+        store.add("brand new", "最新", "en")
+        pinned = rows.detail(1, entry_id=displayed_id)
+        assert pinned is not None and pinned.id == e3.id
+
+
 def test_concordance_keeps_uncased_typography_out_of_unicode_fallback(store):
     text = "“共鸣解放：”……——‘’·×÷～かなカナ\n下一行"
     entry = store.add(text, "“Black Shores” — it’s open…", "en")
