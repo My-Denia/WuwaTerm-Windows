@@ -14,13 +14,13 @@ shown next to it rather than folded into it.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 
 from PySide6.QtCore import (
     QAbstractTableModel,
-    QModelIndex,
     QObject,
     QSize,
     Qt,
@@ -99,13 +99,13 @@ def _os_reason(error: OSError) -> str:
 class _Reader(QObject):
     """Serialize all SQLite work, including connection teardown, off the GUI."""
 
-    page_ready = Signal(object, object, bool, object)
+    page_ready = Signal(object, int, object, object)
     entry_ready = Signal(object, object)
     stale = Signal(object)
     write_done = Signal(object, object, object)
     failed = Signal(object, object)
 
-    def __init__(self, memory):
+    def __init__(self, memory, *, max_pending_pages: int = 8):
         super().__init__()
         self.memory = memory
         self.stopped = False
@@ -113,10 +113,20 @@ class _Reader(QObject):
         self.rows = None
         self.cancel = Event()
         self.selection = Event()
+        self._max_pending = max_pending_pages
+        self._page_lock = Lock()
+        self._want_pages: OrderedDict[int, None] = OrderedDict()
+        self._page_drain_scheduled = False
+
+    def _clear_pages(self) -> None:
+        with self._page_lock:
+            self._want_pages.clear()
+            self._page_drain_scheduled = False
 
     def reset(self):
         self.cancel.set()
         self.selection.set()
+        self._clear_pages()
         if self.rows is not None:
             self.pool.submit(self.rows.close)
             self.rows = None
@@ -134,18 +144,29 @@ class _Reader(QObject):
             return
         self.cancel.set()
         self.selection.set()
+        self._clear_pages()
         prev = self.rows
         self.rows = tm.ManagerRows(self.memory)
         self.cancel = Event()
         self.pool.submit(self._read, self.rows, self.cancel, filters=filters, prev=prev)
 
-    def fetch_next(self):
-        if self.rows is not None and not self.stopped:
-            self.pool.submit(self._read, self.rows, self.cancel)
+    def request_page(self, page_index: int) -> list[int]:
+        if self.rows is None or self.stopped:
+            return []
+        dropped: list[int] = []
+        with self._page_lock:
+            self._want_pages[page_index] = None
+            self._want_pages.move_to_end(page_index)
+            while len(self._want_pages) > self._max_pending:
+                dropped.append(self._want_pages.popitem(last=False)[0])
+            if not self._page_drain_scheduled:
+                self._page_drain_scheduled = True
+                self.pool.submit(self._drain_pages, self.rows, self.cancel)
+        return dropped
 
     def select(self, entry_id):
         self.selection.set()
-        if entry_id is not None and self.rows is not None:
+        if entry_id is not None and self.rows is not None and not self.stopped:
             self.selection = Event()
             self.pool.submit(self._read, self.rows, self.cancel, selection=self.selection, entry_id=entry_id)
 
@@ -165,6 +186,38 @@ class _Reader(QObject):
         if not self.stopped:
             self.write_done.emit(token, result, error)
 
+    def _drain_pages(self, rows, cancel):
+        while True:
+            with self._page_lock:
+                if cancel.is_set() or self.stopped or rows is not self.rows or not self._want_pages:
+                    if rows is self.rows:
+                        self._page_drain_scheduled = False
+                    return
+                page_index, _ = self._want_pages.popitem(last=True)
+            try:
+                with tm._sqlite_guard():
+                    page = rows.page(page_index)
+            except (tm.TmError, OSError) as error:
+                rows.close()
+                with self._page_lock:
+                    if rows is self.rows:
+                        self._want_pages.clear()
+                        self._page_drain_scheduled = False
+                if not cancel.is_set():
+                    cancel.set()
+                    self.failed.emit(rows, error)
+                return
+            if cancel.is_set():
+                return
+            if rows.stale:
+                with self._page_lock:
+                    if rows is self.rows:
+                        self._want_pages.clear()
+                        self._page_drain_scheduled = False
+                self.stale.emit(rows)
+                return
+            self.page_ready.emit(rows, page_index, page, None)
+
     def _read(self, rows, cancel, *, filters=None, selection=None, entry_id=None, prev=None):
         if prev is not None:
             if cancel.is_set():
@@ -181,17 +234,10 @@ class _Reader(QObject):
                         self.entry_ready.emit(selection, entry)
                     return
                 if filters is not None:
-                    page, has_more, count, count_capped, total, selected = rows.load(*filters, cancel.is_set)
+                    page_index, page, count, total, selected = rows.load(*filters, cancel.is_set)
                     if not cancel.is_set():
-                        self.page_ready.emit(rows, page, has_more, (count, count_capped, total, selected))
+                        self.page_ready.emit(rows, page_index, page, (count, total, selected))
                     return
-                page = rows.next_page()
-                if cancel.is_set():
-                    return
-                if rows.stale:
-                    self.stale.emit(rows)
-                else:
-                    self.page_ready.emit(rows, page, rows.has_more, None)
         except (tm.TmError, OSError) as error:
             rows.close()
             if not cancel.is_set():
@@ -200,6 +246,7 @@ class _Reader(QObject):
 
 
 class _MemoryTable(QAbstractTableModel):
+    MAX_CACHED_PAGES = 8
     headers = (
         strings.TM_TABLE_SOURCE, strings.TM_TABLE_TARGET, strings.TM_TABLE_DIRECTION,
         strings.TM_TABLE_USE, strings.TM_TABLE_NOTE,
@@ -207,14 +254,20 @@ class _MemoryTable(QAbstractTableModel):
 
     def __init__(self, memory: tm.TranslationMemory, parent: QWidget) -> None:
         super().__init__(parent)
-        self.reader = _Reader(memory)
+        self.reader = _Reader(memory, max_pending_pages=self.MAX_CACHED_PAGES)
         self.destroyed.connect(self.reader.stop)
-        self._rows: list = []
-        self._has_more = False
-        self._fetching = False
+        self._row_count = 0
+        self._page_size = tm.ManagerRows.PAGE
+        self._pages: OrderedDict[int, list] = OrderedDict()
+        self._pending_pages: set[int] = set()
+        self._fetching_enabled = False
+
+    @property
+    def resident_page_count(self) -> int:
+        return len(self._pages)
 
     def rowCount(self, parent=None):
-        return 0 if parent is not None and parent.isValid() else len(self._rows)
+        return 0 if parent is not None and parent.isValid() else self._row_count
 
     def columnCount(self, parent=None):
         return 0 if parent is not None and parent.isValid() else len(self.headers)
@@ -224,47 +277,92 @@ class _MemoryTable(QAbstractTableModel):
             return self.headers[section]
         return super().headerData(section, orientation, role)
 
-    def canFetchMore(self, parent=None):
-        return (parent is None or not parent.isValid()) and self._has_more and not self._fetching
-
-    def fetchMore(self, parent=None):
-        if (parent is not None and parent.isValid()) or not self._has_more or self._fetching:
+    def _request_page(self, page_index: int) -> None:
+        if (
+            not self._fetching_enabled
+            or page_index < 0
+            or page_index * self._page_size >= self._row_count
+            or page_index in self._pages
+            or page_index in self._pending_pages
+        ):
             return
-        self._fetching = True
-        self.reader.fetch_next()
+        self._pending_pages.add(page_index)
+        for dropped in self.reader.request_page(page_index):
+            self._pending_pages.discard(dropped)
+
+    def ensure_row_loaded(self, row: int) -> None:
+        if 0 <= row < self._row_count:
+            self._request_page(row // self._page_size)
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid() or role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
             return None
         row = index.row()
-        if not 0 <= row < len(self._rows):
+        if not 0 <= row < self._row_count:
             return None
-        entry = self._rows[row]
+        page_index, offset = divmod(row, self._page_size)
+        page = self._pages.get(page_index)
+        if page is None:
+            self._request_page(page_index)
+            return "" if role == Qt.ItemDataRole.DisplayRole else None
+        self._pages.move_to_end(page_index)
+        if offset >= len(page):
+            return "" if role == Qt.ItemDataRole.DisplayRole else None
+        entry = page[offset]
         return (entry["source_text"], entry["target_text"], direction_label(entry["direction"]),
                 str(entry["use_count"]), entry["note"])[index.column()]
 
     def entry_id_at(self, row: int) -> int | None:
-        return self._rows[row]["id"] if 0 <= row < len(self._rows) else None
+        if not 0 <= row < self._row_count:
+            return None
+        page_index, offset = divmod(row, self._page_size)
+        page = self._pages.get(page_index)
+        if page is None or offset >= len(page):
+            return None
+        self._pages.move_to_end(page_index)
+        return page[offset]["id"]
 
     def stop_fetching(self) -> None:
-        self._has_more = False
-        self._fetching = False
+        self._fetching_enabled = False
+        self._pending_pages.clear()
 
     def clear(self):
         self.beginResetModel()
-        self._rows.clear()
-        self._has_more = False
-        self._fetching = False
+        self._row_count = 0
+        self._pages.clear()
+        self._pending_pages.clear()
+        self._fetching_enabled = False
         self.endResetModel()
 
-    def append_page(self, page, has_more: bool):
-        self._fetching = False
-        self._has_more = has_more
+    def reset_rows(self, row_count: int, page_index: int, page: list) -> None:
+        self.beginResetModel()
+        self._page_size = tm.ManagerRows.PAGE
+        self._row_count = max(0, int(row_count))
+        self._pages.clear()
+        self._pending_pages.clear()
+        self._fetching_enabled = self._row_count > 0
         if page:
-            start = len(self._rows)
-            self.beginInsertRows(QModelIndex(), start, start + len(page) - 1)
-            self._rows.extend(page)
-            self.endInsertRows()
+            self._pages[page_index] = page
+        self.endResetModel()
+
+    def set_page(self, page_index: int, page: list) -> None:
+        self._pending_pages.discard(page_index)
+        if not self._fetching_enabled:
+            return
+        start = page_index * self._page_size
+        if start >= self._row_count:
+            return
+        self._pages[page_index] = page
+        self._pages.move_to_end(page_index)
+        while len(self._pages) > self.MAX_CACHED_PAGES:
+            self._pages.popitem(last=False)
+        end = min(self._row_count - 1, start + max(len(page), self._page_size) - 1)
+        if end >= start:
+            self.dataChanged.emit(
+                self.index(start, 0),
+                self.index(end, len(self.headers) - 1),
+                [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole],
+            )
 
 
 class TranslationMemoryDialog(QDialog):
@@ -305,7 +403,9 @@ class TranslationMemoryDialog(QDialog):
         self._model = _MemoryTable(memory, self.table)
         self.table.setModel(self._model)
         self.table.setAccessibleName(strings.TM_LIST_TITLE)
-        self.table.verticalHeader().hide()
+        vheader = self.table.verticalHeader()
+        vheader.hide()
+        vheader.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -427,9 +527,11 @@ class TranslationMemoryDialog(QDialog):
         self._reader.stale.connect(self._on_stale)
         self._reader.write_done.connect(self._on_write_done)
         self._reader.failed.connect(self._read_failed)
-        self.finished.connect(self._reader.stop)
+        self.finished.connect(self._teardown)
         QApplication.instance().aboutToQuit.connect(self._reader.stop)
         self._selected = None
+        self._selected_id: int | None = None
+        self._pending_selection_row: int | None = None
         self._edit_pending = False
         self._pending_write: dict | None = None
         self._total_count: int | None = None
@@ -443,9 +545,16 @@ class TranslationMemoryDialog(QDialog):
             button.setAutoDefault(False)
             button.setDefault(False)
 
+    @Slot()
+    def _teardown(self) -> None:
+        self._reader.stop()
+        self._selected_id = None
+        self._pending_selection_row = None
+        self._model.clear()
+
     def closeEvent(self, event):
         # A never-shown QDialog accepts close without emitting finished.
-        self._reader.stop()
+        self._teardown()
         super().closeEvent(event)
 
     @staticmethod
@@ -529,35 +638,45 @@ class TranslationMemoryDialog(QDialog):
             return
         if entry is not None:
             sel_row = self._selected_row()
-            if sel_row is None or self._model.entry_id_at(sel_row) != entry.id:
+            if sel_row is None or self._selected_id != entry.id:
                 self._show_entry(None)
                 return
         self._show_entry(entry)
         if self._edit_pending and entry:
             self._edit_selected()
 
-    @Slot(object, object, bool, object)
-    def _receive(self, rows, page, has_more, summary):
+    @Slot(object, int, object, object)
+    def _receive(self, rows, page_index, page, summary):
         if rows is not self._reader.rows:
             return
-        self._model.append_page(page, has_more)
         if summary is not None:
-            count, count_capped, total, selected = summary
+            count, total, selected = summary
+            self._model.reset_rows(count, page_index, page)
             self._total_count = total
             self.empty_label.setVisible(not count)
             filtered = self.search_edit.text().strip() or self.direction_filter.currentData()
-            if not filtered:
-                text = strings.TM_ENTRY_COUNT.format(n=total)
-            elif count_capped:
-                text = strings.TM_FILTERED_COUNT_CAPPED.format(n=count, total=total)
-            else:
-                text = strings.TM_FILTERED_COUNT.format(n=count, total=total)
+            text = strings.TM_FILTERED_COUNT.format(n=count, total=total) if filtered else strings.TM_ENTRY_COUNT.format(n=total)
             if self._pending_write is not None and self._pending_write["rows"] is rows:
                 self._pending_write["count_text"] = text
             else:
                 self.count_label.setText(text)
             if selected is not None:
                 self.table.selectRow(selected)
+                self.table.scrollTo(self._model.index(selected, 0), QAbstractItemView.ScrollHint.PositionAtCenter)
+            return
+        self._model.set_page(page_index, page)
+        if self._pending_selection_row is not None:
+            sel_row = self._selected_row()
+            if sel_row == self._pending_selection_row:
+                entry_id = self._model.entry_id_at(sel_row)
+                if entry_id is not None:
+                    self._pending_selection_row = None
+                    self._selected_id = entry_id
+                    self._reader.select(entry_id)
+                else:
+                    self._model.ensure_row_loaded(sel_row)
+            else:
+                self._pending_selection_row = None
 
     def _selected_row(self):
         rows = self.table.selectionModel().selectedRows()
@@ -566,8 +685,20 @@ class TranslationMemoryDialog(QDialog):
     def _on_selection_changed(self) -> None:
         self._edit_pending = False
         self._show_entry(None)
+        self._selected_id = None
+        self._pending_selection_row = None
         row = self._selected_row()
-        self._reader.select(None if row is None else self._model.entry_id_at(row))
+        if row is None:
+            self._reader.select(None)
+            return
+        entry_id = self._model.entry_id_at(row)
+        if entry_id is None:
+            self._pending_selection_row = row
+            self._reader.select(None)
+            self._model.ensure_row_loaded(row)
+            return
+        self._selected_id = entry_id
+        self._reader.select(entry_id)
 
     def _show_entry(self, entry):
         self._selected = entry
