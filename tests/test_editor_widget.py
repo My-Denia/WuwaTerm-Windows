@@ -305,3 +305,90 @@ def test_set_raw_text_applies_newline_and_multi_splices_without_to_plain_text(qa
         assert plain_calls == []
     finally:
         editor.close()
+
+
+def test_session_backed_editor_direct_utf16_emoji_undo_redo_and_fallback_transitions(qapp, monkeypatch) -> None:
+    view = ManuscriptView(ApiClient(None))
+    try:
+        view._replace_document(dict(empty_workfile(), source="甲😀\n乙", target="A😀\nB", direction="en"))
+        editor = view.target_edit
+        assert editor._direct and editor._raw == "" and editor._points is None
+        assert editor.position_of_raw_offset(2) == 3
+        assert editor._boundary_at(2) is None
+        assert editor.raw_offset_at_position(2) == 1
+
+        # Typing and Emoji insert/backspace stay in direct mode with 0 _raw copies.
+        editor.set_raw_cursor_offset(2)
+        editor.insertPlainText("🐋")
+        assert editor._direct and editor._raw == "" and editor._points is None
+        QTest.keyClick(editor, Qt.Key.Key_X)
+        assert editor._direct and editor.raw_length() == 6
+
+        # Undo/redo via Rust utf16_splices uses 0 setPlainText and 0 read_text.
+        set_plain_calls: list[int] = []
+        read_text_calls: list[int] = []
+        orig_set_plain = editor.setPlainText
+        orig_read_text = type(view._controller.edits.ownership.session).read_text
+        monkeypatch.setattr(editor, "setPlainText", lambda s: (set_plain_calls.append(1), orig_set_plain(s))[1])
+        monkeypatch.setattr(
+            type(view._controller.edits.ownership.session),
+            "read_text",
+            lambda self, side: (read_text_calls.append(1), orig_read_text(self, side))[1],
+        )
+        view.undo_button.click()
+        view.redo_button.click()
+        assert set_plain_calls == [] and read_text_calls == []
+        assert editor._direct
+        monkeypatch.undo()
+        assert editor.raw_text() == view._payload["target"] == "A😀🐋x\nB"
+
+        # Pasting CRLF + NBSP transitions seamlessly to lossless fallback.
+        mime = QMimeData()
+        mime.setText("\r\n\xa0end")
+        editor.insertFromMimeData(mime)
+        assert not editor._direct
+        assert editor.raw_text() == view._payload["target"] == "A😀🐋x\r\n\xa0end\nB"
+
+        # Clean IME commit on a clean document re-enters direct mode after preedit finishes.
+        view._replace_document(dict(empty_workfile(), source="甲", target="乙", direction="en"))
+        assert editor._direct
+        QApplication.sendEvent(editor, QInputMethodEvent("piao", []))
+        assert not editor._direct
+        commit = QInputMethodEvent("", [])
+        commit.setCommitString("漂")
+        QApplication.sendEvent(editor, commit)
+        assert editor._direct and editor._raw == "" and editor.raw_text() == "漂乙"
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+def test_500k_keystroke_stays_under_16kib_with_zero_full_text_copy(qapp, monkeypatch) -> None:
+    import tracemalloc
+
+    view = ManuscriptView(ApiClient(None))
+    big_src = ("今汐站在今州城头眺望远方。\n\n" * 35_000)[:500_000]
+    big_tgt = ("Jinhsi stood atop Jinzhou wall looking out. 😀\n\n" * 11_000)[:500_000]
+    try:
+        view._replace_document(dict(empty_workfile(), source=big_src, target=big_tgt, direction="en"))
+        read_calls: list[str] = []
+        session_cls = type(view._controller.edits.ownership.session)
+        orig_read_text = session_cls.read_text
+        monkeypatch.setattr(session_cls, "read_text", lambda self, side: (read_calls.append(side), orig_read_text(self, side))[1])
+
+        for editor in (view.target_edit, view.source_edit):
+            editor.set_raw_cursor_offset(250_000)
+            QTest.keyClick(editor, Qt.Key.Key_A)
+            tracemalloc.start()
+            try:
+                tracemalloc.reset_peak()
+                QTest.keyClick(editor, Qt.Key.Key_B)
+                _cur, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            assert editor._direct and editor._raw == "" and editor._points is None
+            assert peak <= 16 * 1024, f"{editor.side} single keystroke peak {peak} bytes > 16 KiB"
+        assert read_calls == [], f"unexpected full-text read_text calls during 500k typing: {read_calls}"
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()

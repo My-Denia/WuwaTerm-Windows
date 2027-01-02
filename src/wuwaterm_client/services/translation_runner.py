@@ -215,8 +215,7 @@ class TranslationRunner:
     def has_resumable_remainder(self) -> bool:
         if self.translating():
             return False
-        payload = self._edits.payload
-        if blank(payload["source"]) or blank(payload["target"]):
+        if not (self._edits.has_non_blank("source") and self._edits.has_non_blank("target")):
             return False
         return self._edits.ownership.resumable
 
@@ -657,10 +656,10 @@ class TranslationRunner:
         return True
 
     def sync_edits(self, *, history: bool = False) -> None:
-        p = self._edits.payload
         run = self.translate_run
         if not (run and self.translating()):
             return
+        p = self._edits.payload
         if (
             p["direction"] != run.direction
             or not self._destination_current(run)

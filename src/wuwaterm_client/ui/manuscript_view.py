@@ -375,6 +375,9 @@ class ManuscriptView(
         self.source_edit.setPlaceholderText(strings.MANUSCRIPT_SOURCE_PLACEHOLDER)
         self.target_edit.setPlaceholderText(strings.MANUSCRIPT_TARGET_PLACEHOLDER)
         self.target_edit.side = "target"
+        doc_provider = lambda: self._controller.edits.ownership
+        self.source_edit.bind_document(doc_provider)
+        self.target_edit.bind_document(doc_provider)
         self.source_edit.translateRequested.connect(self._translate_range)
         self.scroll_sync = ScrollSync(
             self.source_edit, self.target_edit, lambda: self._controller.edits.ownership, self,
@@ -635,6 +638,8 @@ class ManuscriptView(
 
     def _finish_init(self) -> None:
         """The first render: empty panels, shortcuts, hints and the recovery draft."""
+        self.source_edit.set_raw_text("", from_session=True)
+        self.target_edit.set_raw_text("", from_session=True)
         self._render_review_state()
         self._render_finding(-1)
         self._build_shortcuts()
@@ -776,7 +781,7 @@ class ManuscriptView(
             if text_changed and card.l1_list.count():
                 card.l1_list.clear()
                 card.l1_list.hide()
-            if not self._payload["source"] or not self._payload["target"]:
+            if not self._controller.edits.has_text("source") or not self._controller.edits.has_text("target"):
                 card.l1_run_button.setText(strings.MANUSCRIPT_L1_RUN.format(count=0))
             return
         if card.rendered_revision == review.revision:
@@ -2104,7 +2109,8 @@ class ManuscriptView(
             self.lookup_requested.emit(place["surface"])
 
     def _sync_primary_cta(self) -> None:
-        translate_primary = self._controller.edits.ownership.info["pending"] or not self._payload["target"] or self._translate_state in ("paused", "failed")
+        edits = self._controller.edits
+        translate_primary = edits.ownership.info["pending"] or not edits.has_text("target") or self._translate_state in ("paused", "failed")
         changed = False
         for button, target_name in (
             (self.translate_button, "primaryButton" if translate_primary else "commandButton"),
@@ -2155,16 +2161,17 @@ class ManuscriptView(
         busy = self._busy()
         if self._translating():
             self._clear_translation_error()
+        edits = self._controller.edits
         composing = self.composing
-        valid = self._payload["source"] and self._payload["target"]
+        valid = edits.has_text("source") and edits.has_text("target")
         self.review_button.setEnabled(bool(self._api_client.is_configured and valid and not busy and not composing))
         self.check_screened_button.setEnabled(self.review_button.isEnabled())
         ready = self._translate_ready()
         self.translate_button.setEnabled(not busy and not composing and (
-            self._controller.edits.ownership.needs_pairing or ready
-            or isinstance(self._api_client, DirectClient) and not _blank(self._payload["source"])
+            edits.ownership.needs_pairing or ready
+            or isinstance(self._api_client, DirectClient) and edits.has_non_blank("source")
         ))
-        self.copy_result_button.setEnabled(bool(self._payload["target"]) and not composing)
+        self.copy_result_button.setEnabled(edits.has_text("target") and not composing)
         self._render_delivery_hint(ready, busy or composing)
         self._render_translate_offer()
         doc = self._controller.edits.ownership
@@ -2200,14 +2207,15 @@ class ManuscriptView(
         self._render_semantic_progress(rows)
 
     def _render_document_labels(self) -> None:
-        source_language, target_language = (("EN", "ZH") if self._payload["direction"] == "zh" else ("ZH", "EN"))
+        edits = self._controller.edits
+        source_language, target_language = (("EN", "ZH") if edits.meta("direction") == "zh" else ("ZH", "EN"))
         auto = self.direction_combo.currentData() == "auto"
         self.source_header_label.set_full_text(strings.INPUT_LABEL if auto else f"{strings.INPUT_LABEL} · {source_language}")
         if self.preview.isHidden():
             self.target_header_label.set_full_text(strings.RESULT_LABEL if auto else f"{strings.RESULT_LABEL} · {target_language}")
         self.entity_profiles_button.setText(
-            strings.ENTITY_PROFILES_EDIT.format(count=len(self._payload.get("entity_profiles") or ())))
-        choices, history = len(self._payload["choices"]), len(self._payload["history"])
+            strings.ENTITY_PROFILES_EDIT.format(count=len(edits.meta("entity_profiles") or ())))
+        choices, history = len(edits.meta("choices") or ()), len(edits.meta("history") or ())
         self.history_label.setVisible(bool(choices or history))
         self.history_label.setText(strings.MANUSCRIPT_SAVED_DETAILS.format(choices=choices, history=history))
 
@@ -2298,7 +2306,9 @@ class ManuscriptView(
             self.status_label.setText(strings.MANUSCRIPT_UNSAVED)
         if editors:
             with self.scroll_sync.suspended():
-                self.preview.write_through(lambda: self._show_payload(keep_view=True, changes=edit.changes, splices=edit.splices))
+                self.preview.write_through(lambda: self._show_payload(
+                    keep_view=True, changes=edit.changes, splices=edit.splices, utf16_splices=edit.utf16_splices,
+                ))
         elif not self.preview.isHidden():
             self.preview.display(None)
         self._clear_translation_feedback()
@@ -2409,7 +2419,7 @@ class ManuscriptView(
         elif previous == "reviewing":
             state = "stopped"
         else:
-            state = "history" if self._payload["history"] else "none"
+            state = "history" if self._controller.edits.meta("history") else "none"
         if self._term_summary is None and state == previous and not force_clear:
             return
         self._clear_term_rows(force=force_clear)
@@ -2480,12 +2490,17 @@ class ManuscriptView(
         if self._updating:
             return
         self.preview.display(None)
-        side, reported = editor.side, editor.last_edit
-        text = editor.raw_text()
-        outcome = self._controller.edits.edit_text(
-            side, text, edit=reported, transfer=editor.transfer, pasted=editor.pasting,
-            composing=editor.composition_continues,
-        )
+        side = editor.side
+        if editor.last_utf16_edit is not None and not editor.composition_continues:
+            from_u16, to_u16, inserted = editor.last_utf16_edit
+            outcome = self._controller.edits.edit_utf16(
+                side, from_u16, to_u16, inserted, transfer=editor.transfer, pasted=editor.pasting,
+            )
+        else:
+            outcome = self._controller.edits.edit_text(
+                side, editor.raw_text(), edit=editor.last_edit, transfer=editor.transfer,
+                pasted=editor.pasting, composing=editor.composition_continues,
+            )
         self._finish(outcome, editors=False)
 
     def _check_screened(self) -> None:
@@ -2571,7 +2586,7 @@ class ManuscriptView(
     def _translate_ready(self) -> bool:
         composing = self.composing
         return bool(self._api_client.is_configured and not self._busy() and not composing
-                    and not _blank(self._payload["source"]))
+                    and self._controller.edits.has_non_blank("source"))
 
     def _stop_translation(self) -> None:
         """Hard stop: nothing is written and nothing is offered afterwards."""
@@ -2587,7 +2602,7 @@ class ManuscriptView(
 
     def _can_repeat_translation(self) -> bool:
         doc = self._controller.edits.ownership
-        if doc.info["pending"] or doc.info["count"] != 1 or not doc.target:
+        if doc.info["pending"] or doc.info["count"] != 1 or not doc.text_len("target"):
             return False
         stats = doc.stats
         return stats["machine"] == 1 and not stats["protected"] and not stats["orphans"]
@@ -2829,8 +2844,9 @@ class ManuscriptView(
             self._restore_editor_state(outcome.entry.view)
         self.find_bar.refresh_pending()
 
-    def _show_payload(self, *, keep_view: bool, changes=None, splices=()) -> None:
-        value = self._payload
+    def _show_payload(self, *, keep_view: bool, changes=None, splices=(), utf16_splices=()) -> None:
+        edits = self._controller.edits
+        doc = edits.ownership
         self._updating = True
         try:
             with self.scroll_sync.suspended():
@@ -2839,15 +2855,32 @@ class ManuscriptView(
                     by_side = {"source": [], "target": []}
                     for side, a, b, text in splices:
                         by_side[side].append((a, b, text))
+                u16_by_side: dict[str, list[dict]] | None = None
+                if utf16_splices:
+                    u16_by_side = {"source": [], "target": []}
+                    for item in utf16_splices:
+                        u16_by_side[item["side"]].append(item)
                 for side, editor in (("source", self.source_edit), ("target", self.target_edit)):
+                    if keep_view and editor._direct:
+                        if changes is not None and side not in changes:
+                            editor._synced_revision = doc.revision
+                            continue
+                        if u16_by_side is not None:
+                            side_u16 = u16_by_side[side]
+                            if not side_u16 and editor.document().characterCount() - 1 == doc.text_len_utf16(side):
+                                editor._synced_revision = doc.revision
+                                continue
+                            if side_u16 and editor.apply_session_utf16_splices(side_u16):
+                                continue
                     editor.set_raw_text(
-                        value[side],
+                        edits.payload[side],
                         keep_view=keep_view,
                         changes=changes and changes.get(side),
                         splices=by_side[side] if by_side else (),
+                        from_session=True,
                     )
-            if not keep_view or value["target"] or self.direction_combo.currentData() != "auto":
-                self.direction_combo.setCurrentIndex(self.direction_combo.findData(value["direction"]))
+            if not keep_view or edits.has_text("target") or self.direction_combo.currentData() != "auto":
+                self.direction_combo.setCurrentIndex(self.direction_combo.findData(edits.meta("direction")))
         finally:
             self._updating = False
 

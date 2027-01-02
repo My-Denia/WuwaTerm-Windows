@@ -82,6 +82,7 @@ class EditOutcome:
     # Batch edits use original coordinates, native history splices are sequential.
     changes: dict[str, list[tuple[int, int, int]]] | None = None
     splices: tuple = ()
+    utf16_splices: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -118,11 +119,15 @@ class Checkpoint:
         self.request, self.protection = doc.request, doc.restored_protection
 
     def restore(self, current, step):
-        from .document.ownership import Document, splice_texts
+        from .document.ownership import Document
         doc = self.held()
         if doc is None or doc.session is not current.session:
-            doc = Document(*splice_texts(current.source, current.target, step["splices"]), current.session, step,
-                           self.request, self.revision, self.protection, current.journal)
+            touched = {side for side, *_ in step["splices"]}
+            doc = Document(
+                None if "source" in touched else current._source,
+                None if "target" in touched else current._target,
+                current.session, step, self.request, self.revision, self.protection, current.journal,
+            )
         return doc
 
 
@@ -198,25 +203,3 @@ def compute_minimal_splice(before: str, after: str) -> tuple[int, int, int] | No
     prefix = _common_prefix(before, after, min(len(before), len(after)))
     suffix = _common_suffix(before, after, min(len(before), len(after)) - prefix)
     return prefix, len(before) - suffix, len(after) - suffix - prefix
-
-
-def narrow_splice(before: str, after: str, start: int, end: int, replacement_len: int) -> tuple[int, int, int] | None:
-    """The minimal splice inside a reported edit range.
-
-    An editor can report a wider range than the text it changed (Qt may report
-    a whole block). Trimming what the old and the new text share inside that
-    range, prefix first, keeps the edit where the owner made it without letting
-    unchanged text cross an alignment boundary. Returns None when nothing changed.
-    """
-    if (not (0 <= start <= end <= len(before)) or replacement_len < 0
-            or len(after) - replacement_len != len(before) - (end - start)
-            or before[:start] != after[:start] or before[end:] != after[start + replacement_len:]):
-        # The report does not describe this change: judge the texts themselves.
-        return compute_minimal_splice(before, after)
-    removed = before[start:end]
-    inserted = after[start:start + replacement_len]
-    if removed == inserted:
-        return None
-    prefix = _common_prefix(removed, inserted, min(len(removed), len(inserted)))
-    suffix = _common_suffix(removed, inserted, min(len(removed), len(inserted)) - prefix)
-    return start + prefix, end - suffix, replacement_len - prefix - suffix

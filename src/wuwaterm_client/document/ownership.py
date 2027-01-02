@@ -18,14 +18,6 @@ def _json(**args):
     return json.dumps(args, ensure_ascii=False, allow_nan=False)
 
 
-def splice_texts(source, target, splices):
-    texts = {"source": source, "target": target}
-    for side, a, b, text in splices:
-        old = texts[side]
-        texts[side] = old[:a] + text + old[b:]
-    return texts["source"], texts["target"]
-
-
 @dataclass(eq=False)
 class Revision:
     # Multiple edits inside one native step share its ID. Only the last
@@ -35,14 +27,55 @@ class Revision:
 
 @dataclass(frozen=True, eq=False)
 class Document:
-    source: str
-    target: str
+    _source: str | None
+    _target: str | None
     session: Any
     step: dict
     request: Any = None
     revision: Revision = field(default_factory=Revision)
     restored_protection: bool = False
     journal: object = field(default_factory=object, repr=False)
+
+    @property
+    def source(self) -> str:
+        if self._source is None:
+            object.__setattr__(self, "_source", self.native.read_text("source"))
+        return self._source
+
+    @property
+    def target(self) -> str:
+        if self._target is None:
+            object.__setattr__(self, "_target", self.native.read_text("target"))
+        return self._target
+
+    def text_len(self, side: str) -> int:
+        cached = self._source if side == "source" else self._target
+        return len(cached) if cached is not None else self.native.text_len(side)
+
+    def text_len_utf16(self, side: str) -> int:
+        return self.native.text_len_utf16(side)
+
+    def utf16_to_scalar(self, side: str, utf16: int) -> int:
+        return self.native.utf16_to_scalar(side, utf16)
+
+    def scalar_to_utf16(self, side: str, scalar: int) -> int:
+        return self.native.scalar_to_utf16(side, scalar)
+
+    def read_slice(self, side: str, start: int = 0, end: int | None = None) -> str:
+        cached = self._source if side == "source" else self._target
+        return cached[start:end] if cached is not None else self.native.read_slice(side, start, end)
+
+    def has_non_blank(self, side: str) -> bool:
+        cached = self._source if side == "source" else self._target
+        if cached is not None:
+            return bool(cached.strip())
+        n = self.native.text_len(side)
+        return bool(n and (self.native.read_slice(side, 0, min(n, 256)).strip()
+                           or (n > 256 and getattr(self, side).strip())))
+
+    def edit_utf16(self, side: str, from_u16: int, to_u16: int, text: str, *, coalesce: bool = False) -> Document:
+        step = self.native.edit_utf16(side, from_u16, to_u16, text, coalesce=coalesce)
+        return self.advanced(step, (None, self._target) if side == "source" else (self._source, None))
 
     @property
     def step_id(self):
@@ -108,7 +141,11 @@ class Document:
         if splices and isinstance(splices[0], dict):
             step["splices"] = [(r["side"], r["start"], r["end"], r["text"]) for r in splices]
         if texts is None:
-            texts = splice_texts(self.source, self.target, step["splices"])
+            touched = {side for side, *_ in step["splices"]}
+            texts = (
+                None if "source" in touched else self._source,
+                None if "target" in touched else self._target,
+            )
         if step["step_id"] == self.step_id:
             # A speculative group may make several writes before it lands.
             # Only its first receipt reports discarded transactions.
@@ -141,7 +178,7 @@ class Document:
 
     @property
     def needs_pairing(self) -> bool:
-        return bool(self.target and self.info["pending"] and not self.resumable)
+        return bool(self.text_len("target") and self.info["pending"] and not self.resumable)
 
     def protection_json(self, *, listed=False):
         return self.native.request_json(_json(op="protection", listed=listed))
@@ -161,15 +198,20 @@ class Document:
 def edit(doc, side, start=None, end=None, text=None, *, texts=None, coalesce=False):
     if isinstance(side, str):
         step = doc.native.edit_text(side, start, end, text, coalesce=coalesce)
-        edits = [(side, start, end, text)]
+        touched = {side}
     elif not side:
         return doc
     else:
-        edits = [(r["side"], r["start"], r["end"], r["text"]) for r in side]
+        touched = {r["side"] for r in side}
         if any(r.get(k) for r in side for k in ("hand", "transfer", "pasted", "inferred")):
-            return doc.change("edit", edits=side, texts=texts or splice_texts(doc.source, doc.target, edits))
+            if texts is None:
+                texts = (None if "source" in touched else doc._source, None if "target" in touched else doc._target)
+            return doc.change("edit", edits=side, texts=texts)
+        edits = [(r["side"], r["start"], r["end"], r["text"]) for r in side]
         step = doc.native.edit_batch(edits)
-    return doc.advanced(step, texts or splice_texts(doc.source, doc.target, edits))
+    if texts is None:
+        texts = (None if "source" in touched else doc._source, None if "target" in touched else doc._target)
+    return doc.advanced(step, texts)
 
 
 class Slot(NamedTuple):
@@ -257,6 +299,7 @@ class Landing(NamedTuple):
 def land_over(doc, request, sent, start, end, text, refs=(), *, human=False):
     if request is None or doc.request != request or not 0 <= start < end <= len(sent):
         return None
+    _ = doc.target
     result = json.loads(doc.native.land_json(_json(op="land", range=[start, end],
                                                   sent=sent[start:end], text=text, refs=refs, human=human)))
     if result is None:
