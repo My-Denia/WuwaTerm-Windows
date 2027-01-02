@@ -24,15 +24,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from decimal import Context, Decimal
 from types import ModuleType
 from typing import Any
 
 from . import segmentation
-from wuwaterm.native_kernel import compress_ranges
 from .segmentation import STATUS_READY, STATUS_UNTRANSLATED
 
 CAPABILITY_STRUCTURE_CHECK = "structure-check-v1"
@@ -274,7 +271,10 @@ class Item:
 
 
 def checkable(pair: Any, source: str) -> bool:
-    return pair.status in CHECKED_STATUSES and bool(source[pair.source.core_start:pair.source.core_end].strip())
+    if pair.status not in CHECKED_STATUSES:
+        return False
+    s, e = pair.source.core_start, pair.source.core_end
+    return s < e and (not source[s].isspace() or not source[s:e].isspace())
 
 
 def pair_over_side_limit(pair: Any) -> bool:
@@ -284,16 +284,20 @@ def pair_over_side_limit(pair: Any) -> bool:
     )
 
 
+def pair_check_flag(pair: Any, source: str) -> int:
+    """0=not checkable, 1=checkable, 2=checkable and over the side limit."""
+    if not checkable(pair, source):
+        return 0
+    return 2 if pair_over_side_limit(pair) else 1
+
+
 def count_checkable(pairs: Sequence[Any], source: str) -> tuple[int, int]:
     """Count checkable segments and those exceeding the side limit, without hashing or JSON encoding."""
-    total = 0
-    skipped = 0
+    total = skipped = 0
     for pair in pairs:
-        if not checkable(pair, source):
-            continue
-        total += 1
-        if pair_over_side_limit(pair):
-            skipped += 1
+        if flag := pair_check_flag(pair, source):
+            total += 1
+            skipped += flag == 2
     return total, skipped
 
 
@@ -430,149 +434,11 @@ def covered_by(category: str, source_span: Mapping | None, target_span: Mapping 
 
 # ---- native _wuwaterm_text_kernel adapter (0 HTTP) -------------------------
 
-_STRUCTURE_CAT_TO_CODE = {"Cf": 1, "Nd": 2, "No": 3, "Nl": 4}
-_EXACT = Context(prec=10_000)
-_configured_structure_mods: set[int] = set()
-
-
-def _canonical(value: Decimal | int | float) -> str:
-    number = Decimal(str(value)) if isinstance(value, float) else Decimal(value)
-    return format(_EXACT.normalize(number), "f")
-
-
-def _runtime_unicode_version() -> tuple[int, ...]:
-    return tuple(int(part) for part in unicodedata.unidata_version.split("."))
-
-
-def _configure_native_structure_unicode(mod: ModuleType) -> None:
-    """Install the running Python's category, word-char, and NFKC deltas once."""
-    mod_id = id(mod)
-    if mod_id in _configured_structure_mods:
-        return
-    configure = getattr(mod, "set_structure_unicode_overrides", None)
-    ranges_fn = getattr(mod, "structure_unicode_ranges", None)
-    nfkc_fn = getattr(mod, "structure_nfkc_non_identity", None)
-    rust_ver = getattr(mod, "STRUCTURE_UNICODE_VERSION", None)
-    rust_nfkc_ver = getattr(mod, "STRUCTURE_NFKC_UNICODE_VERSION", None)
-    if (
-        not callable(configure)
-        or not callable(ranges_fn)
-        or not callable(nfkc_fn)
-        or not isinstance(rust_ver, tuple)
-        or not isinstance(rust_nfkc_ver, tuple)
-    ):
-        _configured_structure_mods.add(mod_id)
-        return
-    runtime_ver = _runtime_unicode_version()
-    rust_ver_tuple = tuple(int(part) for part in rust_ver)
-    rust_nfkc_tuple = tuple(int(part) for part in rust_nfkc_ver)
-    if runtime_ver == rust_ver_tuple and runtime_ver == rust_nfkc_tuple:
-        _configured_structure_mods.add(mod_id)
-        return
-
-    category_overrides: list[tuple[int, int]] = []
-    extra_nd_digits: list[tuple[int, int]] = []
-    numeric_overrides: list[tuple[int, str | None]] = []
-    word_extra: list[tuple[int, int]] = []
-    word_removed: list[tuple[int, int]] = []
-    nfkc_overrides: list[tuple[int, str]] = []
-
-    if runtime_ver != rust_ver_tuple:
-        cf_ranges, nd_ranges, no_ranges, nl_ranges, word_ranges = ranges_fn()
-        builtin_map: dict[int, int] = {}
-        for code, ranges in (
-            (1, cf_ranges),
-            (2, nd_ranges),
-            (3, no_ranges),
-            (4, nl_ranges),
-        ):
-            for lo, hi in ranges:
-                for cp in range(int(lo), int(hi) + 1):
-                    builtin_map[cp] = code
-        if runtime_ver < rust_ver_tuple:
-            for cp, rust_code in builtin_map.items():
-                ch = chr(cp)
-                py_code = _STRUCTURE_CAT_TO_CODE.get(unicodedata.category(ch), 0)
-                if py_code != rust_code:
-                    category_overrides.append((cp, py_code))
-                    if rust_code in (3, 4) and py_code == 0:
-                        numeric_overrides.append((cp, None))
-            removed_word_cps: list[int] = []
-            for lo, hi in word_ranges:
-                lo_i, hi_i = int(lo), int(hi)
-                if hi_i < 0x80:
-                    continue
-                for cp in range(max(lo_i, 0x80), hi_i + 1):
-                    if not chr(cp).isalnum():
-                        removed_word_cps.append(cp)
-            word_removed = compress_ranges(removed_word_cps)
-        else:
-            builtin_word = {
-                cp
-                for lo, hi in word_ranges
-                for cp in range(int(lo), int(hi) + 1)
-            }
-            extra_word_cps: list[int] = []
-            removed_word_cps = []
-            for cp in range(0x110000):
-                if 0xD800 <= cp <= 0xDFFF:
-                    continue
-                ch = chr(cp)
-                py_code = _STRUCTURE_CAT_TO_CODE.get(unicodedata.category(ch), 0)
-                rust_code = builtin_map.get(cp, 0)
-                if py_code != rust_code:
-                    category_overrides.append((cp, py_code))
-                    if py_code == 2:
-                        extra_nd_digits.append((cp, unicodedata.decimal(ch)))
-                    elif py_code in (3, 4):
-                        num = unicodedata.numeric(ch, None)
-                        numeric_overrides.append(
-                            (cp, None if num is None else _canonical(num))
-                        )
-                if cp >= 0x80:
-                    py_w = ch.isalnum()
-                    rs_w = cp in builtin_word
-                    if py_w and not rs_w:
-                        extra_word_cps.append(cp)
-                    elif rs_w and not py_w:
-                        removed_word_cps.append(cp)
-            word_extra = compress_ranges(extra_word_cps)
-            word_removed = compress_ranges(removed_word_cps)
-
-    if runtime_ver != rust_nfkc_tuple:
-        rust_nfkc = nfkc_fn()
-        if runtime_ver < rust_nfkc_tuple:
-            for cp, rust_folded in rust_nfkc:
-                cp_i = int(cp)
-                py_folded = unicodedata.normalize("NFKC", chr(cp_i))
-                if py_folded != rust_folded:
-                    nfkc_overrides.append((cp_i, py_folded))
-        else:
-            rust_nfkc_map = {int(cp): str(val) for cp, val in rust_nfkc}
-            for cp in range(0x80, 0x110000):
-                if (0xD800 <= cp <= 0xDFFF) or (0xAC00 <= cp <= 0xD7A3):
-                    continue
-                ch = chr(cp)
-                py_folded = unicodedata.normalize("NFKC", ch)
-                if py_folded != rust_nfkc_map.get(cp, ch):
-                    nfkc_overrides.append((cp, py_folded))
-
-    configure(
-        category_overrides,
-        extra_nd_digits,
-        numeric_overrides,
-        word_extra,
-        word_removed,
-        nfkc_overrides,
-    )
-    _configured_structure_mods.add(mod_id)
-
 
 def _native_structure_module() -> ModuleType | None:
     mod = getattr(segmentation, "_native_kernel", None)
     if mod is None or not callable(getattr(mod, "check_segments_batch", None)):
         return None
-    _configure_native_structure_unicode(mod)
     return mod
 
 

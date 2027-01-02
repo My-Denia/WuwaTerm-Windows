@@ -13,12 +13,12 @@ from .. import segment_records as sr
 from .. import semantic
 from .. import semantic_session as sessions
 from ..document_edits import (
-    Checkpoint,
     REASON_FAILED,
     REASON_FULL,
     REASON_NOT_APPLICABLE,
     REVIEW_KEYS,
     TYPING_COALESCE_MS,
+    Checkpoint,
     CommandOutcome,
     EditOutcome,
     HistoryOutcome,
@@ -202,9 +202,11 @@ class DocumentEditStore:
 
     @property
     def dirty(self) -> bool:
-        if self.saved_payload is None or self.ownership.revision is not self._saved_revision:
+        saved = self.saved_payload
+        if saved is None or self.ownership.revision is not self._saved_revision:
             return True
-        return self.payload != self.saved_payload
+        payload = self.payload
+        return len(payload) != len(saved) or any(payload.get(k) is not v and payload.get(k) != v for k, v in saved.items())
 
     def replace_side(self, side: str, text: str) -> EditOutcome:
         """File and clipboard replacements use the same transaction as typing, never join it."""
@@ -223,8 +225,8 @@ class DocumentEditStore:
             if action == "confirm":
                 snapshot = shown.change("confirm_order")
             elif source:
-                pairs = [{"source": dict(start=source[0], end=source[1]),
-                          "target": dict(start=target[0], end=target[1]) if target and action in ("align", "order") else None}]
+                pairs = [{"source": {"start": source[0], "end": source[1]},
+                          "target": {"start": target[0], "end": target[1]} if target and action in ("align", "order") else None}]
                 snapshot = realign(shown, pairs, action=action)
             else:
                 return None
@@ -300,7 +302,7 @@ class DocumentEditStore:
         doc = self.ownership
         if doc.info["segmented"] or not self.current_pairs().explicit:
             return None
-        return sr.request_rows([[a, b, x, y] for _, (a, b), (x, y), _ in doc.query("review_links")],
+        return sr.request_rows([[a, b, x, y] for _, (a, b), (x, y), _ in doc.review_links],
                                doc.source, doc.target)
 
     def dispatch_keys(self):
@@ -352,8 +354,7 @@ class DocumentEditStore:
     # -- text edits & undo/redo transactions --------------------------------
 
     def _checkpoint(self, *, replacement=False) -> Checkpoint:
-        fields = self.draft_snapshot()
-        del fields["source"], fields["target"]
+        fields = draft_of(self.payload, include_text=False)
         return Checkpoint(self.ownership, fields, self._session.snapshot(), self._editor_state_provider(),
                           self._review_results_version, replacement=replacement)
 
@@ -488,11 +489,15 @@ class DocumentEditStore:
         before = self.payload
         if isinstance(value, sr.Parts):
             merged = sr.with_parts(before, value)
+            same_text = all(before.get(k) == merged[k] for k in ("segments", "segment_choice_history", "progress"))
+        elif value is None:
+            merged = before
+            same_text = True
         else:
-            merged = before if value is None else merge_draft(before, value)
+            same_text = all(before.get(k) == v for k, v in value.items())
+            merged = before if same_text else merge_draft(before, value)
         if landing is not None and (landing.source, landing.target) != (merged["source"], merged["target"]):
             return EditOutcome()
-        same_text = merged == before
         if same_text and (landing is None or landing is self.ownership):
             return EditOutcome()
         if landing is None or (self._group and self._group[0] is not landing.session):
@@ -512,7 +517,7 @@ class DocumentEditStore:
                 continue
             else:
                 replacements = _splices(side, before[side], merged[side], edits)
-                rows.extend(dict(side=side, start=a, end=b, text=text) for a, b, text in replacements)
+                rows.extend({"side": side, "start": a, "end": b, "text": text} for a, b, text in replacements)
                 changes = [(a, b, len(text)) for a, b, text in reversed(replacements)]
             batches[side] = changes or [(0, len(before[side]), len(merged[side]))]
 
@@ -640,8 +645,8 @@ class DocumentEditStore:
                 self._composition = (side, owned, span) if composing else None
             elif transfer or pasted or (edit is None and delta > 1):
                 # Unlocated large edits cannot choose among duplicate occurrences.
-                update = dict(side=side, start=start, end=old_end, text=text[start:start + new_length],
-                              transfer=transfer, pasted=pasted, inferred=edit is None)
+                update = {"side": side, "start": start, "end": old_end, "text": text[start:start + new_length],
+                          "transfer": transfer, "pasted": pasted, "inferred": edit is None}
                 landing = edit_ownership(held, [update], texts=texts)
             else:
                 landing = edit_ownership(held, side, start, old_end, text[start:start + new_length],

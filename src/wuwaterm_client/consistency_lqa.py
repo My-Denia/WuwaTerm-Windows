@@ -132,8 +132,10 @@ class ConsistencyDraftSnapshot:
     def reviewed(self, rules: tuple[str, tuple[_RuleMeta, ...]]) -> ConsistencyDraftSnapshot:
         if rules == self.rules:
             return self
+        if self.review is not None:
+            return replace(self, rules=rules)
         try:
-            links = self.document.query("review_links")
+            links = self.document.review_links
         except ValueError as error:
             if str(error) != "obsolete manuscript revision":
                 raise
@@ -519,9 +521,16 @@ def scan_consistency_lqa(
 ) -> ConsistencyScanResult:
     doc = draft.document
     rules = _prepare_rules(draft.direction, personal_terms, official_terms)
-    if previous and previous.snapshot == draft and previous.snapshot.rules == rules:
-        return previous
-    draft = draft.reviewed(rules)
+    if previous and previous.snapshot is not None and previous.snapshot.rules == rules:
+        if previous.snapshot == draft:
+            return previous
+        if previous.snapshot.document.revision is draft.document.revision and previous.snapshot.direction == draft.direction:
+            return replace(previous, snapshot=replace(previous.snapshot, document=draft.document, revision=draft.revision))
+    if (draft.review is None and previous and previous.snapshot is not None
+            and previous.snapshot.document.revision is draft.document.revision and previous.snapshot.review is not None):
+        draft = replace(draft, rules=rules, review=previous.snapshot.review, positions=previous.snapshot.positions)
+    else:
+        draft = draft.reviewed(rules)
     review = draft.review
     if review is None:
         return replace(EMPTY_CONSISTENCY_SCAN, truncated=True, snapshot=draft)
@@ -811,7 +820,7 @@ def apply_consistency_patches_to_draft(
         start, end = patch.doc_span.start, patch.doc_span.end
         if not 0 <= start <= end <= prev or document.target[start:end] != patch.doc_span.text:
             return ConsistencyAppliedDraft(document, [], 0, ())
-        operations.append(dict(side="target", start=start, end=end, text=patch.replacement))
+        operations.append({"side": "target", "start": start, "end": end, "text": patch.replacement})
         edits.append(("target", start, end, len(patch.replacement)))
         prev = start
     return ConsistencyAppliedDraft(

@@ -8,11 +8,6 @@ Two widgets, one store (``termbase.TermbaseStore``):
 * ``TermbaseDialog`` adds, edits and deletes entries and imports and exports
   ``wuwaterm-termbase-v1`` files. Every change is saved to the local file
   atomically before the list shows it.
-
-Neither widget reads or writes anything but the termbase file and the files
-the person picks, and neither calls the service. A match is a reading aid:
-it is labelled as the person's own reference, is not the official dictionary,
-and takes no part in machine translation, term locking or review.
 """
 
 from __future__ import annotations
@@ -20,7 +15,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -33,8 +28,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSizePolicy,
-    QTableWidget,
-    QTableWidgetItem,
+    QTableView,
     QVBoxLayout,
     QWidget,
 )
@@ -43,8 +37,8 @@ from .. import consistency_lqa as clqa
 from .. import strings
 from .. import termbase as tb
 from .components import Banner, ChevronComboBox, FieldError
-from .icons import icon
 from .error_presentation import SEVERITY_DANGER, SEVERITY_WARN
+from .icons import icon
 
 # Hits listed in the inspector; the rest are counted, not drawn.
 MAX_LISTED_HITS = 5
@@ -66,6 +60,20 @@ _KIND_LABELS = {
     "do_not_translate": strings.TERMBASE_KIND_DO_NOT_TRANSLATE,
 }
 _DIRECTION_LABELS = {"en": strings.TERMBASE_DIRECTION_EN, "zh": strings.TERMBASE_DIRECTION_ZH}
+_TABLE_HEADERS = (
+    strings.TERMBASE_FIELD_SOURCE,
+    strings.TERMBASE_FIELD_TARGET,
+    strings.TERMBASE_FIELD_DIRECTION,
+    strings.TERMBASE_FIELD_KIND,
+    strings.TERMBASE_FIELD_NOTE_SHORT,
+)
+_CELL_TEXT: tuple[Callable[[tb.TermbaseEntry], str], ...] = (
+    lambda e: e["source"],
+    lambda e: e["target"],
+    lambda e: direction_label(e["direction"]),
+    lambda e: kind_label(e["kind"]),
+    lambda e: e["note"],
+)
 
 
 def kind_label(kind: str) -> str:
@@ -77,11 +85,7 @@ def direction_label(direction: str) -> str:
 
 
 def refusal_text(error: BaseException) -> str:
-    """What a refused or unreadable termbase file means for the person.
-
-    The location (``entries[3].source``) is kept, the file's content never is:
-    a ``TermbaseError`` carries none.
-    """
+    """What a refused or unreadable termbase file means for the person."""
     if isinstance(error, tb.TermbaseError):
         text = _REFUSALS.get(error.code, strings.TERMBASE_ERROR_INVALID_CONTENT)
         if error.detail and error.code == "termbase_invalid_content":
@@ -91,8 +95,32 @@ def refusal_text(error: BaseException) -> str:
 
 
 def _os_reason(error: OSError) -> str:
-    # The reason without the path: the message is shown on screen and may be photographed.
+    # Reason without the path: the message is shown on screen and may be photographed.
     return error.strerror or type(error).__name__
+
+
+def _collision_note(source: str, direction: str, official_terms: clqa.OfficialTermIndex | None) -> str:
+    collision = clqa.find_official_term_collision(source, direction, official_terms)
+    if collision is None:
+        return ""
+    official_target = clqa.official_target_for_direction(collision, direction)
+    if official_target:
+        return strings.TERMBASE_OFFICIAL_COLLISION_NOTE_WITH_TARGET.format(official=official_target)
+    return strings.TERMBASE_OFFICIAL_COLLISION_NOTE
+
+
+def _row_layout(*items: QWidget | tuple[QWidget, int] | None, spacing: int = 8) -> QHBoxLayout:
+    row = QHBoxLayout()
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(spacing)
+    for item in items:
+        if item is None:
+            row.addStretch(1)
+        elif isinstance(item, tuple):
+            row.addWidget(item[0], item[1])
+        else:
+            row.addWidget(item)
+    return row
 
 
 class MyTermsPanel(QFrame):
@@ -115,19 +143,11 @@ class MyTermsPanel(QFrame):
         self._last_inputs = None
         self._official_terms = official_terms
 
-        self.title_label = QLabel(strings.TERMBASE_TITLE, self)
-        self.title_label.setObjectName("sectionTitle")
-        # Wraps in the narrowest inspector instead of widening it.
-        self.title_label.setWordWrap(True)
-        self.count_label = QLabel(self)
-        self.count_label.setObjectName("secondaryText")
-        self.count_label.setWordWrap(True)
-        self.manage_button = QPushButton(strings.TERMBASE_MANAGE, self)
-        self.manage_button.setObjectName("commandButton")
+        self.title_label = QLabel(strings.TERMBASE_TITLE, self, objectName="sectionTitle", wordWrap=True)
+        self.manage_button = QPushButton(strings.TERMBASE_MANAGE, self, objectName="commandButton")
         self.manage_button.setToolTip(strings.TERMBASE_DIALOG_TITLE)
         self.manage_button.clicked.connect(self.manage_requested.emit)
-        self.toggle_button = QPushButton(self)
-        self.toggle_button.setObjectName("commandButton")
+        self.toggle_button = QPushButton(self, objectName="commandButton")
         self.toggle_button.setCheckable(True)
         self.toggle_button.setChecked(True)
         self.toggle_button.setFixedWidth(34)
@@ -135,52 +155,36 @@ class MyTermsPanel(QFrame):
         self.toggle_button.setAccessibleName(strings.TERMBASE_TITLE)
         self.toggle_button.setIconSize(QSize(16, 16))
         self.toggle_button.toggled.connect(self.set_expanded)
-        header = QHBoxLayout()
-        header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(8)
-        header.addWidget(self.toggle_button)
-        header.addWidget(self.title_label, 1)
-        header.addWidget(self.manage_button)
 
-        self.reference_label = QLabel(strings.TERMBASE_HIT_BADGE, self)
-        self.reference_label.setObjectName("secondaryText")
-        self.reference_label.setWordWrap(True)
-        self.basis_label = QLabel(self)
-        self.basis_label.setObjectName("secondaryText")
-        self.basis_label.setWordWrap(True)
-        self.notice_label = QLabel(self)
-        self.notice_label.setObjectName("secondaryText")
-        self.notice_label.setWordWrap(True)
-        # A long word wraps inside the inspector; it never widens it.
+        self.count_label = QLabel(self, objectName="secondaryText", wordWrap=True)
+        self.reference_label = QLabel(strings.TERMBASE_HIT_BADGE, self, objectName="secondaryText", wordWrap=True)
+        self.basis_label = QLabel(self, objectName="secondaryText", wordWrap=True)
+        self.notice_label = QLabel(self, objectName="secondaryText", wordWrap=True)
         for label in (self.count_label, self.reference_label, self.basis_label, self.notice_label):
             label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
-        self._hits_host = QWidget(self)
-        self._hits_host.setObjectName("inspectorBody")
+        self._hits_host = QWidget(self, objectName="inspectorBody")
         self._hits_layout = QVBoxLayout(self._hits_host)
         self._hits_layout.setContentsMargins(0, 0, 0, 0)
         self._hits_layout.setSpacing(6)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 8, 0, 8)
-        layout.setSpacing(6)
-        layout.addLayout(header)
-        layout.addWidget(self.count_label)
-        self._body = QWidget(self)
-        self._body.setObjectName("inspectorBody")
+        self._body = QWidget(self, objectName="inspectorBody")
         body = QVBoxLayout(self._body)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(6)
-        body.addWidget(self.reference_label)
-        body.addWidget(self.basis_label)
-        body.addWidget(self._hits_host)
-        body.addWidget(self.notice_label)
+        for w in (self.reference_label, self.basis_label, self._hits_host, self.notice_label):
+            body.addWidget(w)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 8, 0, 8)
+        layout.setSpacing(6)
+        layout.addLayout(_row_layout(self.toggle_button, (self.title_label, 1), self.manage_button))
+        layout.addWidget(self.count_label)
         layout.addWidget(self._body)
         self.set_expanded(True)
         self.refresh()
 
     def set_expanded(self, expanded: bool) -> None:
-        """The hits and their notes shown, or only the title line and the counts."""
         self._body.setVisible(expanded)
         self.toggle_button.setIcon(icon("chevron-down" if expanded else "chevron-right"))
         self.toggle_button.setToolTip(strings.TERMBASE_COLLAPSE if expanded else strings.TERMBASE_EXPAND)
@@ -190,14 +194,11 @@ class MyTermsPanel(QFrame):
     def is_expanded(self) -> bool:
         return self.toggle_button.isChecked()
 
-    # -- what the panel shows ----------------------------------------------------
-
     @property
     def matches(self) -> tb.TermbaseMatches:
         return self._matches
 
     def hit_texts(self) -> list[str]:
-        """The visible text of every listed hit, in order (for tests and accessibility)."""
         out = []
         for index in range(self._hits_layout.count()):
             widget = self._hits_layout.itemAt(index).widget()
@@ -206,33 +207,27 @@ class MyTermsPanel(QFrame):
         return out
 
     def clear_context(self) -> None:
-        """Release the previous manuscript even when the reference tab stays hidden."""
         self._text = ""
         self._last_inputs = self._official_terms = None
         self._matches = tb.TermbaseMatches((), False)
         self._clear_hits()
 
     def set_context(self, text: str, direction: str) -> None:
-        """The source text and translation direction the hits are read from."""
         self.set_context_and_official_terms(text, direction, self._official_terms)
 
     def set_context_and_official_terms(
-        self,
-        text: str,
-        direction: str,
-        official_terms: clqa.OfficialTermIndex | None,
+        self, text: str, direction: str, official_terms: clqa.OfficialTermIndex | None,
     ) -> None:
-        """Update context and official collision state together with a single panel rebuild."""
         self._text = text
         self._direction = direction if direction in tb.TERMBASE_DIRECTION_VALUES else "en"
         self._official_terms = official_terms
         self.refresh()
 
     def refresh(self) -> None:
-        entries = self._store.entries
-        inputs = self._text, self._direction, self._official_terms, entries, self._store.error
+        inputs = self._text, self._direction, self._official_terms, self._store.version, self._store.error
         if inputs == self._last_inputs:
             return
+        entries = self._store.raw_entries
         self._matches = tb.match_termbase(entries, self._text, self._direction)
         self._last_inputs = inputs
         self.count_label.setText(
@@ -253,8 +248,7 @@ class MyTermsPanel(QFrame):
             self.notice_label.setText("")
             for match in self._matches.matches[:MAX_LISTED_HITS]:
                 self._hits_layout.addWidget(self._hit_card(match))
-            rest = len(self._matches.matches) - MAX_LISTED_HITS
-            if rest > 0:
+            if (rest := len(self._matches.matches) - MAX_LISTED_HITS) > 0:
                 self.notice_label.setText(strings.TERMBASE_HITS_MORE.format(n=rest))
         if self._matches.truncated:
             more = self.notice_label.text()
@@ -263,52 +257,76 @@ class MyTermsPanel(QFrame):
 
     def _clear_hits(self) -> None:
         while self._hits_layout.count():
-            item = self._hits_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
+            if (widget := self._hits_layout.takeAt(0).widget()) is not None:
                 widget.setParent(None)
                 widget.deleteLater()
 
     def _hit_card(self, match: tb.TermbaseMatch) -> QFrame:
         entry = match.entry
-        card = QFrame(self._hits_host)
-        card.setObjectName("termbaseHit")
+        card = QFrame(self._hits_host, objectName="termbaseHit")
         card.setToolTip(strings.TERMBASE_HIT_BADGE)
         lines = QVBoxLayout(card)
         lines.setContentsMargins(10, 6, 10, 6)
         lines.setSpacing(2)
-        main = QLabel(f"{entry['source']} → {entry['target']}", card)
-        main.setTextFormat(Qt.TextFormat.PlainText)
-        main.setWordWrap(True)
-        detail = QLabel(
-            f"{kind_label(entry['kind'])} · " + strings.TERMBASE_HIT_OCCURRENCES.format(n=match.count), card
-        )
-        detail.setObjectName("secondaryText")
-        detail.setWordWrap(True)
-        lines.addWidget(main)
-        lines.addWidget(detail)
-        collision = clqa.find_official_term_collision(entry["source"], entry["direction"], self._official_terms)
-        if collision is not None:
-            official_target = clqa.official_target_for_direction(collision, entry["direction"])
-            collision_text = (
-                strings.TERMBASE_OFFICIAL_COLLISION_NOTE_WITH_TARGET.format(official=official_target)
-                if official_target
-                else strings.TERMBASE_OFFICIAL_COLLISION_NOTE
-            )
-            collision_label = QLabel(collision_text, card)
-            collision_label.setObjectName("noticeText")
-            collision_label.setTextFormat(Qt.TextFormat.PlainText)
-            collision_label.setWordWrap(True)
-            lines.addWidget(collision_label)
+        specs = [
+            (f"{entry['source']} → {entry['target']}", "", True),
+            (f"{kind_label(entry['kind'])} · " + strings.TERMBASE_HIT_OCCURRENCES.format(n=match.count), "secondaryText", False),
+        ]
+        if collision_text := _collision_note(entry["source"], entry["direction"], self._official_terms):
+            specs.append((collision_text, "noticeText", True))
         if entry["note"]:
-            note = QLabel(entry["note"], card)
-            note.setObjectName("secondaryText")
-            note.setTextFormat(Qt.TextFormat.PlainText)
-            note.setWordWrap(True)
-            lines.addWidget(note)
-        for label in card.findChildren(QLabel):
-            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            specs.append((entry["note"], "secondaryText", True))
+        for text, name, plain in specs:
+            lbl = QLabel(text, card, wordWrap=True)
+            if name:
+                lbl.setObjectName(name)
+            if plain:
+                lbl.setTextFormat(Qt.TextFormat.PlainText)
+            lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            lines.addWidget(lbl)
         return card
+
+
+class _TermbaseTableModel(QAbstractTableModel):
+    """Lightweight viewport-rendered model over local termbase entries."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._entries: list[tb.TermbaseEntry] = []
+        self._collisions: dict[str, str] = {}
+
+    def rowCount(self, parent: QModelIndex | None = None) -> int:
+        return 0 if parent is not None and parent.isValid() else len(self._entries)
+
+    def columnCount(self, parent: QModelIndex | None = None) -> int:
+        return 0 if parent is not None and parent.isValid() else len(_TABLE_HEADERS)
+
+    def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole):
+        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal and 0 <= section < len(_TABLE_HEADERS):
+            return _TABLE_HEADERS[section]
+        return None
+
+    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
+        if not index.isValid() or not (0 <= index.row() < len(self._entries) and 0 <= index.column() < len(_TABLE_HEADERS)):
+            return None
+        entry = self._entries[index.row()]
+        if role == Qt.ItemDataRole.UserRole:
+            return entry["id"]
+        if role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+            return None
+        text = _CELL_TEXT[index.column()](entry)
+        if role == Qt.ItemDataRole.ToolTipRole and (collision := self._collisions.get(entry["id"])):
+            return f"{text}\n{collision}"
+        return text
+
+    def entry_at(self, row: int) -> tb.TermbaseEntry | None:
+        return self._entries[row] if 0 <= row < len(self._entries) else None
+
+    def reset_rows(self, entries: list[tb.TermbaseEntry], collisions: dict[str, str]) -> None:
+        self.beginResetModel()
+        self._entries = entries
+        self._collisions = collisions
+        self.endResetModel()
 
 
 class TermbaseDialog(QDialog):
@@ -335,20 +353,34 @@ class TermbaseDialog(QDialog):
         self.setWindowTitle(strings.TERMBASE_DIALOG_TITLE)
         self.resize(QSize(720, 640))
 
-        title = QLabel(strings.TERMBASE_DIALOG_TITLE, self)
-        title.setObjectName("pageTitle")
+        def button(text: str, slot, style: str = "secondaryButton", *, compact: bool = False) -> QPushButton:
+            btn = QPushButton(text, self, objectName=style)
+            if compact:
+                btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+            btn.clicked.connect(slot)
+            return btn
+
+        def labelled(text: str, field: QWidget) -> QWidget:
+            host = QWidget(self)
+            col = QVBoxLayout(host)
+            col.setContentsMargins(0, 0, 0, 0)
+            col.setSpacing(2)
+            lbl = QLabel(text, host)
+            lbl.setBuddy(field)
+            col.addWidget(lbl)
+            col.addWidget(field)
+            return host
+
+        title = QLabel(strings.TERMBASE_DIALOG_TITLE, self, objectName="pageTitle")
         self.reference_label = QLabel(
-            f"{strings.TERMBASE_HIT_BADGE}\n{strings.TERMBASE_REFERENCE_NOTE}\n{strings.TERMBASE_FILE_NOTE}", self
+            f"{strings.TERMBASE_HIT_BADGE}\n{strings.TERMBASE_REFERENCE_NOTE}\n{strings.TERMBASE_FILE_NOTE}",
+            self, objectName="secondaryText", wordWrap=True,
         )
-        self.reference_label.setObjectName("secondaryText")
-        self.reference_label.setWordWrap(True)
         self.banner = Banner(self)
 
-        self.table = QTableWidget(0, 5, self)
-        self.table.setHorizontalHeaderLabels([
-            strings.TERMBASE_FIELD_SOURCE, strings.TERMBASE_FIELD_TARGET, strings.TERMBASE_FIELD_DIRECTION,
-            strings.TERMBASE_FIELD_KIND, strings.TERMBASE_FIELD_NOTE_SHORT,
-        ])
+        self.table = QTableView(self)
+        self._model = _TermbaseTableModel(self.table)
+        self.table.setModel(self._model)
         self.table.setAccessibleName(strings.TERMBASE_LIST_TITLE)
         self.table.verticalHeader().hide()
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -359,135 +391,57 @@ class TermbaseDialog(QDialog):
         self.table.setMinimumHeight(150)
         header = self.table.horizontalHeader()
         header.setStretchLastSection(True)
-        for column in (0, 1):
+        metrics = self.table.fontMetrics()
+        widths = (
+            (0, 150),
+            (1, 150),
+            (2, max(metrics.horizontalAdvance(t) for t in (strings.TERMBASE_FIELD_DIRECTION, *_DIRECTION_LABELS.values())) + 28),
+            (3, max(metrics.horizontalAdvance(t) for t in (strings.TERMBASE_FIELD_KIND, *_KIND_LABELS.values())) + 28),
+        )
+        for column, width in widths:
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
-            self.table.setColumnWidth(column, 150)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.itemSelectionChanged.connect(self._update_row_actions)
-        self.table.itemDoubleClicked.connect(lambda _item: self._edit_selected())
-        self.empty_label = QLabel(strings.TERMBASE_LIST_EMPTY, self)
-        self.empty_label.setObjectName("secondaryText")
-        self.empty_label.setWordWrap(True)
-        self.count_label = QLabel(self)
-        self.count_label.setObjectName("secondaryText")
+            self.table.setColumnWidth(column, width)
+        self.table.selectionModel().selectionChanged.connect(self._update_row_actions)
+        self.table.doubleClicked.connect(lambda _index: self._edit_selected())
 
-        self.edit_button = QPushButton(strings.TERMBASE_EDIT, self)
-        self.edit_button.setObjectName("secondaryButton")
-        self.edit_button.clicked.connect(self._edit_selected)
-        self.remove_button = QPushButton(strings.TERMBASE_REMOVE, self)
-        self.remove_button.setObjectName("secondaryButton")
-        self.remove_button.clicked.connect(self._remove_selected)
-        row_actions = QHBoxLayout()
-        row_actions.setContentsMargins(0, 0, 0, 0)
-        row_actions.setSpacing(8)
-        row_actions.addWidget(self.count_label, 1)
-        row_actions.addWidget(self.edit_button)
-        row_actions.addWidget(self.remove_button)
+        self.empty_label = QLabel(strings.TERMBASE_LIST_EMPTY, self, objectName="secondaryText", wordWrap=True)
+        self.count_label = QLabel(self, objectName="secondaryText")
+        self.edit_button = button(strings.TERMBASE_EDIT, self._edit_selected)
+        self.remove_button = button(strings.TERMBASE_REMOVE, self._remove_selected)
 
-        self.form_title = QLabel(strings.TERMBASE_ADD_TITLE, self)
-        self.form_title.setObjectName("sectionTitle")
-        self.source_edit = QLineEdit(self)
-        self.target_edit = QLineEdit(self)
-        self.note_edit = QLineEdit(self)
+        self.form_title = QLabel(strings.TERMBASE_ADD_TITLE, self, objectName="sectionTitle")
+        self.source_edit, self.target_edit, self.note_edit = QLineEdit(self), QLineEdit(self), QLineEdit(self)
         self.direction_combo = ChevronComboBox(self)
         self.direction_combo.addItem(strings.TERMBASE_DIRECTION_OPTION_EN, "en")
         self.direction_combo.addItem(strings.TERMBASE_DIRECTION_OPTION_ZH, "zh")
         self.kind_combo = ChevronComboBox(self)
         for kind in tb.TERMBASE_KIND_VALUES:
             self.kind_combo.addItem(kind_label(kind), kind)
-        # No setMaxLength at the storage limits: silently dropping pasted
-        # characters would hide why a value is refused. `_read_form` validates
-        # the real bounds and `prefill` shows an over-limit draft in full with
-        # an explanatory message instead of truncating it.
 
-        self.list_collision_hint = QLabel(self)
-        self.list_collision_hint.setObjectName("noticeText")
-        self.list_collision_hint.setTextFormat(Qt.TextFormat.PlainText)
-        self.list_collision_hint.setWordWrap(True)
+        self.list_collision_hint = QLabel(self, objectName="noticeText", textFormat=Qt.TextFormat.PlainText, wordWrap=True)
+        self.form_collision_hint = QLabel(self, objectName="noticeText", textFormat=Qt.TextFormat.PlainText, wordWrap=True)
         self.list_collision_hint.hide()
-        self.form_collision_hint = QLabel(self)
-        self.form_collision_hint.setObjectName("noticeText")
-        self.form_collision_hint.setTextFormat(Qt.TextFormat.PlainText)
-        self.form_collision_hint.setWordWrap(True)
         self.form_collision_hint.hide()
         self.form_error = FieldError(self)
         self._lookup = QTimer(self, singleShot=True, interval=250)
         self._lookup.timeout.connect(self._check_current_term)
         self.source_edit.textChanged.connect(self._update_form_collision_hint)
         self.direction_combo.currentIndexChanged.connect(self._update_form_collision_hint)
-
-        def labelled(text: str, field: QWidget) -> QWidget:
-            host = QWidget(self)
-            column = QVBoxLayout(host)
-            column.setContentsMargins(0, 0, 0, 0)
-            column.setSpacing(2)
-            label = QLabel(text, host)
-            label.setBuddy(field)
-            column.addWidget(label)
-            column.addWidget(field)
-            return host
-
-        fields = QHBoxLayout()
-        fields.setContentsMargins(0, 0, 0, 0)
-        fields.setSpacing(8)
-        fields.addWidget(labelled(strings.TERMBASE_FIELD_SOURCE, self.source_edit), 1)
-        fields.addWidget(labelled(strings.TERMBASE_FIELD_TARGET, self.target_edit), 1)
-        options = QHBoxLayout()
-        options.setContentsMargins(0, 0, 0, 0)
-        options.setSpacing(8)
-        options.addWidget(labelled(strings.TERMBASE_FIELD_DIRECTION, self.direction_combo), 3)
-        options.addWidget(labelled(strings.TERMBASE_FIELD_KIND, self.kind_combo), 2)
-        options.addWidget(labelled(strings.TERMBASE_FIELD_NOTE, self.note_edit), 3)
-
-        self.submit_button = QPushButton(strings.TERMBASE_ADD, self)
-        self.submit_button.setObjectName("primaryButton")
-        self.submit_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-        self.submit_button.clicked.connect(self._submit)
-        self.submit_and_preview_button = QPushButton(strings.TERMBASE_SAVE_AND_PREVIEW, self)
-        self.submit_and_preview_button.setObjectName("secondaryButton")
-        self.submit_and_preview_button.setToolTip(strings.TERMBASE_SAVE_AND_PREVIEW_TOOLTIP)
-        self.submit_and_preview_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-        self.submit_and_preview_button.clicked.connect(self._submit_and_preview)
-        self.submit_and_preview_button.setVisible(self._on_save_and_preview is not None)
-        self.cancel_edit_button = QPushButton(strings.TERMBASE_CANCEL_EDIT, self)
-        self.cancel_edit_button.setObjectName("secondaryButton")
-        self.cancel_edit_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-        self.cancel_edit_button.clicked.connect(self._cancel_edit)
         for field in (self.source_edit, self.target_edit, self.note_edit):
             field.returnPressed.connect(self._submit)
-        form_actions = QHBoxLayout()
-        form_actions.setContentsMargins(0, 0, 0, 0)
-        form_actions.setSpacing(8)
-        form_actions.addWidget(self.cancel_edit_button)
-        form_actions.addStretch(1)
-        form_actions.addWidget(self.submit_and_preview_button)
-        form_actions.addWidget(self.submit_button)
 
-        self.import_button = QPushButton(strings.TERMBASE_IMPORT, self)
-        self.import_button.setObjectName("secondaryButton")
+        self.submit_button = button(strings.TERMBASE_ADD, self._submit, "primaryButton", compact=True)
+        self.submit_and_preview_button = button(strings.TERMBASE_SAVE_AND_PREVIEW, self._submit_and_preview, compact=True)
+        self.submit_and_preview_button.setToolTip(strings.TERMBASE_SAVE_AND_PREVIEW_TOOLTIP)
+        self.submit_and_preview_button.setVisible(self._on_save_and_preview is not None)
+        self.cancel_edit_button = button(strings.TERMBASE_CANCEL_EDIT, self._cancel_edit, compact=True)
+
+        self.import_button = button(strings.TERMBASE_IMPORT, self.import_file)
         self.import_button.setAccessibleName(strings.TERMBASE_IMPORT)
-        self.import_button.clicked.connect(self.import_file)
-        self.export_button = QPushButton(strings.TERMBASE_EXPORT, self)
-        self.export_button.setObjectName("secondaryButton")
-        self.export_button.clicked.connect(self.export_file)
-        self.reset_button = QPushButton(strings.TERMBASE_RESET, self)
-        self.reset_button.setObjectName("secondaryButton")
-        self.reset_button.clicked.connect(self._reset)
-        self.notice_label = QLabel(self)
-        self.notice_label.setObjectName("secondaryText")
-        self.notice_label.setWordWrap(True)
-        self.close_button = QPushButton(strings.TERMBASE_CLOSE, self)
-        self.close_button.setObjectName("primaryButton")
-        self.close_button.clicked.connect(self.accept)
-        footer = QHBoxLayout()
-        footer.setContentsMargins(0, 0, 0, 0)
-        footer.setSpacing(8)
-        footer.addWidget(self.import_button)
-        footer.addWidget(self.export_button)
-        footer.addWidget(self.reset_button)
-        footer.addStretch(1)
-        footer.addWidget(self.close_button)
+        self.export_button = button(strings.TERMBASE_EXPORT, self.export_file)
+        self.reset_button = button(strings.TERMBASE_RESET, self._reset)
+        self.notice_label = QLabel(self, objectName="secondaryText", wordWrap=True)
+        self.close_button = button(strings.TERMBASE_CLOSE, self.accept, "primaryButton")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 12)
@@ -497,26 +451,30 @@ class TermbaseDialog(QDialog):
         layout.addWidget(self.banner)
         layout.addWidget(self.table, 1)
         layout.addWidget(self.empty_label)
-        layout.addLayout(row_actions)
+        layout.addLayout(_row_layout((self.count_label, 1), self.edit_button, self.remove_button))
         layout.addWidget(self.list_collision_hint)
         layout.addWidget(self.form_title)
-        layout.addLayout(fields)
-        layout.addLayout(options)
+        layout.addLayout(_row_layout(
+            (labelled(strings.TERMBASE_FIELD_SOURCE, self.source_edit), 1),
+            (labelled(strings.TERMBASE_FIELD_TARGET, self.target_edit), 1),
+        ))
+        layout.addLayout(_row_layout(
+            (labelled(strings.TERMBASE_FIELD_DIRECTION, self.direction_combo), 3),
+            (labelled(strings.TERMBASE_FIELD_KIND, self.kind_combo), 2),
+            (labelled(strings.TERMBASE_FIELD_NOTE, self.note_edit), 3),
+        ))
         layout.addWidget(self.form_collision_hint)
         layout.addWidget(self.form_error)
-        layout.addLayout(form_actions)
+        layout.addLayout(_row_layout(self.cancel_edit_button, None, self.submit_and_preview_button, self.submit_button))
         layout.addWidget(self.notice_label)
-        layout.addLayout(footer)
+        layout.addLayout(_row_layout(self.import_button, self.export_button, self.reset_button, None, self.close_button))
 
         self._reload_rows()
         self._show_file_state()
         self._set_mode(None)
-        # Return in a field submits the form (returnPressed) and nothing else.
-        # Every push button in a QDialog starts out auto-default, so Return
-        # would go on to press whichever one Qt had made the default.
-        for button in self.findChildren(QPushButton):
-            button.setAutoDefault(False)
-            button.setDefault(False)
+        for btn in self.findChildren(QPushButton):
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
 
     # -- state ------------------------------------------------------------------
 
@@ -524,23 +482,11 @@ class TermbaseDialog(QDialog):
     def store(self) -> tb.TermbaseStore:
         return self._store
 
-    def set_official_terms(
-        self,
-        official_terms: clqa.OfficialTermIndex | None,
-    ) -> None:
+    def set_official_terms(self, official_terms: clqa.OfficialTermIndex | None) -> None:
         if self._official_terms != official_terms:
             self._official_terms = official_terms
             self._reload_rows(select_id=self._selected_id())
         self._update_form_collision_hint()
-
-    def _collision_message(self, source: str, direction: str) -> str:
-        collision = clqa.find_official_term_collision(source, direction, self._official_terms)
-        if collision is None:
-            return ""
-        official_target = clqa.official_target_for_direction(collision, direction)
-        if official_target:
-            return strings.TERMBASE_OFFICIAL_COLLISION_NOTE_WITH_TARGET.format(official=official_target)
-        return strings.TERMBASE_OFFICIAL_COLLISION_NOTE
 
     def _check_current_term(self) -> None:
         if self.isVisible() and self._official_query_requester is not None:
@@ -550,7 +496,7 @@ class TermbaseDialog(QDialog):
         self._lookup.stop()
         source = self.source_edit.text().strip()
         direction = self.direction_combo.currentData()
-        msg = self._collision_message(source, direction) if source else ""
+        msg = _collision_note(source, direction, self._official_terms) if source else ""
         self.form_collision_hint.setText(msg)
         self.form_collision_hint.setVisible(bool(msg))
         if source and not msg and self._official_query_requester and direction in tb.TERMBASE_DIRECTION_VALUES:
@@ -562,9 +508,7 @@ class TermbaseDialog(QDialog):
             self.list_collision_hint.setText(self._colliding_entries[selected_id])
             self.list_collision_hint.show()
         elif self._colliding_entries:
-            self.list_collision_hint.setText(
-                strings.TERMBASE_OFFICIAL_COLLISION_TABLE_COUNT.format(n=len(self._colliding_entries))
-            )
+            self.list_collision_hint.setText(strings.TERMBASE_OFFICIAL_COLLISION_TABLE_COUNT.format(n=len(self._colliding_entries)))
             self.list_collision_hint.show()
         else:
             self.list_collision_hint.clear()
@@ -575,9 +519,9 @@ class TermbaseDialog(QDialog):
         if usable:
             self.banner.clear()
         else:
-            reason = refusal_text(self._store.error)
             self.banner.show_message(
-                strings.TERMBASE_FILE_UNREADABLE.format(reason=reason), SEVERITY_DANGER, closable=False
+                strings.TERMBASE_FILE_UNREADABLE.format(reason=refusal_text(self._store.error)),
+                SEVERITY_DANGER, closable=False,
             )
         for widget in (self.source_edit, self.target_edit, self.note_edit, self.direction_combo,
                        self.kind_combo, self.submit_button, self.submit_and_preview_button, self.cancel_edit_button):
@@ -587,36 +531,30 @@ class TermbaseDialog(QDialog):
         self._update_row_actions()
 
     def _reload_rows(self, select_id: str | None = None) -> None:
-        entries = self._store.entries
-        self.table.setRowCount(len(entries))
+        entries = list(self._store.raw_entries)
         selected_row = -1
-        self._colliding_entries = {}
+        collisions: dict[str, str] = {}
+        check_official = bool(self._official_terms and self._official_terms.terms)
         for row, entry in enumerate(entries):
-            collision_msg = self._collision_message(entry["source"], entry["direction"])
-            if collision_msg:
-                self._colliding_entries[entry["id"]] = collision_msg
-            cells = (entry["source"], entry["target"], direction_label(entry["direction"]),
-                     kind_label(entry["kind"]), entry["note"])
-            for column, text in enumerate(cells):
-                item = QTableWidgetItem(text)
-                item.setToolTip(f"{text}\n{collision_msg}" if collision_msg else text)
-                if column == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, entry["id"])
-                self.table.setItem(row, column, item)
-            if entry["id"] == select_id:
+            if check_official and (msg := _collision_note(entry["source"], entry["direction"], self._official_terms)):
+                collisions[entry["id"]] = msg
+            if select_id is not None and entry["id"] == select_id:
                 selected_row = row
+        self._colliding_entries = collisions
+        self._model.reset_rows(entries, collisions)
         self.empty_label.setVisible(not entries)
         self.count_label.setText(strings.TERMBASE_ENTRY_COUNT.format(n=len(entries)))
         if selected_row >= 0:
             self.table.selectRow(selected_row)
         self._update_row_actions()
 
-    def _selected_id(self) -> str | None:
+    def _selected_entry(self) -> tb.TermbaseEntry | None:
         rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
-        if not rows:
-            return None
-        item = self.table.item(rows[0].row(), 0)
-        return None if item is None else item.data(Qt.ItemDataRole.UserRole)
+        return self._model.entry_at(rows[0].row()) if rows else None
+
+    def _selected_id(self) -> str | None:
+        entry = self._selected_entry()
+        return None if entry is None else entry["id"]
 
     def _update_row_actions(self) -> None:
         has_selection = self._selected_id() is not None and self._store.usable
@@ -636,15 +574,16 @@ class TermbaseDialog(QDialog):
 
     # -- the form -----------------------------------------------------------------
 
-    def _read_form(self) -> dict | None:
-        """The entry the form describes, or None after showing why not."""
-        fields = (
-            (self.source_edit, strings.TERMBASE_FIELD_SOURCE, tb.SOURCE_SCALARS),
-            (self.target_edit, strings.TERMBASE_FIELD_TARGET, tb.TARGET_SCALARS),
-            (self.note_edit, strings.TERMBASE_FIELD_NOTE_SHORT, tb.NOTE_SCALARS),
+    def _form_fields(self) -> tuple[tuple[QLineEdit, str, str, tuple[int, int]], ...]:
+        return (
+            (self.source_edit, "source", strings.TERMBASE_FIELD_SOURCE, tb.SOURCE_SCALARS),
+            (self.target_edit, "target", strings.TERMBASE_FIELD_TARGET, tb.TARGET_SCALARS),
+            (self.note_edit, "note", strings.TERMBASE_FIELD_NOTE_SHORT, tb.NOTE_SCALARS),
         )
+
+    def _read_form(self) -> dict | None:
         values: dict[str, str] = {}
-        for edit, name, (low, high) in fields:
+        for edit, key, name, (low, high) in self._form_fields():
             text = edit.text().strip()
             if low > 0 and not text:
                 self.form_error.show_error(strings.TERMBASE_FIELD_REQUIRED.format(field=name))
@@ -655,19 +594,13 @@ class TermbaseDialog(QDialog):
                 edit.setFocus()
                 edit.selectAll()
                 return None
-            if "\u0000" in text or any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+            if "\u0000" in text or tb._has_lone_surrogate(text):
                 self.form_error.show_error(strings.TERMBASE_FIELD_INVALID.format(field=name))
                 edit.setFocus()
                 return None
-            values[name] = text
+            values[key] = text
         self.form_error.clear()
-        return {
-            "source": values[strings.TERMBASE_FIELD_SOURCE],
-            "target": values[strings.TERMBASE_FIELD_TARGET],
-            "note": values[strings.TERMBASE_FIELD_NOTE_SHORT],
-            "direction": self.direction_combo.currentData(),
-            "kind": self.kind_combo.currentData(),
-        }
+        return {**values, "direction": self.direction_combo.currentData(), "kind": self.kind_combo.currentData()}
 
     def _clear_form(self) -> None:
         for edit in (self.source_edit, self.target_edit, self.note_edit):
@@ -676,13 +609,7 @@ class TermbaseDialog(QDialog):
         self._update_form_collision_hint()
 
     def _has_unsaved_draft(self) -> bool:
-        """Whether the form already holds a draft prefill must not replace."""
-        if self._editing is not None:
-            return True
-        return any(
-            edit.text()
-            for edit in (self.source_edit, self.target_edit, self.note_edit)
-        )
+        return self._editing is not None or any(e.text() for e in (self.source_edit, self.target_edit, self.note_edit))
 
     def prefill(
         self,
@@ -693,74 +620,42 @@ class TermbaseDialog(QDialog):
         kind: str | None = "preferred_term",
         note: str = "",
     ) -> None:
-        """Pre-fill the add-entry form so the person can review and save it.
-
-        Values are kept in full - never silently truncated - and a value over
-        the termbase limit is shown verbatim with an explanatory error, so the
-        person can shorten it before saving. Nothing is written until submit.
-        Existing unsaved form text or an entry being edited is never silently
-        overwritten: prefill keeps that draft and says so instead.
-        """
+        """Pre-fill the add-entry form without truncating over-limit drafts or replacing unsaved edits."""
         if self._has_unsaved_draft():
-            self.banner.show_message(
-                strings.TERMBASE_PREFILL_KEPT_DRAFT, SEVERITY_WARN
-            )
+            self.banner.show_message(strings.TERMBASE_PREFILL_KEPT_DRAFT, SEVERITY_WARN)
             return
         self._cancel_edit()
-        source_value = source.strip()
-        target_value = target.strip()
-        note_value = note.strip()
-        self.source_edit.setText(source_value)
-        self.target_edit.setText(target_value)
-        self.note_edit.setText(note_value)
-        if direction in tb.TERMBASE_DIRECTION_VALUES:
-            idx = self.direction_combo.findData(direction)
-            if idx >= 0:
-                self.direction_combo.setCurrentIndex(idx)
-        if kind in tb.TERMBASE_KIND_VALUES:
-            idx = self.kind_combo.findData(kind)
-            if idx >= 0:
-                self.kind_combo.setCurrentIndex(idx)
-        too_long: tuple[QLineEdit, str, str, int] | None = None
-        for edit, field_name, value, (_, maximum) in (
-            (self.source_edit, strings.TERMBASE_FIELD_SOURCE, source_value, tb.SOURCE_SCALARS),
-            (self.target_edit, strings.TERMBASE_FIELD_TARGET, target_value, tb.TARGET_SCALARS),
-            (self.note_edit, strings.TERMBASE_FIELD_NOTE_SHORT, note_value, tb.NOTE_SCALARS),
+        cleaned = {"source": source.strip(), "target": target.strip(), "note": note.strip()}
+        for edit, key, _, _ in self._form_fields():
+            edit.setText(cleaned[key])
+        for combo, val, allowed in (
+            (self.direction_combo, direction, tb.TERMBASE_DIRECTION_VALUES),
+            (self.kind_combo, kind, tb.TERMBASE_KIND_VALUES),
         ):
-            if len(value) > maximum:
-                too_long = (edit, field_name, value, maximum)
-                break
-        if too_long is not None:
-            edit, field_name, value, maximum = too_long
-            self.form_error.show_error(
-                strings.TERMBASE_PREFILL_TOO_LONG.format(
-                    field=field_name, current=len(value), max=maximum
+            if val in allowed and (idx := combo.findData(val)) >= 0:
+                combo.setCurrentIndex(idx)
+        for edit, key, field_name, (_, maximum) in self._form_fields():
+            if len(cleaned[key]) > maximum:
+                self.form_error.show_error(
+                    strings.TERMBASE_PREFILL_TOO_LONG.format(field=field_name, current=len(cleaned[key]), max=maximum)
                 )
-            )
-            edit.setFocus()
-            edit.selectAll()
-        elif self._store.usable:
-            if self.source_edit.text() and not self.target_edit.text():
-                self.target_edit.setFocus()
-            else:
-                self.source_edit.setFocus()
+                edit.setFocus()
+                edit.selectAll()
+                self._update_form_collision_hint()
+                return
+        if self._store.usable:
+            (self.target_edit if self.source_edit.text() and not self.target_edit.text() else self.source_edit).setFocus()
         self._update_form_collision_hint()
 
     def _save_form_entry(self) -> tb.TermbaseEntry | None:
-        if not self._store.usable:
-            return None
-        values = self._read_form()
-        if values is None:
+        if not self._store.usable or (values := self._read_form()) is None:
             return None
         editing = self._editing
         if editing is None and len(self._store) >= tb.MAX_TERMBASE_ENTRIES:
             self.form_error.show_error(strings.TERMBASE_LIST_FULL)
             return None
         try:
-            if editing is None:
-                entry = self._store.add(**values)
-            else:
-                entry = self._store.update(editing, **values)
+            entry = self._store.add(**values) if editing is None else self._store.update(editing, **values)
         except tb.TermbaseError as error:
             self.form_error.show_error(
                 strings.TERMBASE_LIST_TOO_LARGE if error.code == "termbase_too_large" else refusal_text(error)
@@ -780,22 +675,16 @@ class TermbaseDialog(QDialog):
         self._save_form_entry()
 
     def _submit_and_preview(self) -> None:
-        if self._on_save_and_preview is None:
-            return
-        entry = self._save_form_entry()
-        if entry is None:
-            return
-        self.accept()
-        self._on_save_and_preview(dict(entry))  # type: ignore[arg-type]
+        if self._on_save_and_preview is not None and (entry := self._save_form_entry()) is not None:
+            self.accept()
+            self._on_save_and_preview(dict(entry))  # type: ignore[arg-type]
 
     def _edit_selected(self) -> None:
-        entry_id = self._selected_id()
-        entry = next((e for e in self._store.entries if e["id"] == entry_id), None)
+        entry = self._selected_entry()
         if entry is None or not self._store.usable:
             return
-        self.source_edit.setText(entry["source"])
-        self.target_edit.setText(entry["target"])
-        self.note_edit.setText(entry["note"])
+        for edit, key, _, _ in self._form_fields():
+            edit.setText(entry[key])  # type: ignore[literal-required]
         self.direction_combo.setCurrentIndex(self.direction_combo.findData(entry["direction"]))
         self.kind_combo.setCurrentIndex(self.kind_combo.findData(entry["kind"]))
         self.form_error.clear()
@@ -808,8 +697,7 @@ class TermbaseDialog(QDialog):
         self._set_mode(None)
 
     def _remove_selected(self) -> None:
-        entry_id = self._selected_id()
-        entry = next((e for e in self._store.entries if e["id"] == entry_id), None)
+        entry = self._selected_entry()
         if entry is None or not self._store.usable:
             return
         if not self._ask(strings.TERMBASE_REMOVE_CONFIRM.format(source=entry["source"]),
@@ -829,7 +717,6 @@ class TermbaseDialog(QDialog):
     # -- files the person picks -----------------------------------------------------
 
     def _ask(self, text: str, confirm_label: str, keep_label: str) -> bool:
-        """A yes/no question whose default is to change nothing."""
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle(strings.TERMBASE_DIALOG_TITLE)
@@ -846,21 +733,16 @@ class TermbaseDialog(QDialog):
 
     def import_file(self, _checked: bool = False) -> bool:
         name, _ = QFileDialog.getOpenFileName(self, strings.TERMBASE_IMPORT_TITLE, "", strings.TERMBASE_FILE_FILTER)
-        if not name:
-            return False
-        return self.import_path(Path(name))
+        return self.import_path(Path(name)) if name else False
 
     def import_path(self, path: Path) -> bool:
-        """Replaces the termbase with the file's entries, after the person agrees."""
         try:
             incoming = tb.import_termbase_file(path)
         except tb.TermbaseError as error:
-            self.banner.show_message(
-                f"{strings.TERMBASE_IMPORT_FAILED} {refusal_text(error)}", SEVERITY_DANGER)
+            self.banner.show_message(f"{strings.TERMBASE_IMPORT_FAILED} {refusal_text(error)}", SEVERITY_DANGER)
             return False
         except OSError:
-            self.banner.show_message(
-                f"{strings.TERMBASE_IMPORT_FAILED} {strings.TERMBASE_IMPORT_UNREADABLE}", SEVERITY_DANGER)
+            self.banner.show_message(f"{strings.TERMBASE_IMPORT_FAILED} {strings.TERMBASE_IMPORT_UNREADABLE}", SEVERITY_DANGER)
             return False
         if len(self._store) or not self._store.usable:
             prompt = (strings.TERMBASE_REPLACE_PROMPT.format(n=len(self._store)) if self._store.usable
@@ -873,8 +755,7 @@ class TermbaseDialog(QDialog):
             self.banner.show_message(f"{strings.TERMBASE_IMPORT_FAILED} {refusal_text(error)}", SEVERITY_DANGER)
             return False
         except OSError as error:
-            self.banner.show_message(
-                strings.TERMBASE_SAVE_FAILED.format(reason=_os_reason(error)), SEVERITY_DANGER)
+            self.banner.show_message(strings.TERMBASE_SAVE_FAILED.format(reason=_os_reason(error)), SEVERITY_DANGER)
             return False
         self._cancel_edit()
         self._reload_rows()
@@ -885,10 +766,9 @@ class TermbaseDialog(QDialog):
 
     def export_file(self, _checked: bool = False) -> bool:
         name, _ = QFileDialog.getSaveFileName(
-            self, strings.TERMBASE_EXPORT_TITLE, strings.TERMBASE_EXPORT_DEFAULT_NAME, strings.TERMBASE_FILE_FILTER)
-        if not name:
-            return False
-        return self.export_path(Path(name))
+            self, strings.TERMBASE_EXPORT_TITLE, strings.TERMBASE_EXPORT_DEFAULT_NAME, strings.TERMBASE_FILE_FILTER,
+        )
+        return self.export_path(Path(name)) if name else False
 
     def export_path(self, path: Path) -> bool:
         try:

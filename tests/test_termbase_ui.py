@@ -46,8 +46,8 @@ def fill(
 
 
 def rows(dialog: TermbaseDialog) -> list[list[str]]:
-    table = dialog.table
-    return [[table.item(r, c).text() for c in range(table.columnCount())] for r in range(table.rowCount())]
+    model = dialog.table.model()
+    return [[str(model.index(r, c).data() or "") for c in range(model.columnCount())] for r in range(model.rowCount())]
 
 
 def answer(dialog: TermbaseDialog, *replies: bool) -> list[str]:
@@ -811,3 +811,43 @@ def test_termbase_dialog_save_and_preview_callback_and_wrong_document_guard(qapp
         assert view.target_edit.raw_text() == "Sub: Other."
     finally:
         view.close()
+
+
+def test_dialog_table_model_handles_2000_entries_with_tooltips_and_selection(qapp, store) -> None:
+    from PySide6.QtCore import QAbstractTableModel
+    from PySide6.QtWidgets import QTableView
+
+    from wuwaterm_client import consistency_lqa as clqa
+
+    store.replace(tb.validate_termbase({
+        "format": tb.TERMBASE_FORMAT,
+        "schema_version": 1,
+        "updated_at": STAMP,
+        "entries": [
+            {
+                "id": f"tb-{i + 1:04d}",
+                "source": "星声" if i == 0 else f"词条{i}",
+                "target": f"Rendering {i}",
+                "direction": "en",
+                "kind": "preferred_term",
+                "note": f"note-{i}",
+                "updated_at": STAMP,
+            }
+            for i in range(2000)
+        ],
+    }))
+    official = clqa.build_official_term_index([clqa.KnownOfficialTerm(zh="星声", en="Astrite")])
+    dialog = TermbaseDialog(store, official_terms=official)
+    try:
+        assert isinstance(dialog.table, QTableView)
+        model = dialog.table.model()
+        assert isinstance(model, QAbstractTableModel)
+        assert model.rowCount() == 2000 and model.columnCount() == 5
+        assert model.index(0, 0).data(Qt.ItemDataRole.UserRole) == "tb-0001"
+        assert "Astrite" in str(model.index(0, 0).data(Qt.ItemDataRole.ToolTipRole))
+        assert model.index(1999, 4).data(Qt.ItemDataRole.DisplayRole) == "note-1999"
+        dialog.table.selectRow(1999)
+        dialog.edit_button.click()
+        assert dialog.source_edit.text() == "词条1999"
+    finally:
+        dialog.close()

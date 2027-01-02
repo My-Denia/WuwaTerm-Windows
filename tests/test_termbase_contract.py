@@ -159,6 +159,11 @@ def test_where_a_file_breaks_several_rules_the_first_met_while_reading_wins() ->
     proto_first = b'{"__proto__":1,"format":"x","format":"y"}'
     assert _code(dup_first) == "termbase_duplicate_key"
     assert _code(proto_first) == "termbase_forbidden_key"
+    # Mixed parse-order errors across values, nested objects, and arrays.
+    assert _code(b'{"a":1,"a":NaN}') == "termbase_duplicate_key"
+    assert _code(b'{"a":1,"a":{"__proto__":0}}') == "termbase_duplicate_key"
+    assert _code(b'["\\ud800","\\u0000"]') == "termbase_surrogate"
+    assert _code(b'["\\u0000","\\ud800"]') == "termbase_nul"
     # Size comes before everything, a raw NUL before the reader.
     assert _code(b" " * (tb.MAX_TERMBASE_BYTES + 1)) == "termbase_too_large"
     assert _code(b'{"a":\x00 NaN}') == "termbase_nul"
@@ -252,6 +257,72 @@ def test_a_full_termbase_matches_a_long_text_without_a_noticeable_wait() -> None
     result = tb.match_termbase(entries, text, "zh")
     assert time.perf_counter() - start < 2.0
     assert result.matches == () and result.truncated
+
+
+def test_matching_preserves_duplicate_surfaces_tie_order_and_case_expansion_fallback(tmp_path) -> None:
+    entries = [
+        _entry("tb-001", "主C", "en", target="main DPS"),
+        _entry("tb-002", "主", "en", target="main"),
+        _entry("tb-003", "主c", "en", target="carry"),
+    ]
+    res = tb.match_termbase(entries, "主C", "en")
+    assert [m.entry["id"] for m in res.matches] == ["tb-001", "tb-002", "tb-003"]
+    assert res.matches[0].spans == (tb.TermbaseSpan(0, 2),)
+    assert res.matches[1].spans == (tb.TermbaseSpan(0, 1),)
+    assert res.matches[2].spans == (tb.TermbaseSpan(0, 2),)
+
+    # Unicode case expansion (U+0130 -> 2 scalars on .lower()) falls back cleanly.
+    turkish = [_entry("tb-tr", "\u0130stanbul", "zh"), _entry("tb-ok", "echo", "zh")]
+    expanded = tb.match_termbase(turkish, "\u0130stanbul Echo", "zh")
+    assert [m.entry["id"] for m in expanded.matches] == ["tb-tr", "tb-ok"]
+    assert expanded.matches[0].spans == (tb.TermbaseSpan(0, 8),)
+    assert expanded.matches[1].spans == (tb.TermbaseSpan(9, 13),)
+
+    store = tb.TermbaseStore(tmp_path / "ver.json", clock=_clock())
+    v0 = store.version
+    store.add(source="今汐", target="Jinhsi", direction="en", kind="preferred_term")
+    v1 = store.version
+    store.update("tb-001", source="今汐", target="Jinhsi", direction="en", kind="do_not_translate")
+    v2 = store.version
+    store.remove("tb-001")
+    v3 = store.version
+    assert v0 < v1 < v2 < v3
+
+
+def test_matching_matches_python_re_ignorecase_for_special_unicode_folds() -> None:
+    import re
+
+    pairs = (
+        ("i", "\u0131"),       # Latin i / Turkish dotless ı
+        ("i", "\u0130"),       # Latin i / Turkish dotted İ
+        ("\u03c3", "\u03c2"),  # Greek sigma σ / final sigma ς
+        ("k", "\u212a"),       # Latin k / Kelvin sign K
+        ("s", "\u017f"),       # Latin s / long s ſ
+    )
+    for left, right in pairs:
+        for surface, text in ((left, right), (right, left)):
+            expected = bool(re.search(re.escape(surface), text, re.IGNORECASE))
+            actual = bool(tb.match_termbase([_entry("tb-u", surface, "zh")], text, "zh").matches)
+            assert actual is expected, f"{surface!r} vs {text!r}"
+
+
+def test_matching_overlapping_patterns_bounds_peak_memory() -> None:
+    import tracemalloc
+
+    entries = [_entry(f"tb-{i:03d}", "山" * i, "en") for i in range(1, 121)]
+    text = "山" * 20_000
+    tracemalloc.start()
+    try:
+        res = tb.match_termbase(entries, text, "en")
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(res.matches) == 120
+    by_id = {m.entry["id"]: m for m in res.matches}
+    assert by_id["tb-001"].count == 20_000 and len(by_id["tb-001"].spans) == tb.MATCH_SPANS_PER_ENTRY
+    assert by_id["tb-120"].count == 20_000 // 120 and by_id["tb-120"].spans[0] == tb.TermbaseSpan(0, 120)
+    # Chunked scanning keeps peak memory bounded to a single chunk window (far below full-text materialization).
+    assert peak < 80 * 1024 * 1024
 
 
 # -- the file the desktop keeps -----------------------------------------------------

@@ -636,3 +636,51 @@ def test_delayed_consistency_scan_cannot_read_a_later_coalesced_edit():
     ctrl.edits.edit_text("target", "ABC", edit=(2, 2, 1))
     scan = clqa.scan_consistency_lqa(old)
     assert scan.truncated and not scan.issues
+
+
+def test_reviewed_snapshot_reuses_links_and_scan_reuses_result_across_non_text_revision(monkeypatch) -> None:
+    ctrl = _controller("秧秧：请看这里。\n\n秧秧：快跟我来。", "Yangyang: Look.\n\nYanyang: Follow.", "en")
+    rule1 = clqa.PersonalTermRule("a", "秧秧", "Yangyang", "en", "preferred_term")
+    rule2 = clqa.PersonalTermRule("b", "秧秧", "Yanyang", "en", "preferred_term")
+    scan1 = clqa.scan_consistency_lqa(ctrl.consistency_snapshot(), personal_terms=[rule1])
+    assert scan1.snapshot is not None and scan1.snapshot.review is not None
+
+    # Re-evaluating rules on an already-reviewed snapshot must not re-query review_links.
+    monkeypatch.setattr(Document, "query", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected review_links query")))
+    rules2 = clqa._prepare_rules("en", [rule2], None)
+    reviewed2 = scan1.snapshot.reviewed(rules2)
+    assert reviewed2.review is scan1.snapshot.review and reviewed2.positions is scan1.snapshot.positions
+
+    # A non-text document_revision bump with identical document.revision reuses scan1 without re-calling kernel.
+    ctrl.edits.changed()
+    assert ctrl.consistency_revision != scan1.snapshot.revision
+    monkeypatch.setattr(clqa, "require_native_module", lambda: (_ for _ in ()).throw(AssertionError("unexpected kernel scan")))
+    scan_reused = clqa.scan_consistency_lqa(ctrl.consistency_snapshot(), personal_terms=[rule1], previous=scan1)
+    assert scan_reused.issues == scan1.issues
+    assert scan_reused.snapshot is not None and scan_reused.snapshot.revision == ctrl.consistency_revision
+
+
+def test_incremental_structure_counts_match_full_recount_across_edits() -> None:
+    from wuwaterm_client import structure
+
+    pad_s = "声骸共振校验。" * 250  # 1750 chars -> distinct review windows
+    pad_t = " Echo check." * 120
+    src = "\n\n".join(f"第{i}段：{pad_s}" for i in range(4))
+    tgt = "\n\n".join(f"Seg {i}:{pad_t}" for i in range(4))
+    ctrl = _controller(src, tgt, "en")
+    ctrl.edits.on_changed = ctrl.reviews.document_changed
+
+    assert ctrl.reviews.structure_counts() == (4, 0)
+    # Non-structural edit pushing window 3 over the review limit changes its checkable status incrementally.
+    extra = "x" * 700
+    ctrl.edits.edit_text("target", tgt + extra, edit=(len(tgt), len(tgt), len(extra)))
+    expected_after_edit = structure.count_checkable(ctrl.edits.current_pairs(), ctrl.edits.payload["source"])
+    assert ctrl.reviews.structure_counts() == expected_after_edit == (3, 0)
+    # Undo restores the count incrementally as well.
+    assert ctrl.undo() is not None
+    assert ctrl.reviews.structure_counts() == structure.count_checkable(ctrl.edits.current_pairs(), ctrl.edits.payload["source"]) == (4, 0)
+    # Structural edit adding a new paragraph resets flags and recounts accurately.
+    new_src = src + "\n\n新段落：测试。"
+    new_tgt = tgt + "\n\nNew seg: test."
+    ctrl.edits.apply_edit({"source": new_src, "target": new_tgt})
+    assert ctrl.reviews.structure_counts() == structure.count_checkable(ctrl.edits.current_pairs(), ctrl.edits.payload["source"])
