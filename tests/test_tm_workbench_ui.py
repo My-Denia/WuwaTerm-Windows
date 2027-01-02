@@ -976,32 +976,53 @@ def test_manager_refreshes_changed_preview_when_count_grows(qapp, memory, monkey
     dialog = TranslationMemoryDialog(memory)
     try:
         model = dialog.table.model()
-        changed = QSignalSpy(model.dataChanged)
         _loaded(dialog)
+        # Path 1 pins Page 0 IDs during load so external deletion leaves a None hole,
+        # without emitting a redundant preview before Page 0.
         assert model.rowCount() == 2 and model.index(0, 0).data() is None
+        # When an existing cached page is later refreshed as count grows, dataChanged fires.
+        changed = QSignalSpy(model.dataChanged)
+        replacement = [{"id": 99, "source_text": "新", "target_text": "New",
+                        "direction": "en", "use_count": 1, "note": ""}]
+        model.receive(0, replacement, 3)
+        assert model.rowCount() == 3 and model.index(0, 0).data() == "新"
         assert changed.count() and [index.row() for index in changed.at(0)[:2]] == [0, 0]
     finally:
         dialog.close()
 
 
 @pytest.mark.parametrize("shown", [False, True])
-def test_manager_close_releases_reader_before_deletion(qapp, memory, shown):
+def test_manager_close_releases_reader_before_deletion(qapp, memory, shown, monkeypatch):
     memory.add("甲", "First", "en")
+    seen_sql: list[str] = []
+    orig_connect = sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        db = orig_connect(*args, **kwargs)
+        db.set_trace_callback(seen_sql.append)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connect)
     dialog = TranslationMemoryDialog(memory)
     if shown:
         dialog.show()
     _loaded(dialog)
     reader = dialog._reader
     rows = reader.rows
-    worker = reader.pool.submit(current_thread).result(timeout=1)
-    assert rows.db is not None
+    worker = reader._thread
+    assert rows.db is not None and reader._db is not None
+    assert not reader._db.in_transaction
     dialog.close()
     assert reader.cancel.is_set() and reader.rows is None
     dialog.search_edit.setText("late input")
     dialog.direction_filter.setCurrentIndex(1)
     assert reader.rows is None
     _until(lambda: not worker.is_alive())
-    assert rows.db is None
+    assert rows.db is None and reader._db is None
+    assert any("mmap_size = 0" in s.lower() for s in seen_sql), seen_sql
+    # After close, the SQLite file has no lingering read handles and can be deleted cleanly.
+    memory.path.unlink()
+    assert not memory.path.exists()
     dialog.deleteLater()
     QTest.qWait(5)
 
@@ -1009,9 +1030,17 @@ def test_manager_close_releases_reader_before_deletion(qapp, memory, shown):
 def test_manager_close_during_nested_dialog_prevents_clear_and_import(qapp, memory, monkeypatch, tmp_path):
     entry = memory.add("甲", "First", "en")
     dialog = TranslationMemoryDialog(memory)
-    monkeypatch.setattr(dialog, "_ask", lambda *args: dialog.close())
+    _loaded(dialog)
+    asked = []
+
+    def close_on_ask(*args):
+        asked.append(args)
+        dialog.close()
+        return True
+
+    monkeypatch.setattr(dialog, "_ask", close_on_ask)
     dialog._clear()
-    assert memory.entry(entry.id) == entry
+    assert asked and memory.entry(entry.id) == entry
 
     path = tmp_path / "memory.json"
     path.write_bytes(memory.export_tm_json().data)
@@ -1124,10 +1153,126 @@ def test_manager_reports_skipped_database_ids_and_file_positions(qapp, memory, t
 def test_the_manager_dialog_writes_the_file_the_panel_reads(qapp, memory) -> None:
     dialog = TranslationMemoryDialog(memory)
     try:
+        _loaded(dialog)
         dialog.source_edit.setText("First line.")
         dialog.target_edit.setText("首句。")
         dialog.submit_button.click()
+        _loaded(dialog)
         assert len(memory) == 1 and memory.entries()[0].target_text == "首句。"
+    finally:
+        dialog.close()
+
+
+def test_manager_debounce_coalesces_rapid_typing_and_return_bypasses_delay(qapp, memory, monkeypatch):
+    memory.add("alpha", "甲", "en")
+    memory.add("alpine", "乙", "en")
+    memory.add("beta", "丙", "en")
+    seen_queries: list[str] = []
+    orig_load = tm.ManagerRows.load
+
+    def spy_load(rows, query, *args):
+        seen_queries.append(query)
+        return orig_load(rows, query, *args)
+
+    monkeypatch.setattr(tm.ManagerRows, "load", spy_load)
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        _loaded(dialog)
+        seen_queries.clear()
+        # Rapid typing within the 150ms/80ms debounce window executes only the final term.
+        for text in ("a", "al", "alp", "alpi", "alpin"):
+            dialog.search_edit.setText(text)
+            assert dialog.count_label.text() == strings.STATUS_LOADING
+        _loaded(dialog)
+        assert seen_queries == ["alpin"]
+        assert dialog.table.model().rowCount() == 1
+        assert dialog.table.model().index(0, 0).data() == "alpine"
+
+        # returnPressed runs with 0ms delay immediately.
+        seen_queries.clear()
+        dialog.search_edit.setText("b")
+        dialog.search_edit.returnPressed.emit()
+        _loaded(dialog)
+        assert seen_queries == ["b"]
+        assert dialog.table.model().rowCount() == 1
+        assert dialog.table.model().index(0, 0).data() == "beta"
+    finally:
+        dialog.close()
+
+
+def test_manager_lifo_page_coalescing_fixed_header_lru_and_zero_gui_sqlite_writes(qapp, memory, monkeypatch):
+    from PySide6.QtWidgets import QHeaderView
+
+    memory.add("seed", "种子", "en")
+    payload = json.loads(memory.export_tm_json().data)
+    seed = payload["entries"][0]
+    payload["entries"] = [dict(seed, source_text=f"词条{i:04d}", target_text=f"item {i:04d}") for i in range(600)]
+    memory.import_tm_json_bytes(json.dumps(payload).encode())
+
+    threads: set[int] = set()
+    orig_connect = sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        threads.add(get_ident())
+        return orig_connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connect)
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        _loaded(dialog)
+        # Vertical header uses Fixed resize mode for O(1) QTableView layout.
+        assert dialog.table.verticalHeader().sectionResizeMode(0) == QHeaderView.ResizeMode.Fixed
+        model = dialog.table.model()
+        assert model.MAX_CACHED_PAGES == 64
+
+        # Queue more than MAX_PENDING_PAGES (4) while pausing the worker on the first page.
+        entered, release = Event(), Event()
+        orig_page = tm.ManagerRows.page
+        fetched_starts: list[int] = []
+
+        def gated_page(rows, start):
+            fetched_starts.append(start)
+            if not entered.is_set() and start > 0:
+                entered.set()
+                assert release.wait(3)
+            return orig_page(rows, start)
+
+        monkeypatch.setattr(tm.ManagerRows, "page", gated_page)
+        # Trigger page 96 (blocks worker), then enqueue 5 more pages so oldest is dropped.
+        assert model.index(96, 0).data() is None
+        assert entered.wait(1)
+        for row_idx in (192, 288, 384, 480, 576):
+            assert model.index(row_idx, 0).data() is None
+        # Page 192 was evicted from the 4-slot LIFO queue and cleaned from model.pending.
+        assert 192 not in model.pending
+        assert {288, 384, 480, 576} <= model.pending
+        release.set()
+        _until(lambda: not model.pending)
+        # Re-requesting the previously dropped page 192 works cleanly because pending was cleared.
+        model.index(192, 0).data()
+        _until(lambda: model.index(192, 0).data() is not None)
+        assert model.index(192, 0).data().startswith("词条")
+
+        # Full CRUD (add, update, remove, clear) must never open SQLite on the GUI thread.
+        monkeypatch.setattr(tm.ManagerRows, "page", orig_page)
+        dialog.source_edit.setText("gui-free add")
+        dialog.target_edit.setText("无阻塞添加")
+        dialog.submit_button.click()
+        _loaded(dialog)
+        _until(dialog.edit_button.isEnabled)
+        dialog.edit_button.click()
+        dialog.target_edit.setText("无阻塞更新")
+        dialog.submit_button.click()
+        _loaded(dialog)
+        _until(dialog.remove_button.isEnabled)
+
+        monkeypatch.setattr(dialog, "_ask", lambda *args: True)
+        dialog.remove_button.click()
+        _loaded(dialog)
+        dialog._clear()
+        _loaded(dialog)
+        assert model.rowCount() == 0
+        assert threads and get_ident() not in threads
     finally:
         dialog.close()
 

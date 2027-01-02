@@ -14,10 +14,11 @@ shown next to it rather than folded into it.
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict, deque
 from pathlib import Path
-from threading import Event
+import sqlite3
+from threading import Condition, Event, Lock, Thread
+from time import monotonic
 
 from PySide6.QtCore import (
     QAbstractTableModel,
@@ -98,76 +99,396 @@ def _os_reason(error: OSError) -> str:
 
 
 class _Reader(QObject):
-    """Serialize all SQLite work, including connection teardown, off the GUI."""
+    """Serialize all SQLite work on one worker thread with priority merging.
+
+    Priority order:
+      stop > serialized writes > latest search (with adaptive debounce)
+      > viewport page requests (LIFO coalesced, max 4 + next-page prefetch)
+      > selected row detail (latest-wins) > background scan / sparse landmarks.
+    """
+
+    MAX_PENDING_PAGES = 4
 
     page_ready = Signal(object, int, object, object)
     entry_ready = Signal(object, object)
     failed = Signal(object, object)
+    write_done = Signal(int, str, object, object)
+    clear_count_ready = Signal(int)
 
-    def __init__(self, memory):
+    def __init__(self, memory: tm.TranslationMemory) -> None:
         super().__init__()
         self.memory = memory
         self.stopped = False
-        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tm-reader")
-        self.rows = None
+        self.rows: tm.ManagerRows | None = None
         self.cancel = Event()
         self.selection = Event()
 
-    def reset(self):
-        self.cancel.set()
-        self.selection.set()
-        if self.rows is not None:
-            self.pool.submit(self.rows.close)
+        self._lock = Lock()
+        self._cond = Condition(self._lock)
+        self._stop_requested = False
+        self._db: sqlite3.Connection | None = None
+        self._cache = tm._ReaderCache()
+
+        self._write_seq = 0
+        self._pending_writes: deque[tuple[int, str, tuple, dict]] = deque()
+        self._pending_search: tuple[tm.ManagerRows, Event, tuple, float] | None = None
+        self._pending_pages: list[tuple[tm.ManagerRows, Event, int]] = []
+        self._pending_selection: tuple[tm.ManagerRows, Event, Event, int] | None = None
+        self._pending_prefetch: tuple[tm.ManagerRows, Event, int] | None = None
+        self._prefetched_pages: set[int] = set()
+        self._bg_rows: tuple[tm.ManagerRows, Event] | None = None
+        self._active_rows: tm.ManagerRows | None = None
+
+        self._thread = Thread(target=self._run, name="tm-reader", daemon=True)
+        self._thread.start()
+
+    def _ensure_db(self) -> sqlite3.Connection | None:
+        if self._db is not None:
+            return self._db
+        if not self.memory.usable or not self.memory.path.exists():
+            return None
+        self._db = self.memory._open_manager_connection()
+        self._cache = tm._ReaderCache()
+        return self._db
+
+    def _close_db(self) -> None:
+        db = self._db
+        if db is not None:
+            self._db = None
+            tm._close_manager_connection(db)
+
+    def reset(self) -> None:
+        with self._lock:
+            self.cancel.set()
+            self.selection.set()
             self.rows = None
+            self._pending_search = None
+            self._pending_pages.clear()
+            self._pending_selection = None
+            self._pending_prefetch = None
+            self._prefetched_pages.clear()
+            self._bg_rows = None
+            self._cond.notify_all()
 
     @Slot()
-    def stop(self):
-        if self.stopped:
-            return
-        self.stopped = True
-        self.reset()
-        self.pool.shutdown(wait=False)
+    def stop(self) -> None:
+        with self._lock:
+            if self.stopped:
+                return
+            self.stopped = True
+            self._stop_requested = True
+            self.cancel.set()
+            self.selection.set()
+            self.rows = None
+            self._pending_writes.clear()
+            self._pending_search = None
+            self._pending_pages.clear()
+            self._pending_selection = None
+            self._pending_prefetch = None
+            self._prefetched_pages.clear()
+            self._bg_rows = None
+            self._cond.notify_all()
 
-    def search(self, *filters):
-        if self.stopped:
-            return
-        self.reset()
-        self.rows = tm.ManagerRows(self.memory)
-        self.cancel = Event()
-        self.pool.submit(self._read, self.rows, self.cancel, 0, filters)
+    def search(self, query: str, direction: str | None, select_id: int | None, *, delay_s: float = 0.0) -> None:
+        with self._lock:
+            if self.stopped:
+                return
+            self.cancel.set()
+            self.selection.set()
+            rows = tm.ManagerRows(self.memory)
+            rows.incremental = True
+            cancel = Event()
+            self.rows = rows
+            self.cancel = cancel
+            due_at = monotonic() + delay_s if delay_s > 0.0 else 0.0
+            self._pending_search = (rows, cancel, (query, direction, select_id), due_at)
+            self._pending_pages.clear()
+            self._pending_selection = None
+            self._pending_prefetch = None
+            self._prefetched_pages.clear()
+            self._bg_rows = None
+            self._cond.notify_all()
 
-    def request(self, start):
-        if self.rows is not None:
-            self.pool.submit(self._read, self.rows, self.cancel, start)
+    def request(self, start: int) -> list[int]:
+        dropped: list[int] = []
+        with self._lock:
+            if self.stopped or self.rows is None:
+                return dropped
+            rows = self.rows
+            cancel = self.cancel
+            # Coalesce duplicates and promote to top (LIFO: newest viewport page wins).
+            self._pending_pages = [
+                item for item in self._pending_pages if not (item[0] is rows and item[2] == start)
+            ]
+            self._pending_pages.append((rows, cancel, start))
+            while len(self._pending_pages) > self.MAX_PENDING_PAGES:
+                old_rows, _old_cancel, old_start = self._pending_pages.pop(0)
+                if old_rows is rows:
+                    dropped.append(old_start)
+            self._cond.notify_all()
+        return dropped
 
-    def select(self, row):
-        self.selection.set()
-        if row is not None and self.rows is not None:
-            self.selection = Event()
-            self.pool.submit(self._read, self.rows, self.cancel, row, selection=self.selection)
+    def select(self, row: int | None) -> None:
+        with self._lock:
+            self.selection.set()
+            if row is None or self.stopped or self.rows is None:
+                self._pending_selection = None
+                return
+            sel = Event()
+            self.selection = sel
+            self._pending_selection = (self.rows, self.cancel, sel, row)
+            self._cond.notify_all()
 
-    def _read(self, rows, cancel, start, filters=None, selection=None):
-        if cancel.is_set() or (selection and selection.is_set()):
+    def submit_write(self, op_name: str, *args, **kwargs) -> int:
+        with self._lock:
+            if self.stopped:
+                return 0
+            self._write_seq += 1
+            op_id = self._write_seq
+            self._pending_writes.append((op_id, op_name, args, kwargs))
+            self._cond.notify_all()
+            return op_id
+
+    def request_clear_count(self) -> None:
+        with self._lock:
+            if self.stopped:
+                return
+            self._pending_writes.append((0, "clear_count", (), {}))
+            self._cond.notify_all()
+
+    def _run(self) -> None:
+        try:
+            while True:
+                task = self._next_task()
+                if task is None:
+                    break
+                kind = task[0]
+                if kind == "write":
+                    self._do_write(task[1], task[2], task[3], task[4])
+                elif kind == "search":
+                    self._do_search(task[1], task[2], task[3])
+                elif kind == "page":
+                    self._do_page(task[1], task[2], task[3], prefetch=True)
+                elif kind == "select":
+                    self._do_select(task[1], task[2], task[3], task[4])
+                elif kind == "prefetch":
+                    self._do_page(task[1], task[2], task[3], prefetch=False)
+                elif kind == "bg":
+                    self._do_background(task[1], task[2])
+        finally:
+            if self._active_rows is not None:
+                self._active_rows.close()
+                self._active_rows = None
+            self._close_db()
+
+    def _next_task(self) -> tuple | None:
+        with self._lock:
+            while True:
+                if self._stop_requested:
+                    return None
+                if self._pending_writes:
+                    op_id, op_name, args, kwargs = self._pending_writes.popleft()
+                    return ("write", op_id, op_name, args, kwargs)
+                if self._pending_search is not None:
+                    rows, cancel, filters, due_at = self._pending_search
+                    if cancel.is_set():
+                        self._pending_search = None
+                        continue
+                    now = monotonic()
+                    if due_at > now:
+                        self._cond.wait(timeout=due_at - now)
+                        continue
+                    self._pending_search = None
+                    return ("search", rows, cancel, filters)
+                if self._pending_pages:
+                    rows, cancel, start = self._pending_pages.pop()  # LIFO
+                    if cancel.is_set():
+                        continue
+                    return ("page", rows, cancel, start)
+                if self._pending_selection is not None:
+                    rows, cancel, sel, row_idx = self._pending_selection
+                    self._pending_selection = None
+                    if cancel.is_set() or sel.is_set():
+                        continue
+                    return ("select", rows, cancel, sel, row_idx)
+                if self._pending_prefetch is not None:
+                    rows, cancel, start = self._pending_prefetch
+                    self._pending_prefetch = None
+                    if cancel.is_set():
+                        continue
+                    return ("prefetch", rows, cancel, start)
+                if self._bg_rows is not None:
+                    rows, cancel = self._bg_rows
+                    if cancel.is_set() or (rows.stream_done and not rows.needs_landmarks):
+                        self._bg_rows = None
+                        continue
+                    return ("bg", rows, cancel)
+                self._cond.wait()
+
+    def _do_write(self, op_id: int, op_name: str, args: tuple, kwargs: dict) -> None:
+        if op_name == "clear_count":
+            try:
+                db = self._ensure_db()
+                if db is None:
+                    count = 0
+                else:
+                    self._cache.sync(db)
+                    count = tm._count_entries(db, None, self._cache)
+            except (tm.TmError, sqlite3.Error, OSError):
+                self._close_db()
+                count = 0
+            if not self.stopped:
+                self.clear_count_ready.emit(count)
             return
         try:
-            with tm._sqlite_guard():
-                if selection:
-                    self.entry_ready.emit(selection, rows.detail(start))
+            result = getattr(self.memory, op_name)(*args, **kwargs)
+            error = None
+        except (tm.TmError, KeyError, OSError) as exc:
+            result = None
+            error = exc
+        if not self.stopped:
+            self.write_done.emit(op_id, op_name, result, error)
+
+    def _handle_read_error(self, rows: tm.ManagerRows, cancel: Event, error: BaseException) -> None:
+        if isinstance(error, sqlite3.OperationalError) and error.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT:
+            if self._db is not None:
+                try:
+                    if self._db.in_transaction:
+                        self._db.rollback()
+                    self._db.set_progress_handler(None, 0)
+                except sqlite3.Error:
+                    self._close_db()
+            return
+        self._close_db()
+        rows.close()
+        with self._lock:
+            if self._bg_rows is not None and self._bg_rows[0] is rows:
+                self._bg_rows = None
+        if not cancel.is_set():
+            cancel.set()
+            wrapped = (
+                tm.TmError("tm_store_error", type(error).__name__)
+                if isinstance(error, sqlite3.Error)
+                else error
+            )
+            self.failed.emit(rows, wrapped)
+
+    def _do_search(self, rows: tm.ManagerRows, cancel: Event, filters: tuple) -> None:
+        if cancel.is_set():
+            return
+        try:
+            if self._active_rows is not None and self._active_rows is not rows:
+                self._active_rows.close()
+            self._active_rows = rows
+            db = self._ensure_db()
+            if db is not None:
+                rows.attach(db, self._cache)
+            counts = rows.load(*filters, cancel.is_set, None)
+            if cancel.is_set():
+                return
+            if self._db is not None:
+                self._db.set_progress_handler(cancel.is_set, tm.ManagerRows._PROGRESS_STEPS)
+            try:
+                page0 = rows.page(0)
+            finally:
+                if self._db is not None:
+                    self._db.set_progress_handler(None, 0)
+            if cancel.is_set():
+                return
+            if rows.stream_done:
+                self.page_ready.emit(rows, 0, page0, counts)
+                if rows.needs_landmarks:
+                    with self._lock:
+                        if not cancel.is_set():
+                            self._bg_rows = (rows, cancel)
+            else:
+                # Path 3 Batch 1: paint exact Page 0 immediately; keep count_label loading until done.
+                self.page_ready.emit(rows, 0, page0, (rows.count, None, rows.selected))
+                with self._lock:
+                    if not cancel.is_set():
+                        self._bg_rows = (rows, cancel)
+        except (tm.TmError, sqlite3.Error, OSError) as error:
+            self._handle_read_error(rows, cancel, error)
+
+    def _do_page(self, rows: tm.ManagerRows, cancel: Event, start: int, *, prefetch: bool) -> None:
+        if cancel.is_set():
+            return
+        try:
+            db = self._ensure_db()
+            if db is not None and rows.db is None:
+                rows.attach(db, self._cache)
+            if self._db is not None:
+                self._db.set_progress_handler(cancel.is_set, tm.ManagerRows._PROGRESS_STEPS)
+            try:
+                page = rows.page(start)
+            finally:
+                if self._db is not None:
+                    self._db.set_progress_handler(None, 0)
+            if cancel.is_set():
+                return
+            self.page_ready.emit(rows, start, page, None)
+            if prefetch:
+                next_start = start + rows.PAGE
+                if next_start < rows.count:
+                    with self._lock:
+                        if not cancel.is_set() and next_start not in self._prefetched_pages:
+                            self._prefetched_pages.add(next_start)
+                            self._pending_prefetch = (rows, cancel, next_start)
+        except (tm.TmError, sqlite3.Error, OSError) as error:
+            self._handle_read_error(rows, cancel, error)
+
+    def _do_select(self, rows: tm.ManagerRows, cancel: Event, sel: Event, row_idx: int) -> None:
+        if cancel.is_set() or sel.is_set():
+            return
+        try:
+            db = self._ensure_db()
+            if db is not None and rows.db is None:
+                rows.attach(db, self._cache)
+            if self._db is not None:
+                self._db.set_progress_handler(cancel.is_set, tm.ManagerRows._PROGRESS_STEPS)
+            try:
+                detail = rows.detail(row_idx)
+            finally:
+                if self._db is not None:
+                    self._db.set_progress_handler(None, 0)
+            if not cancel.is_set() and not sel.is_set():
+                self.entry_ready.emit(sel, detail)
+        except (tm.TmError, sqlite3.Error, OSError) as error:
+            self._handle_read_error(rows, cancel, error)
+
+    def _do_background(self, rows: tm.ManagerRows, cancel: Event) -> None:
+        if cancel.is_set():
+            return
+        try:
+            if not rows.stream_done:
+                prev_count = rows.count
+                prev_selected = rows.selected
+                done = rows.step_scan(cancel.is_set)
+                if cancel.is_set():
                     return
-                counts = None
-                if filters:
-                    counts = rows.load(*filters, cancel.is_set,
-                                       lambda page: self.page_ready.emit(rows, 0, page, (len(page), None, None)))
-                if not cancel.is_set():
-                    self.page_ready.emit(rows, start, rows.page(start), counts)
-        except (tm.TmError, OSError) as error:
-            rows.close()
-            if not cancel.is_set():
-                cancel.set()
-                self.failed.emit(rows, error)
+                if done:
+                    with self._lock:
+                        if self._bg_rows is not None and self._bg_rows[0] is rows:
+                            self._bg_rows = None
+                    self.page_ready.emit(rows, -1, None, (rows.count, rows.total, rows.selected))
+                elif rows.count != prev_count or rows.selected != prev_selected:
+                    self.page_ready.emit(rows, -1, None, (rows.count, None, rows.selected))
+            elif rows.needs_landmarks:
+                done = rows.step_landmarks(cancel.is_set)
+                if done:
+                    with self._lock:
+                        if self._bg_rows is not None and self._bg_rows[0] is rows:
+                            self._bg_rows = None
+            else:
+                with self._lock:
+                    if self._bg_rows is not None and self._bg_rows[0] is rows:
+                        self._bg_rows = None
+        except (tm.TmError, sqlite3.Error, OSError) as error:
+            self._handle_read_error(rows, cancel, error)
 
 
 class _MemoryTable(QAbstractTableModel):
+    MAX_CACHED_PAGES = 64
     headers = (
         strings.TM_TABLE_SOURCE, strings.TM_TABLE_TARGET, strings.TM_TABLE_DIRECTION,
         strings.TM_TABLE_USE, strings.TM_TABLE_NOTE,
@@ -178,8 +499,8 @@ class _MemoryTable(QAbstractTableModel):
         self.reader = _Reader(memory)
         self.destroyed.connect(self.reader.stop)
         self.count = 0
-        self.pages = OrderedDict()
-        self.pending = set()
+        self.pages: OrderedDict[int, list] = OrderedDict()
+        self.pending: set[int] = set()
 
     def rowCount(self, parent=None):
         return 0 if parent is not None and parent.isValid() else self.count
@@ -200,11 +521,16 @@ class _MemoryTable(QAbstractTableModel):
         if start not in self.pages:
             if start not in self.pending:
                 self.pending.add(start)
-                self.reader.request(start)
+                for dropped in self.reader.request(start):
+                    self.pending.discard(dropped)
             return None
         self.pages.move_to_end(start)
-        entry = self.pages[start][row - start]
-        if entry["id"] is None:
+        page = self.pages[start]
+        offset = row - start
+        if offset >= len(page):
+            return None
+        entry = page[offset]
+        if entry is None or entry["id"] is None:
             return None
         return (entry["source_text"], entry["target_text"], direction_label(entry["direction"]),
                 str(entry["use_count"]), entry["note"])[index.column()]
@@ -218,22 +544,26 @@ class _MemoryTable(QAbstractTableModel):
 
     def receive(self, start, page, count):
         previous = self.count
-        old_page = self.pages.get(start)
+        old_page = self.pages.get(start) if page is not None and start >= 0 else None
         growing = count is not None and count > previous
         if growing:
             self.beginInsertRows(QModelIndex(), self.count, count - 1)
             self.count = count
-        self.pending.discard(start)
-        if page:
+        if start >= 0:
+            self.pending.discard(start)
+        if page is not None and start >= 0:
+            # Cache empty / all-None pages too so external deletions never re-query in a loop.
             self.pages[start] = page
-            if len(self.pages) > 4:
+            self.pages.move_to_end(start)
+            while len(self.pages) > self.MAX_CACHED_PAGES:
                 self.pages.popitem(last=False)
         if growing:
             self.endInsertRows()
-        # Existing preview rows can change between snapshot and page fetch.
-        end = min(previous, start + len(page))
-        if start < end and old_page != page[:end - start]:
-            self.dataChanged.emit(self.index(start, 0), self.index(end - 1, len(self.headers) - 1))
+        if page is not None and start >= 0:
+            # Existing cached rows can change between snapshot and page fetch.
+            end = min(previous, start + len(page))
+            if start < end and old_page != page[:end - start]:
+                self.dataChanged.emit(self.index(start, 0), self.index(end - 1, len(self.headers) - 1))
 
 
 class TranslationMemoryDialog(QDialog):
@@ -259,12 +589,13 @@ class TranslationMemoryDialog(QDialog):
         self.search_edit.setPlaceholderText(strings.TM_SEARCH_PLACEHOLDER)
         self.search_edit.setMaxLength(400)
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.textChanged.connect(lambda _text: self._reload_rows())
+        self.search_edit.textChanged.connect(self._on_search_text_changed)
+        self.search_edit.returnPressed.connect(lambda: self._reload_rows(delay_s=0.0))
         self.direction_filter = ChevronComboBox(self)
         self.direction_filter.addItem(strings.TM_DIRECTION_ANY, None)
         self.direction_filter.addItem(strings.TM_DIRECTION_EN, "en")
         self.direction_filter.addItem(strings.TM_DIRECTION_ZH, "zh")
-        self.direction_filter.currentIndexChanged.connect(lambda _index: self._reload_rows())
+        self.direction_filter.currentIndexChanged.connect(lambda _index: self._reload_rows(delay_s=0.0))
         filters = QHBoxLayout()
         filters.setContentsMargins(0, 0, 0, 0)
         filters.setSpacing(8)
@@ -275,7 +606,10 @@ class TranslationMemoryDialog(QDialog):
         self._model = _MemoryTable(memory, self.table)
         self.table.setModel(self._model)
         self.table.setAccessibleName(strings.TM_LIST_TITLE)
-        self.table.verticalHeader().hide()
+        vheader = self.table.verticalHeader()
+        vheader.hide()
+        vheader.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        vheader.setDefaultSectionSize(vheader.defaultSectionSize())
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -409,10 +743,15 @@ class TranslationMemoryDialog(QDialog):
         self._reader.page_ready.connect(self._receive)
         self._reader.entry_ready.connect(self._receive_entry)
         self._reader.failed.connect(self._read_failed)
+        self._reader.write_done.connect(self._on_write_done)
+        self._reader.clear_count_ready.connect(self._on_clear_count_ready)
         self.finished.connect(self._reader.stop)
         QApplication.instance().aboutToQuit.connect(self._reader.stop)
         self._selected = None
         self._edit_pending = False
+        self._total_count: int | None = None
+        self._active_write_op: tuple[int, str, int | None] | None = None
+        self._count_label_before_write: str = ""
         self._reload_rows()
         self._show_file_state()
         self._set_mode(None)
@@ -462,7 +801,17 @@ class TranslationMemoryDialog(QDialog):
             widget.setEnabled(usable)
         self._update_row_actions()
 
-    def _reload_rows(self, select_id: int | None = None) -> None:
+    def _on_search_text_changed(self, _text: str) -> None:
+        text = self.search_edit.text().strip()
+        if not text:
+            delay_s = 0.0
+        elif len(text) >= 3:
+            delay_s = 0.08
+        else:
+            delay_s = 0.15
+        self._reload_rows(delay_s=delay_s)
+
+    def _reload_rows(self, select_id: int | None = None, *, delay_s: float = 0.0) -> None:
         if self._reader.stopped:
             return
         direction = self.direction_filter.currentData()
@@ -471,7 +820,7 @@ class TranslationMemoryDialog(QDialog):
         self.empty_label.hide()
         self.count_label.setText(strings.STATUS_LOADING)
         self._on_selection_changed()
-        self._reader.search(search, direction, select_id)
+        self._reader.search(search, direction, select_id, delay_s=delay_s)
 
     @Slot(object, object)
     def _read_failed(self, rows, error):
@@ -496,6 +845,7 @@ class TranslationMemoryDialog(QDialog):
         count, total, selected = result or (None, None, None)
         self._model.receive(start, page, count)
         if total is not None:
+            self._total_count = total
             self.empty_label.setVisible(not count)
             filtered = self.search_edit.text().strip() or self.direction_filter.currentData()
             self.count_label.setText(
@@ -504,6 +854,8 @@ class TranslationMemoryDialog(QDialog):
             )
             if selected is not None:
                 self.table.selectRow(selected)
+        elif selected is not None and self._selected_row() != selected:
+            self.table.selectRow(selected)
 
     def _selected_row(self):
         rows = self.table.selectionModel().selectedRows()
@@ -532,20 +884,24 @@ class TranslationMemoryDialog(QDialog):
         self._update_row_actions()
 
     def _update_row_actions(self) -> None:
-        has_selection = self._selected is not None and self._memory.usable
+        busy = self._active_write_op is not None
+        has_selection = self._selected is not None and self._memory.usable and not busy
         self.edit_button.setEnabled(has_selection)
         self.remove_button.setEnabled(has_selection)
+        self.clear_button.setEnabled(self._memory.usable and not busy)
         if self._editing is not None:
             self.submit_button.setEnabled(has_selection and self._selected.id == self._editing)
+        else:
+            self.submit_button.setEnabled(self._memory.usable and not busy)
 
     def _set_mode(self, entry_id: int | None) -> None:
         self._editing = entry_id
-        self.submit_button.setEnabled(self._memory.usable)
         editing = entry_id is not None
         self.form_title.setText(
             strings.TM_EDIT_TITLE.format(id=entry_id) if editing else strings.TM_ADD_TITLE)
         self.submit_button.setText(strings.TM_UPDATE if editing else strings.TM_ADD)
         self.cancel_edit_button.setVisible(editing)
+        self._update_row_actions()
 
     def _say(self, text: str) -> None:
         self.notice_label.setText(text)
@@ -604,42 +960,96 @@ class TranslationMemoryDialog(QDialog):
             edit.clear()
         self.form_error.clear()
 
+    def _begin_write(self, op_name: str, target_id: int | None, *args, **kwargs) -> None:
+        self._count_label_before_write = self.count_label.text()
+        op_id = self._reader.submit_write(op_name, *args, **kwargs)
+        if not op_id:
+            return
+        self._active_write_op = (op_id, op_name, target_id)
+        self.count_label.setText(strings.STATUS_LOADING)
+        self._update_row_actions()
+
+    @Slot(int, str, object, object)
+    def _on_write_done(self, op_id: int, op_name: str, result: object, error: BaseException | None) -> None:
+        active = self._active_write_op
+        if active is None or active[0] != op_id:
+            return
+        _, _, target_id = active
+        self._active_write_op = None
+        if self._reader.stopped:
+            return
+        self._update_row_actions()
+
+        if op_name in ("add", "update"):
+            if isinstance(error, tm.TmError):
+                self.count_label.setText(self._count_label_before_write)
+                if error.code == "tm_duplicate_entry":
+                    self.form_error.show_error(strings.TM_NOTICE_DUPLICATE)
+                elif error.code == "tm_too_many_entries":
+                    self.form_error.show_error(strings.TM_LIST_FULL)
+                else:
+                    self.form_error.show_error(refusal_text(error))
+                return
+            if isinstance(error, KeyError):
+                self._cancel_edit()
+                self._reload_rows()
+                self._say(strings.TM_NOTICE_REMOVED)
+                return
+            if isinstance(error, OSError):
+                self.count_label.setText(self._count_label_before_write)
+                self.form_error.show_error(strings.TM_SAVE_FAILED.format(reason=_os_reason(error)))
+                return
+            self._clear_form()
+            self._set_mode(None)
+            self._reload_rows(select_id=result.id)
+            self._say(strings.TM_NOTICE_UPDATED if op_name == "update" else strings.TM_NOTICE_ADDED)
+            self.changed.emit()
+            return
+
+        if op_name == "remove":
+            if isinstance(error, KeyError):
+                self._reload_rows()
+                return
+            if isinstance(error, tm.TmError):
+                self.count_label.setText(self._count_label_before_write)
+                self.banner.show_message(strings.TM_SAVE_FAILED.format(reason=refusal_text(error)), SEVERITY_DANGER)
+                return
+            if isinstance(error, OSError):
+                self.count_label.setText(self._count_label_before_write)
+                self.banner.show_message(strings.TM_SAVE_FAILED.format(reason=_os_reason(error)), SEVERITY_DANGER)
+                return
+            if self._editing == target_id:
+                self._cancel_edit()
+            self._reload_rows()
+            self._say(strings.TM_NOTICE_REMOVED)
+            self.changed.emit()
+            return
+
+        if op_name == "clear":
+            if isinstance(error, tm.TmError):
+                self.count_label.setText(self._count_label_before_write)
+                self.banner.show_message(strings.TM_SAVE_FAILED.format(reason=refusal_text(error)), SEVERITY_DANGER)
+                return
+            if isinstance(error, OSError):
+                self.count_label.setText(self._count_label_before_write)
+                self.banner.show_message(strings.TM_SAVE_FAILED.format(reason=_os_reason(error)), SEVERITY_DANGER)
+                return
+            self._cancel_edit()
+            self._reload_rows()
+            self._say(strings.TM_NOTICE_CLEARED)
+            self.changed.emit()
+
     def _submit(self) -> None:
-        if self._reader.stopped or not self.submit_button.isEnabled():
+        if self._reader.stopped or not self.submit_button.isEnabled() or self._active_write_op is not None:
             return
         values = self._read_form()
         if values is None:
             return
         editing = self._editing
-        if editing is None and len(self._memory) >= tm.MAX_TM_ENTRIES:
-            self.form_error.show_error(strings.TM_LIST_FULL)
-            return
-        try:
-            if editing is None:
-                entry = self._memory.add(**values)
-            else:
-                entry = self._memory.update(editing, **values)
-        except tm.TmError as error:
-            if error.code == "tm_duplicate_entry":
-                self.form_error.show_error(strings.TM_NOTICE_DUPLICATE)
-            elif error.code == "tm_too_many_entries":
-                self.form_error.show_error(strings.TM_LIST_FULL)
-            else:
-                self.form_error.show_error(refusal_text(error))
-            return
-        except KeyError:
-            self._cancel_edit()
-            self._reload_rows()
-            self._say(strings.TM_NOTICE_REMOVED)
-            return
-        except OSError as error:
-            self.form_error.show_error(strings.TM_SAVE_FAILED.format(reason=_os_reason(error)))
-            return
-        self._clear_form()
-        self._set_mode(None)
-        self._reload_rows(select_id=entry.id)
-        self._say(strings.TM_NOTICE_UPDATED if editing is not None else strings.TM_NOTICE_ADDED)
-        self.changed.emit()
+        if editing is None:
+            self._begin_write("add", None, **values)
+        else:
+            self._begin_write("update", editing, editing, **values)
 
     def _edit_selected(self) -> None:
         entry = self._selected
@@ -661,7 +1071,7 @@ class TranslationMemoryDialog(QDialog):
         self._set_mode(None)
 
     def _remove_selected(self) -> None:
-        if self._reader.stopped:
+        if self._reader.stopped or self._active_write_op is not None:
             return
         entry = self._selected
         if entry is None or not self._memory.usable:
@@ -669,24 +1079,9 @@ class TranslationMemoryDialog(QDialog):
         if not self._ask(strings.TM_REMOVE_CONFIRM.format(source=entry.source_text),
                          strings.TM_REMOVE, strings.TM_CLEAR_KEEP):
             return
-        if entry is not self._selected or self._reader.rows is None:
+        if entry is not self._selected or self._reader.rows is None or self._reader.stopped:
             return
-        try:
-            self._memory.remove(entry.id)
-        except KeyError:
-            self._reload_rows()
-            return
-        except tm.TmError as error:
-            self.banner.show_message(strings.TM_SAVE_FAILED.format(reason=refusal_text(error)), SEVERITY_DANGER)
-            return
-        except OSError as error:
-            self.banner.show_message(strings.TM_SAVE_FAILED.format(reason=_os_reason(error)), SEVERITY_DANGER)
-            return
-        if self._editing == entry.id:
-            self._cancel_edit()
-        self._reload_rows()
-        self._say(strings.TM_NOTICE_REMOVED)
-        self.changed.emit()
+        self._begin_write("remove", entry.id, entry.id)
 
     # -- files the person picks -----------------------------------------------------
 
@@ -792,25 +1187,26 @@ class TranslationMemoryDialog(QDialog):
         return self._report_transfer(result, exporting=True)
 
     def _clear(self) -> None:
-        if self._reader.stopped or not self._memory.usable:
+        if self._reader.stopped or not self._memory.usable or self._active_write_op is not None:
             return
-        count = len(self._memory)
+        if self._total_count is not None:
+            self._confirm_and_clear(self._total_count)
+            return
+        self._reader.request_clear_count()
+
+    @Slot(int)
+    def _on_clear_count_ready(self, count: int) -> None:
+        if self._reader.stopped or not self._memory.usable or self._active_write_op is not None:
+            return
+        self._total_count = count
+        self._confirm_and_clear(count)
+
+    def _confirm_and_clear(self, count: int) -> None:
         if not count:
             return
         if not self._ask(strings.TM_CLEAR_PROMPT.format(n=count),
                          strings.TM_CLEAR_CONFIRM, strings.TM_CLEAR_KEEP):
             return
-        if self._reader.stopped:
+        if self._reader.stopped or self._active_write_op is not None:
             return
-        try:
-            self._memory.clear()
-        except tm.TmError as error:
-            self.banner.show_message(strings.TM_SAVE_FAILED.format(reason=refusal_text(error)), SEVERITY_DANGER)
-            return
-        except OSError as error:
-            self.banner.show_message(strings.TM_SAVE_FAILED.format(reason=_os_reason(error)), SEVERITY_DANGER)
-            return
-        self._cancel_edit()
-        self._reload_rows()
-        self._say(strings.TM_NOTICE_CLEARED)
-        self.changed.emit()
+        self._begin_write("clear", None)

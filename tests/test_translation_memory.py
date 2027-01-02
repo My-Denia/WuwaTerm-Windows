@@ -2028,3 +2028,303 @@ def test_large_memory_over_10k_serves_concordance_and_few_shot_without_refusal(t
         plan = conn.execute("EXPLAIN QUERY PLAN " + traced_few_shot_sql[0]).fetchall()
         assert plan and "VIRTUAL TABLE" in str(plan[0][-1]), plan
         conn.execute("INSERT INTO tm_fts(tm_fts, rank) VALUES('integrity-check', 1)")
+
+
+# -- Three-path query engine, tail2, unicode fold & keyset/landmark paging ----
+
+
+def test_two_char_queries_cover_middle_exact_and_trailing_matches_without_table_scan(store):
+    """Selective 2-char Chinese and ASCII queries combine FTS5 prefix trigrams
+    with tail2 suffix indexes so trailing 2-char hits are never missed."""
+    head_zh = store.add("今汐在黑海岸巡查", "Patrol at Black Shores", "en")
+    mid_zh = store.add("请把档案交给今汐处理", "Deliver archive to Jinhsi", "en")
+    exact_zh = store.add("今汐", "Jinhsi", "en")
+    tail_src_zh = store.add("黑海岸的守护者今汐", "Guardian of Black Shores", "en")
+    tail_tgt_zh = store.add("Guardian Jinhsi", "黑海岸的守护者今汐", "zh")
+    tail_src_en = store.add("Archive of AB", "档案甲乙", "en")
+    tail_tgt_en = store.add("档案丙丁", "End with aB", "en")
+    mid_en = store.add("prefix AB suffix", "中段", "en")
+    store.add("完全无关的条目", "Unrelated row", "en")
+    # High-codepoint boundary: U+D7FF (before surrogate gap) and U+10FFFF.
+    assert tm._next_prefix_bound("a\ud7ff") == "a\ue000"
+    assert tm._next_prefix_bound("a\U0010ffff") == "b"
+    assert tm._next_prefix_bound("\U0010ffff\U0010ffff") is None
+    hi_cp = store.add("边界\U0010ffff尾巴", "max scalar boundary", "en")
+
+    zh_expected = [tail_tgt_zh.id, tail_src_zh.id, exact_zh.id, mid_zh.id, head_zh.id]
+    with _trace_sql("tm_entries_src_tail2") as tail_sql:
+        assert [e.id for e in store.entries(query="今汐")] == zh_expected
+        assert _manager_ids(store, "今汐") == zh_expected
+    assert tail_sql, "expected selective 2-char query to probe tm_entries_src_tail2"
+
+    assert [e.id for e in store.entries(query="今汐", direction="zh")] == [tail_tgt_zh.id]
+    assert _manager_ids(store, "今汐", direction="zh") == [tail_tgt_zh.id]
+
+    en_expected = [mid_en.id, tail_tgt_en.id, tail_src_en.id]
+    assert [e.id for e in store.entries(query="ab")] == en_expected
+    assert _manager_ids(store, "AB") == en_expected
+    assert [e.id for e in store.entries(query="界\U0010ffff")] == [hi_cp.id]
+    assert _manager_ids(store, "界\U0010ffff") == [hi_cp.id]
+
+
+def test_sparse_unicode_fold_table_skips_udf_and_external_writers_invalidate_triggers(store):
+    """Normal CJK/ASCII stores keep tm_unicode_fold empty (0 rows) and skip
+    Python UDFs; exceptional Unicode rows use tm_unicode_fold, and external
+    native sqlite3 edits fire invalidation triggers without needing Python UDFs."""
+    basic = store.add("黑海岸档案", "Black Shores archive", "en")
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("SELECT COUNT(*) FROM tm_unicode_fold").fetchone()[0] == 0
+
+    strasse = store.add("Straße", "street", "en")
+    ligature = store.add("ﬁle", "document", "en")
+    kelvin = store.add("Kelvin", "temperature unit", "en")
+    cafe = store.add("Café", "coffee house", "en")
+    micro = store.add("µm", "micrometer", "en")
+
+    with sqlite3.connect(store.path) as db:
+        uf_ids = {r[0] for r in db.execute("SELECT id FROM tm_unicode_fold")}
+    assert uf_ids == {strasse.id, ligature.id, kelvin.id, cafe.id, micro.id}
+
+    # Spy on contains_folded: must never fire when tm_unicode_fold covers every special row.
+    udf_calls = 0
+    orig_connect = store._connect
+
+    def spy_connect():
+        conn = orig_connect()
+
+        def tracked_udf(s, t, q):
+            nonlocal udf_calls
+            udf_calls += 1
+            return q in s.casefold() or q in t.casefold()
+
+        conn.create_function("contains_folded", 3, tracked_udf)
+        return conn
+
+    store._connect = spy_connect
+    try:
+        for query, expected in (
+            ("STRASSE", [strasse.id]),
+            ("fi", [ligature.id]),
+            ("k", [kelvin.id, basic.id]),
+            ("CAFÉ", [cafe.id]),
+            ("μ", [micro.id]),
+            ("黑海岸", [basic.id]),
+        ):
+            assert [e.id for e in store.entries(query=query)] == expected
+            assert _manager_ids(store, query) == expected
+        assert udf_calls == 0, f"expected zero Python UDF calls, saw {udf_calls}"
+
+        # External native sqlite3 writer (no Python UDF registered!) modifies rows.
+        with sqlite3.connect(store.path) as ext:
+            ext.execute("UPDATE tm_entries SET source_text = 'done' WHERE id = ?", (strasse.id,))
+            ext.execute("UPDATE tm_entries SET target_text = 'ﬁnal report' WHERE id = ?", (basic.id,))
+            ext.execute("DELETE FROM tm_entries WHERE id = ?", (cafe.id,))
+            ext.execute(
+                tm._INSERT,
+                _entry(source_text="Über", target_text="above") | tm._keys("Über"),
+            )
+            ext.commit()
+            remaining_uf = {r[0] for r in ext.execute("SELECT id FROM tm_unicode_fold")}
+        assert strasse.id not in remaining_uf and cafe.id not in remaining_uf
+        assert basic.id not in remaining_uf  # external update leaves uf.id IS NULL -> fallback
+
+        assert store.entries(query="STRASSE") == []
+        assert store.entries(query="CAFÉ") == []
+        assert [e.id for e in store.entries(query="FINAL")] == [basic.id]
+        assert _manager_ids(store, "FINAL") == [basic.id]
+        assert [e.source_text for e in store.entries(query="über")] == ["Über"]
+        assert _manager_ids(store, "über") == [store.entries(query="über")[0].id]
+        assert udf_calls > 0  # fallback kicked in strictly for externally edited rows
+    finally:
+        store._connect = orig_connect
+
+
+@pytest.mark.parametrize("timestamp_mode", ["monotonic", "tied", "shuffled"])
+def test_three_path_engine_matches_reference_parity_and_random_jumps(tmp_path, timestamp_mode):
+    """Across empty, direction, 3+ char, selective 2-char, high-freq 1-char/2-char,
+    and wildcard queries, both entries() and incremental ManagerRows match the
+    exact Python reference order and support landmark/fallback random jumps with
+    zero TEMP TABLE hits."""
+    import random
+
+    store = tm.TranslationMemory(tmp_path / f"tm_{timestamp_mode}.sqlite3", clock=lambda: STAMP)
+    rng = random.Random(7)
+    n_rows = 2_400
+    if timestamp_mode == "monotonic":
+        stamps = [f"2026-01-01T{i // 3600:02d}:{(i // 60) % 60:02d}:{i % 60:02d}Z" for i in range(n_rows)]
+    elif timestamp_mode == "tied":
+        stamps = [STAMP] * n_rows
+    else:
+        stamps = [f"2026-01-01T{i // 3600:02d}:{(i // 60) % 60:02d}:{i % 60:02d}Z" for i in range(n_rows)]
+        rng.shuffle(stamps)
+
+    records: list[tuple[int, str, str, str, str]] = []
+    with store._write_transaction() as conn:
+        conn.execute("DROP TRIGGER tm_entries_ai")
+        for i in range(n_rows):
+            direction = "zh" if i % 4 == 0 else "en"
+            if i == 10:
+                src, tgt = "Straße 100%_raw", "street literal"
+            elif i == 25:
+                src, tgt = "Kelvin scale", "开尔文"
+            elif i == 50:
+                src, tgt = "只在末尾出现稀字", "tail2 rare"
+            elif i == 120:
+                src, tgt = "稀字在开头出现", "head2 rare"
+            elif i == 200:
+                src, tgt = "ﬁle_name%ok", "ligature wildcard"
+            else:
+                tag = "skill" if i % 3 == 0 else "cast"
+                src = f"第{i:04d}条共鸣测试文本"
+                tgt = f"Resonance {tag} entry #{i:04d}"
+            cur = conn.execute(
+                tm._INSERT,
+                {
+                    "direction": direction,
+                    "source_text": src,
+                    "target_text": tgt,
+                    "prev_source_hash": None,
+                    "next_source_hash": None,
+                    "origin": "human_confirmed",
+                    "terms_db_revision": None,
+                    "game_version": None,
+                    "note": "",
+                    "use_count": 1,
+                    "created_at": stamps[i],
+                    "updated_at": stamps[i],
+                    "source_hash": f"{i:064x}",
+                    "source_norm": src,
+                    "source_masked": src,
+                },
+            )
+            rid = int(cur.lastrowid)
+            if tm._NON_BASIC_RE.search(src) or tm._NON_BASIC_RE.search(tgt):
+                conn.execute(
+                    "INSERT OR REPLACE INTO tm_unicode_fold (id, source_fold, target_fold) VALUES (?, ?, ?)",
+                    (rid, src.casefold(), tgt.casefold()),
+                )
+            records.append((rid, direction, src, tgt, stamps[i]))
+        conn.execute(tm._FTS_TRIGGER_AI)
+        conn.execute("INSERT INTO tm_fts(tm_fts) VALUES('rebuild')")
+
+    def ref_ids(query: str, direction: str | None) -> list[int]:
+        q = query.strip().casefold()
+        hits = [
+            (u, rid)
+            for rid, d, s, t, u in records
+            if (direction is None or d == direction)
+            and (not q or q in s.casefold() or q in t.casefold())
+        ]
+        hits.sort(reverse=True)
+        return [rid for _, rid in hits]
+
+    cases = [
+        ("", None),
+        ("", "zh"),
+        ("稀字", None),          # Path 2C selective 2-char (head + tail2)
+        ("k", None),             # Path 3 high-freq 1-char + Kelvin unicode merge
+        ("k", "en"),             # Path 3 direction-filtered 1-char
+        ("共鸣", None),          # Path 3 high-freq 2-char (>2048 docs)
+        ("共鸣测试", "zh"),      # Path 2B 3+ char FTS5
+        ("100%_raw", None),      # LIKE wildcard ESCAPE correctness
+        ("ﬁle_name%ok", None),   # Non-basic + LIKE wildcard
+        ("STRASSE", None),       # Path 2B min_df=0 + unicode fold
+        ("不存在的词条", None),   # Path 2B min_df=0 short-circuit
+    ]
+
+    with _trace_sql("TEMP TABLE") as temp_sql:
+        for query, direction in cases:
+            expected = ref_ids(query, direction)
+            assert [e.id for e in store.entries(query=query, direction=direction)] == expected
+            if expected:
+                assert [e.id for e in store.entries(query=query, direction=direction, limit=5)] == expected[:5]
+
+            # Incremental ManagerRows (exact UI execution path: Batch 1 + step_scan + landmarks)
+            with closing(tm.ManagerRows(store)) as rows:
+                rows.incremental = True
+                count, total, _ = rows.load(query, direction, None, lambda: False, None)
+                assert total == n_rows
+                page0 = rows.page(0)
+                assert [r["id"] for r in page0] == expected[: rows.PAGE]
+                while not rows.stream_done:
+                    rows.step_scan(lambda: False)
+                assert rows.count == len(expected)
+                if not query:
+                    # Test random jump BEFORE landmarks finish (immediate OFFSET fallback)
+                    for jump in (0, 96, 1056, 2112):
+                        if jump < len(expected):
+                            assert [r["id"] for r in rows.page(jump)] == expected[jump : jump + rows.PAGE]
+                    # Build sparse landmarks incrementally and re-verify random jumps + detail()
+                    while rows.needs_landmarks:
+                        rows.step_landmarks(lambda: False)
+                    assert rows._cache.landmarks_complete[direction] is True
+                    for jump in (0, 96, 1024, 1536, 2048, 2304):
+                        if jump < len(expected):
+                            assert [r["id"] for r in rows.page(jump)] == expected[jump : jump + rows.PAGE]
+                            detail = rows.detail(jump)
+                            assert detail is not None and detail.id == expected[jump]
+                else:
+                    collected = [
+                        r["id"]
+                        for start in range(0, rows.count, rows.PAGE)
+                        for r in rows.page(start)
+                    ]
+                    assert collected == expected
+    assert temp_sql == [], f"TEMP TABLE must be retired, saw: {temp_sql}"
+
+
+def test_explain_query_plan_guardrails_no_temp_btree_or_full_table_scan_regressions(store):
+    """Verify EXPLAIN QUERY PLAN invariants for Path 1 keyset/landmarks, Path 2
+    tail2/FTS5/unicode-fold, Path 3 streaming, and ascending PK page hydration."""
+    store.add("今汐在黑海岸", "Jinhsi at Black Shores", "en")
+    store.add("Straße", "street", "en")
+    with store._read_connection() as conn:
+        def plan_lines(sql: str, params: tuple = ()) -> list[str]:
+            return [str(r[-1]) for r in conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()]
+
+        # Path 1: covering index keyset & landmark seeks — no TEMP B-TREE.
+        for sql, params in (
+            ("SELECT id, updated_at FROM tm_entries WHERE updated_at = ? AND id < ? ORDER BY updated_at DESC, id DESC LIMIT 96", (STAMP, 100)),
+            ("SELECT id, updated_at FROM tm_entries WHERE updated_at < ? ORDER BY updated_at DESC, id DESC LIMIT 96", (STAMP,)),
+            ("SELECT id, updated_at FROM tm_entries WHERE direction = ? AND updated_at = ? AND id <= ? ORDER BY updated_at DESC, id DESC LIMIT 96 OFFSET 10", ("en", STAMP, 100)),
+        ):
+            lines = plan_lines(sql, params)
+            joined = " | ".join(lines)
+            assert "USE TEMP B-TREE" not in joined, lines
+            assert "USING COVERING INDEX tm_entries_" in joined, lines
+
+        # Path 2: 2-char suffix expression indexes.
+        for col, idx in (("source_text", "tm_entries_src_tail2"), ("target_text", "tm_entries_tgt_tail2")):
+            lines = plan_lines(
+                f"SELECT e.updated_at, e.id FROM tm_entries e INDEXED BY {idx}"
+                f" WHERE lower(substr(e.{col}, -2)) = ? AND e.direction = ?",
+                ("今汐", "en"),
+            )
+            assert any(f"USING INDEX {idx}" in line for line in lines), lines
+
+        # Path 2: sparse unicode fold LEFT JOIN via tm_entries_unicode + PK.
+        uf_lines = plan_lines(
+            f"SELECT e.updated_at, e.id FROM tm_entries e INDEXED BY tm_entries_unicode"
+            f" LEFT JOIN tm_unicode_fold uf ON uf.id = e.id"
+            f" WHERE {tm._EXTRA_ROWS} AND {tm._UNICODE_FOLD_PRED}",
+            {"q": "ss"},
+        )
+        assert any("tm_entries_unicode" in line for line in uf_lines), uf_lines
+        assert any("INTEGER PRIMARY KEY" in line for line in uf_lines), uf_lines
+
+        # Path 3: index-ordered streaming batch 1 — no TEMP B-TREE.
+        stream_lines = plan_lines(
+            "SELECT e.id, e.updated_at FROM tm_entries e INDEXED BY tm_entries_updated"
+            " WHERE (e.source_text LIKE ? OR e.target_text LIKE ?)"
+            " ORDER BY e.updated_at DESC, e.id DESC LIMIT 96",
+            ("%k%", "%k%"),
+        )
+        assert "USE TEMP B-TREE" not in " | ".join(stream_lines), stream_lines
+        assert any("tm_entries_updated" in line for line in stream_lines), stream_lines
+
+        # Ascending PK hydration for page_ids.
+        pk_lines = plan_lines(
+            f"SELECT {tm.ManagerRows._DISPLAY} FROM tm_entries e WHERE e.id IN (?, ?)",
+            (1, 2),
+        )
+        assert any("INTEGER PRIMARY KEY" in line for line in pk_lines), pk_lines
