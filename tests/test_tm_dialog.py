@@ -714,3 +714,44 @@ def test_dialog_truncates_long_list_previews_and_loads_full_detail_for_edit(qapp
         assert dialog.note_edit.text() == full_note
     finally:
         dialog.close()
+
+
+def test_dialog_pending_selection_recovers_after_rapid_scroll_evicts_selected_page(qapp, memory) -> None:
+    _seed_same_stamp_k(memory, 2600)
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        _loaded(dialog)
+        model = dialog.table.model()
+        assert model.rowCount() == 2600
+
+        # Block the single reader worker while selecting an unloaded row (1500 -> page 15),
+        # then flood 9+ other unloaded pages so _max_pending=8 evicts page 15 before it runs.
+        entered, release = Event(), Event()
+
+        def block_worker() -> None:
+            entered.set()
+            assert release.wait(5)
+
+        dialog._reader.pool.submit(block_worker)
+        assert entered.wait(2)
+
+        target_row = 1500
+        target_page = target_row // tm.ManagerRows.PAGE
+        expected_id = 2600 - target_row
+        dialog.table.selectRow(target_row)
+        assert dialog._pending_selection_row == target_row
+        assert target_page in model._pending_pages
+
+        for p in range(target_page + 1, target_page + model.MAX_CACHED_PAGES + 3):
+            model.data(model.index(p * tm.ManagerRows.PAGE, 0))
+        # Rapid scrolling evicted the selected page from pending requests before it could run.
+        assert target_page not in model._pending_pages
+
+        # Once other pages arrive, _receive() must re-queue the selected page and restore actions.
+        release.set()
+        _until(lambda: dialog._selected is not None and dialog._selected.id == expected_id)
+        _until(lambda: dialog.edit_button.isEnabled() and dialog.remove_button.isEnabled())
+        assert dialog._pending_selection_row is None
+        assert f"ID {expected_id} " in dialog.details_label.text()
+    finally:
+        dialog.close()

@@ -673,6 +673,8 @@ class TranslationMemoryDialog(QDialog):
                     self._pending_selection_row = None
                     self._selected_id = entry_id
                     self._reader.select(entry_id)
+                else:
+                    self._model.ensure_row_loaded(sel_row)
             else:
                 self._pending_selection_row = None
 
