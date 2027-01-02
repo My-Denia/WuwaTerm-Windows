@@ -414,6 +414,8 @@ def test_target_edit_keeps_source_hits_and_dialog_changes_refresh_panel(qapp, st
     open_inspector(view, view.reference_scroll)
     hits = view.my_terms.findChildren(QFrame, "termbaseHit")
     assert len(hits) == 2
+    assert view.my_terms._text == ""
+    assert view._controller.edits.ownership._source is None
     with monkeypatch.context() as patch:
         patch.setattr(tb, "match_termbase", lambda *_: pytest.fail("rematched unchanged source"))
         patch.setattr(view.subtitle_qa_card, "reset", lambda: pytest.fail("reset non-subtitle draft"))

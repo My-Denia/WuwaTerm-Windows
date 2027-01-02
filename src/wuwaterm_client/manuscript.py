@@ -18,10 +18,14 @@ the same manuscript state is written to the same bytes with or without them.
 
 from __future__ import annotations
 
+import codecs
 import hashlib
+import io
 import json
 import math
+import os
 import re
+import stat
 import unicodedata
 from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
@@ -1707,20 +1711,40 @@ def load_workfile(path: str | Path) -> dict[str, Any]:
     return load_workfile_with_digest(path)[0]
 
 
+_READ_CHUNK_BYTES = 256 * 1024
+
+
 def load_workfile_with_digest(path: str | Path) -> tuple[dict[str, Any], bytes]:
     """Fingerprint the exact input, before parsing or migrating older formats."""
-    with Path(path).open("rb") as file:
-        data = file.read(MAX_V3_BYTES + 1)
-    size = len(data)
-    if size > MAX_V3_BYTES:
-        raise _too_large()
+    hasher = hashlib.sha256()
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    parts: list[str] = []
+    size = 0
     try:
-        digest = hashlib.sha256(data).digest()
-        content = data.decode("utf-8")
-        del data
+        with Path(path).open("rb") as file:
+            try:
+                st = os.fstat(file.fileno())
+            except (AttributeError, io.UnsupportedOperation):
+                st = None
+            is_reg = st is not None and stat.S_ISREG(st.st_mode)
+            if is_reg and st.st_size > MAX_V3_BYTES:
+                raise _too_large()
+            chunk_size = min(st.st_size + 1, _READ_CHUNK_BYTES) if is_reg else _READ_CHUNK_BYTES
+            while chunk := file.read(req := min(chunk_size, MAX_V3_BYTES - size + 1)):
+                size += len(chunk)
+                if size > MAX_V3_BYTES:
+                    raise _too_large()
+                hasher.update(chunk)
+                parts.append(decoder.decode(chunk, final=False))
+                if is_reg and len(chunk) < req:
+                    break
+        if tail := decoder.decode(b"", final=True):
+            parts.append(tail)
     except UnicodeDecodeError as exc:
         raise WorkfileError("workfile_not_json", _MSG_NOT_JSON) from exc
-    return _parse_workfile(content, size), digest
+    content = parts[0] if len(parts) == 1 else "".join(parts)
+    parts.clear()
+    return _parse_workfile(content, size), hasher.digest()
 
 
 def save_workfile(

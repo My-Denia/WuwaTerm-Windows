@@ -527,17 +527,26 @@ def test_edit_utf16_direct_path_coordinates_and_lazy_materialization() -> None:
     assert store2.payload["target"] == store2.ownership.target == store2.ownership.native.read_text("target") == "xby"
 
 
-def test_saved_baseline_is_digest_based_without_text_copy_and_detect_direction_is_bounded() -> None:
+    # PyO3 0.4.34 direct UTF-16 paste flag and UTF-16 batch edit.
+    pasted_doc = Document.open("甲\n乙", "A\nB")
+    pasted_doc = pasted_doc.edit_utf16("target", 2, 3, "B", pasted=True)
+    assert pasted_doc._target is None and pasted_doc.target == "A\nB"
+    batch_doc = Document.open("甲😀\n乙", "A😀\nB")
+    batch_doc = batch_doc.edit_batch_utf16([("target", 3, 3, "!"), ("source", 0, 1, "丙")])
+    assert batch_doc._source is None and batch_doc._target is None
+    assert (batch_doc.source, batch_doc.target) == ("丙😀\n乙", "A😀!\nB")
+
+
+def test_saved_baseline_uses_native_state_rev_without_text_copy_and_detect_direction_is_bounded() -> None:
     from wuwaterm_client.manuscript import detect_direction
 
     store, _ = _make_store("今汐\n\n忌炎", "Jinhsi\n\nJiyan", "en")
     store.mark_saved()
     assert not hasattr(store, "saved_payload")
     assert store.saved_baseline is not None
-    saved_step_id, saved_digest, saved_lens, saved_meta = store.saved_baseline
-    assert saved_step_id == store.ownership.step_id
-    assert saved_digest == store.ownership.state_digest()
-    assert saved_lens == (store.ownership.text_len("source"), store.ownership.text_len("target"))
+    saved_state_rev, saved_meta = store.saved_baseline
+    assert saved_state_rev == store.ownership.state_rev
+    assert not store.ownership.is_dirty()
     assert "source" not in saved_meta and "target" not in saved_meta
 
     store.release_cached_text()
@@ -546,9 +555,9 @@ def test_saved_baseline_is_digest_based_without_text_copy_and_detect_direction_i
     assert store.ownership._source is None and store.ownership._target is None
 
     assert store.edit_utf16("target", 6, 6, "!").committed
-    assert store.dirty and store.ownership._target is None
+    assert store.dirty and store.ownership.is_dirty() and store.ownership._target is None
     assert store.step_history(undo=True) is not None
-    assert not store.dirty and store.ownership._target is None
+    assert not store.dirty and not store.ownership.is_dirty() and store.ownership._target is None
 
     # Bounded direction detection handles leading English/digits/blanks before a Chinese body without read_text.
     long_zh = ("   \n\n12345 Header Title ID-001\n\n" * 120) + ("今汐在今州城主持议事。\n\n" * 1200)
@@ -579,7 +588,7 @@ def test_saved_baseline_is_digest_based_without_text_copy_and_detect_direction_i
     assert detect_direction(_NoReadText(Document.open(long_en, ""))) == "zh"
 
 
-def test_dirty_o1_fast_path_avoids_state_digest_on_keystrokes_and_exact_fallback(monkeypatch) -> None:
+def test_dirty_native_state_rev_never_calls_state_digest(monkeypatch) -> None:
     store, _ = _make_store("今汐\n\n忌炎", "Jinhsi\n\nJiyan", "en")
     clock = [0.0]
     store.clock = lambda: clock[0]
@@ -596,7 +605,7 @@ def test_dirty_o1_fast_path_avoids_state_digest_on_keystrokes_and_exact_fallback
 
     monkeypatch.setattr(Document, "state_digest", counted_digest)
 
-    # 20 continuous keystrokes + undo back to saved step must never invoke state_digest.
+    # 20 continuous keystrokes + undo back to saved step never invoke state_digest.
     base_len = store.ownership.text_len_utf16("target")
     for i in range(20):
         clock[0] += 50.0
@@ -615,54 +624,112 @@ def test_dirty_o1_fast_path_avoids_state_digest_on_keystrokes_and_exact_fallback
     assert not store.dirty
     assert digest_calls == 0
 
-    # Typing 'a' then Backspace (different step_id, equal length) falls back to state_digest -> clean.
-    clock[0] += 5000.0
-    assert store.edit_utf16("target", base_len, base_len, "a").committed
-    assert store.dirty and digest_calls == 0
-    clock[0] += 5000.0
-    assert store.edit_utf16("target", base_len, base_len + 1, "").committed
-    assert store.ownership.step_id != store.saved_baseline[0]
-    assert not store.dirty
-    assert digest_calls == 1
-
-    # Equal-length replacement ('J' -> 'K') falls back to state_digest -> dirty.
-    digest_calls = 0
+    # Equal-length replacement ('J' -> 'K') is O(1) dirty without state_digest; undo/redo tracks state_rev.
     clock[0] += 5000.0
     assert store.edit_utf16("target", 0, 1, "K").committed
     assert store.dirty
-    assert digest_calls == 1
     assert store.step_history(undo=True) is not None
-    assert not store.dirty and digest_calls == 2
-    # Undoing back to the exact saved step restores the O(1) zero-digest fast path.
+    assert not store.dirty
+    assert store.step_history(undo=False) is not None
+    assert store.dirty
     assert store.step_history(undo=True) is not None
-    assert store.dirty and digest_calls == 2
-    assert store.step_history(undo=True) is not None
-    assert store.ownership.step_id == store.saved_baseline[0]
-    assert not store.dirty and digest_calls == 2
+    assert not store.dirty
+    assert digest_calls == 0
 
-    # Coalesced edit after mark_saved shares step_id and session, yet must report dirty without digest.
+    # Typing 'a' then manual Backspace (non-Undo) advances state_rev -> dirty until Undo returns to saved rev.
+    clock[0] += 5000.0
+    assert store.edit_utf16("target", base_len, base_len, "a").committed
+    assert store.dirty
+    clock[0] += 5000.0
+    assert store.edit_utf16("target", base_len, base_len + 1, "").committed
+    assert store.dirty
+    assert store.step_history(undo=True) is not None and store.dirty
+    assert store.step_history(undo=True) is not None and not store.dirty
+    assert digest_calls == 0
+
+    # IME composition cancel restores clean; commit marks dirty; undo restores clean.
+    assert store.edit_text("target", "Jinhsi\n\nJiyann", edit=(base_len, base_len, 1), composing=True).committed
+    assert store.dirty
+    assert store.edit_text("target", "Jinhsi\n\nJiyan", edit=(base_len, base_len + 1, 0), composing=False).committed
+    assert not store.dirty
+    assert store.edit_text("target", "Jinhsi\n\nJiyanni", edit=(base_len, base_len, 2), composing=True).committed
+    assert store.edit_text("target", "Jinhsi\n\nJiyan你", edit=(base_len, base_len + 2, 1), composing=False).committed
+    assert store.dirty
+    assert store.step_history(undo=True) is not None and not store.dirty
+    assert digest_calls == 0
+
+    # mark_saved breaks typing coalescing so a post-save edit starts a new step and undo lands back on saved.
     clock[0] += 5000.0
     assert store.edit_utf16("target", base_len, base_len, "a").committed
     store.mark_saved()
-    digest_calls = 0
     saved_step_id = store.ownership.step_id
     clock[0] += 50.0
     assert store.edit_utf16("target", base_len + 1, base_len + 1, "b").committed
-    assert store.ownership.step_id == saved_step_id
+    assert store.ownership.step_id != saved_step_id
     assert store.dirty
+    assert store.step_history(undo=True) is not None
+    assert not store.dirty and store.ownership.target == "Jinhsi\n\nJiyana"
     assert digest_calls == 0
 
-    # Replacing with a fresh Document at step_id == 0 with different text must never report clean.
+    # clear_saved clears Rust saved_state_rev and marks dirty in O(1).
+    store.clear_saved()
+    assert store.dirty and store.ownership.is_dirty()
+    assert digest_calls == 0
+
+    # Forked speculative edit (e.g. TM reuse) inherits journal + saved_state_rev so Undo restores clean.
+    aligned = Document.reopen("今汐\n\n忌炎", "Jinhsi\n\nJiyan").change("confirm_order")
+    store_fork, _ = _make_store("今汐\n\n忌炎", "Jinhsi\n\nJiyan", "en", aligned)
+    store_fork.mark_saved()
+    forked, reuse_edits = store_fork.fork().reuse([([0, 2], [0, 6], "Rover")])
+    assert store_fork.apply_edit({"target": forked.target}, edits=reuse_edits, landing=forked).committed
+    assert store_fork.dirty
+    assert store_fork.step_history(undo=True) is not None
+    assert not store_fork.dirty
+    assert digest_calls == 0
+
+    # Replacing with a fresh Document at step_id == 0 (equal or different length) reports dirty in O(1).
     store2, _ = _make_store("今汐\n\n忌炎", "Jinhsi\n\nJiyan", "en")
     store2.mark_saved()
-    digest_calls = 0
     store2.ownership = Document.open("今汐\n\n忌炎", "Kinhsi\n\nJiyan")
-    assert store2.ownership.step_id == store2.saved_baseline[0] == 0
-    assert store2.dirty
-    assert digest_calls == 1
-
-    digest_calls = 0
+    assert store2.ownership.step_id == 0 and store2.dirty
     store2.ownership = Document.open("今汐\n\n忌炎", "different length text")
-    assert store2.ownership.step_id == store2.saved_baseline[0] == 0
-    assert store2.dirty
+    assert store2.ownership.step_id == 0 and store2.dirty
     assert digest_calls == 0
+
+
+def test_load_workfile_with_digest_avoids_44mib_preallocation(tmp_path: Path) -> None:
+    import hashlib
+    import tracemalloc
+
+    src = "\n\n".join(f"第{i}段：" + "今汐在今州城主持议事，商讨防线部署与共鸣者调派。" * 16 for i in range(500))
+    tgt = "\n\n".join(f"Paragraph {i}: " + "Jinhsi presides over Jinzhou, coordinating frontier defense. " * 12 for i in range(500))
+    payload = {**manuscript.empty_workfile(), "source": src, "target": tgt, "direction": "en"}
+    path = tmp_path / "one_mib.wuwaterm.json"
+    manuscript.save_workfile(path, payload)
+    raw_bytes = path.read_bytes()
+    assert 900_000 <= len(raw_bytes) <= 1_200_000
+
+    tracemalloc.start()
+    try:
+        loaded, digest = manuscript.load_workfile_with_digest(path)
+        _cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert digest == hashlib.sha256(raw_bytes).digest()
+    assert loaded["source"] == src and loaded["target"] == tgt
+    assert peak < 4 * 1024 * 1024, f"peak allocation too high: {peak / (1024 * 1024):.2f} MiB"
+
+    # Regular file larger than MAX_V3_BYTES is rejected immediately at fstat without reading 44 MiB.
+    oversized = tmp_path / "too_big.wuwaterm.json"
+    with oversized.open("wb") as handle:
+        handle.truncate(manuscript.MAX_V3_BYTES + 1)
+    tracemalloc.start()
+    try:
+        with pytest.raises(manuscript.WorkfileError) as exc_info:
+            manuscript.load_workfile_with_digest(oversized)
+        _cur2, peak2 = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert exc_info.value.code == "workfile_too_large"
+    assert peak2 < 1024 * 1024

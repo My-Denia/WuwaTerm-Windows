@@ -141,13 +141,15 @@ class DocumentEditStore:
         self._memory: tuple[object, list[dict]] | None = None
         self.ownership: Document = ownership_of(self._payload)
         self.on_changed: Callable[[dict | None], None] | None = None
+        self._group = None
+        self._typing: tuple[str, float, int] | None = None
+        self._saved_journal: object | None = None
         self.mark_saved()
         self._checkpoints: dict[tuple[object, int], Checkpoint] = {}
         self._can_undo = self._can_redo = False
-        self._group = None
         self.document_revision = 0
+        self.source_revision = 0
         self._review_results_version = 0
-        self._typing: tuple[str, float, int] | None = None
         # Side, initial document and net splice for one composition.
         self._composition: tuple[str, Document, tuple[int, int, int]] | None = None
         self.decision_cache: sessions.DecisionIndex | None = None
@@ -190,9 +192,9 @@ class DocumentEditStore:
             self._stale_sides.add(side)
 
     def clear_saved(self) -> None:
-        self.saved_baseline: tuple[int, str, tuple[int, int], dict[str, Any]] | None = None
-        self._saved_revision = None
-        self._saved_session_id: int | None = None
+        self.ownership.clear_saved()
+        self._saved_journal = None
+        self.saved_baseline: tuple[int, dict[str, Any]] | None = None
 
     def open_document(self, value: dict[str, Any], read: Document | None = None) -> bool:
         """Open files and drafts alike. Report unreadable links without losing either text."""
@@ -210,6 +212,7 @@ class DocumentEditStore:
         payload["alignments"] = None
         payload.pop("paragraph_protection", None)
         self.payload = _draft(payload)
+        self.source_revision += 1
         self.clear_history()
         self.clear_saved()
         self._opened_parts = None
@@ -232,17 +235,13 @@ class DocumentEditStore:
     def mark_saved(self, original: sr.Parts | None = None, cursor: int | None = None) -> None:
         # The current review partition can invalidate an imported result.
         # Keep the immutable file records for an unedited save only.
+        self.end_group()
         self._opened_parts = original if original and original != sr.parts_of(self._payload) else None
         self._opened_cursor = cursor
         ownership = self.ownership
-        self.saved_baseline = (
-            ownership.step_id,
-            ownership.state_digest(),
-            (ownership.text_len("source"), ownership.text_len("target")),
-            _meta_snapshot(self._payload),
-        )
-        self._saved_revision = ownership.revision
-        self._saved_session_id = id(ownership.native)
+        ownership.mark_saved()
+        self._saved_journal = ownership.journal
+        self.saved_baseline = (ownership.state_rev, _meta_snapshot(self._payload))
         self.changed(revise=False)
 
     def changed(self, review: dict | None = None, *, revise: bool = True) -> None:
@@ -255,25 +254,14 @@ class DocumentEditStore:
     @property
     def dirty(self) -> bool:
         saved = self.saved_baseline
-        if saved is None:
+        if saved is None or self.ownership.journal is not self._saved_journal or self.ownership.is_dirty():
             return True
-        saved_step_id, saved_digest, saved_lens, saved_meta = saved
+        saved_meta = saved[1]
         payload = self._payload
-        if (
+        return (
             sum(1 for k in payload if k not in _TEXT_KEYS) != len(saved_meta)
             or any(payload.get(k) is not v and payload.get(k) != v for k, v in saved_meta.items())
-        ):
-            return True
-        ownership = self.ownership
-        if (
-            ownership.revision is self._saved_revision
-            and id(ownership.native) == self._saved_session_id
-            and ownership.step_id == saved_step_id
-        ):
-            return False
-        if (ownership.text_len("source"), ownership.text_len("target")) != saved_lens:
-            return True
-        return ownership.state_digest() != saved_digest
+        )
 
     def replace_side(self, side: str, text: str) -> EditOutcome:
         """File and clipboard replacements use the same transaction as typing, never join it."""
@@ -607,6 +595,8 @@ class DocumentEditStore:
         if before["direction"] != merged["direction"]:
             cleared = bool(self._on_direction_changed())
             self.ownership = updated
+            if "source" in batches:
+                self.source_revision += 1
             if merged["segments"]:
                 self._set_parts(sr.rebuild(merged, self.current_pairs(), self._basis, check_limits=False,
                                            version=self.pairs_version, reopening=False, batches=batches))
@@ -621,6 +611,8 @@ class DocumentEditStore:
     def _advance(self, updated, batches, exempt):
         old, self._review = self._review, None
         self.ownership = updated
+        if "source" in batches:
+            self.source_revision += 1
         review = updated.step.get("review")
         # For batches the kernel conservatively reports every window. Remap
         # by occurrence to keep untouched reviews and completed positions.
@@ -678,12 +670,15 @@ class DocumentEditStore:
         overwrite = typing_edit and old_end > start and new_length == 1
         joining = can_join and self._group == (held.session, self)
         with self.group(held, self if overwrite or joining else None, joining=joining):
-            if transfer or pasted or (inferred and delta > 1):
+            if u16 is not None and not transfer:
+                landing = held.edit_utf16(
+                    side, u16[0], u16[1], inserted, coalesce=can_join,
+                    pasted=pasted, inferred=inferred and delta > 1,
+                )
+            elif transfer or pasted or (inferred and delta > 1):
                 update = {"side": side, "start": start, "end": old_end, "text": inserted,
                           "transfer": transfer, "pasted": pasted, "inferred": inferred}
                 landing = edit_ownership(held, [update], texts=texts)
-            elif u16 is not None:
-                landing = held.edit_utf16(side, u16[0], u16[1], inserted, coalesce=can_join)
             else:
                 landing = edit_ownership(held, side, start, old_end, inserted, texts=texts, coalesce=can_join)
             if landing is not self.ownership:
@@ -794,6 +789,8 @@ class DocumentEditStore:
             self._stale_sides.discard(side)
             if landing is not self.ownership:
                 self._advance(landing, {side: [final if open_ is not None else splice]}, exempt)
+            elif side == "source" and owned.step_id != held.step_id:
+                self.source_revision += 1
             self.changed(landing.step.get("review") if landing is not held and open_ is None else None)
             return EditOutcome(committed=True, review_inputs_changed=True)
 
@@ -909,7 +906,10 @@ class DocumentEditStore:
         elif self._review is not None:
             self._review.doc = self.ownership
         restore_draft_into(self._payload, entry.value)
-        for side in (_TEXT_KEYS if entry.replacement is not None else {side for side, *_ in splices}):
+        touched_sides = _TEXT_KEYS if entry.replacement is not None else {side for side, *_ in splices}
+        if "source" in touched_sides:
+            self.source_revision += 1
+        for side in touched_sides:
             self._payload[side] = None
             self._stale_sides.add(side)
         if local_candidates and self.long_now():
@@ -1007,22 +1007,25 @@ class DocumentEditStore:
         return self.apply_parts_edit(parts._replace(history=history))
 
     def latest_trusted(self) -> dict[str, Any] | None:
-        history = self.payload["history"]
+        history = self.meta("history")
         latest = history[-1] if history else None
         if (
             latest is None
+            or latest["direction"] != self.meta("direction")
             or not any(self.trusted_snapshots[i] == latest
                        for i in range(len(self.trusted_snapshots) - 1, self._service_start - 1, -1))
             or latest["source"] != self.payload["source"]
-            or latest["direction"] != self.payload["direction"]
         ):
             return None
         return latest
 
     def document_choice_at(self, finding: Mapping[str, Any]) -> dict[str, Any] | None:
-        span = finding["source_span"]
-        for choice in self.payload["choices"]:
-            recovered = recover_span(choice["source"], choice["source_span"], self.payload["source"])
+        choices = self.meta("choices")
+        if not choices:
+            return None
+        span, source = finding["source_span"], self.payload["source"]
+        for choice in choices:
+            recovered = recover_span(choice["source"], choice["source_span"], source)
             if recovered is not None and sr.mention_id(recovered) == sr.mention_id(span):
                 return choice
         return None
@@ -1065,9 +1068,8 @@ class DocumentEditStore:
         return CommandOutcome(True, edit=self.apply_edit({"choices": choices}))
 
     def document_resolutions(self) -> tuple[list[dict[str, Any]], dict[str, str] | None]:
-        latest = self.latest_trusted()
-        own = [c for c in self.payload["choices"] if self.is_session_choice(c)]
-        if latest is None or not own:
+        own = [c for c in self.meta("choices") if self.is_session_choice(c)]
+        if not own or (latest := self.latest_trusted()) is None:
             return [], None
         report = latest["report"]
         reconciled = mdr.reconcile_choices(
@@ -1095,6 +1097,6 @@ class DocumentEditStore:
         }
 
     def remove_choice(self, index: int) -> CommandOutcome:
-        choices = list(self.payload["choices"])
+        choices = list(self.meta("choices"))
         choices.pop(index)
         return CommandOutcome(True, edit=self.apply_edit({"choices": choices}))

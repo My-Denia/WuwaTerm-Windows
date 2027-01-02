@@ -188,7 +188,7 @@ class ManuscriptIOMixin:
         value.update(
             source=parsed.source,
             target=parsed.target,
-            direction=self._payload["direction"],
+            direction=self._controller.edits.meta("direction"),
             alignments=parsed.alignments,
             format_envelope=format_envelope_payload(parsed.envelope),
         )
@@ -291,13 +291,14 @@ class ManuscriptIOMixin:
         The same test the Web applies: any text or review state that differs from
         what the import put there. Untouched imports switch without a question.
         """
-        records = self._payload.get("segments") or ()
+        edits = self._controller.edits
+        records = edits.meta("segments") or ()
         return bool(
-            self._controller.edits.ownership.revision is not envelope.import_revision
-            or self._payload["choices"]
-            or self._payload["history"]
+            edits.ownership.revision is not envelope.import_revision
+            or edits.meta("choices")
+            or edits.meta("history")
             or self._decisions()
-            or self._payload.get("entity_profiles")
+            or edits.meta("entity_profiles")
             or any(record.get("result") is not None for record in records)
         )
 
@@ -320,7 +321,7 @@ class ManuscriptIOMixin:
         if not editor.can_display(text):
             self.status_label.setText(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
             return False
-        if self._payload[side] == text:
+        if self._controller.edits.ownership.text_len(side) == len(text) and self._payload[side] == text:
             self.status_label.setText(strings.IMPORT_UNCHANGED)
             return False
         self._finish(self._controller.edits.replace_side(side, text), editors=True)
@@ -444,7 +445,7 @@ class ManuscriptIOMixin:
 
     def _texts_tag(self) -> str:
         doc = self._controller.edits.ownership
-        key = (doc.revision, doc.step_id, doc.state_digest())
+        key = (doc.revision, doc.state_rev)
         cached = getattr(self, "_texts_tag_cache", None)
         if cached is not None and cached[0] == key:
             return cached[1]

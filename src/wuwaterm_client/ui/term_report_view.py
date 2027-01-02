@@ -173,8 +173,9 @@ class TermReportMixin:
         if not quiet or ref is None:
             return row
         owner = self._replacement_owner
+        segments = self._controller.edits.meta("segments") or ()
         if (owner and owner[0] == previous and self.terms_page.replacement_edit.text() != owner[2]
-                and ref[0] < len(self._payload["segments"]) and self._payload["segments"][ref[0]]["status"] == "pending"):
+                and ref[0] < len(segments) and segments[ref[0]]["status"] == "pending"):
             return None  # Never hand a typed replacement to another occurrence.
         return next((p["finding_index"] for p in self._terms.places if p["ref"] == ref), row)
 

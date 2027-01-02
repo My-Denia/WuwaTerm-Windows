@@ -2104,12 +2104,12 @@ class ManuscriptView(
         if self.direction_combo.currentData() != "auto":
             return
         doc = edits.ownership
-        digest = doc.state_digest()
-        if self._direction_cache is not None and self._direction_cache[0] == digest:
+        key = (doc.journal, edits.source_revision)
+        if self._direction_cache is not None and self._direction_cache[0] == key:
             direction = self._direction_cache[1]
         else:
             direction = detect_direction(doc)
-            self._direction_cache = (digest, direction)
+            self._direction_cache = (key, direction)
         self.direction_combo.setCurrentIndex(self.direction_combo.findData(direction))
 
     def _on_edit(self, editor: LosslessEditor) -> None:
@@ -2408,16 +2408,10 @@ class ManuscriptView(
         self._updating = True
         try:
             with self.scroll_sync.suspended():
-                by_side: dict[str, list[tuple[int, int, str]]] | None = None
-                if splices:
-                    by_side = {"source": [], "target": []}
-                    for side, a, b, text in splices:
-                        by_side[side].append((a, b, text))
-                u16_by_side: dict[str, list[dict]] | None = None
-                if utf16_splices:
-                    u16_by_side = {"source": [], "target": []}
-                    for item in utf16_splices:
-                        u16_by_side[item["side"]].append(item)
+                by_side = ({s: [(a, b, t) for x, a, b, t in splices if x == s] for s in ("source", "target")}
+                           if splices else None)
+                u16_by_side = ({s: [item for item in utf16_splices if item["side"] == s] for s in ("source", "target")}
+                               if utf16_splices else None)
                 for side, editor in (("source", self.source_edit), ("target", self.target_edit)):
                     if keep_view and editor._direct:
                         if changes is not None and side not in changes:
@@ -2614,7 +2608,7 @@ class ManuscriptView(
             self.remove_choice_button.setText(strings.MANUSCRIPT_REMOVE_CHOICE)
             for number, group in enumerate(groups, 1):
                 for index in group:
-                    choice = self._payload["choices"][index]
+                    choice = self._controller.edits.meta("choices")[index]
                     span = choice["source_span"]
                     start, end = int(span["start"]), int(span["end"])
                     decision = (strings.MANUSCRIPT_CHOICE_OFFICIAL.format(**choice["candidate"])

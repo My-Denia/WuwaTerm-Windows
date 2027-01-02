@@ -748,6 +748,7 @@ class PromptReferenceRecord:
     document_revision: int | None = None
     receipt: str | None = None
     state_digest: str | None = None
+    state_rev: int | None = None
 
     def is_stale(
         self,
@@ -756,8 +757,12 @@ class PromptReferenceRecord:
         target_text: str | None = None,
         document_revision: int | None = None,
         state_digest: str | None = None,
+        state_rev: int | None = None,
     ) -> bool:
-        if self.state_digest is not None and state_digest is not None:
+        if self.state_rev is not None and state_rev is not None:
+            if state_rev != self.state_rev:
+                return True
+        elif self.state_digest is not None and state_digest is not None:
             if state_digest != self.state_digest:
                 return True
         elif (source_text is not None and source_text != self.source_text) or (
